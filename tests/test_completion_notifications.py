@@ -56,7 +56,12 @@ class CompletionNotificationTests(unittest.TestCase):
             card = notice.cards[0][0]
             with mock.patch.object(os, "startfile") as startfile:
                 self.button(card, "Открыть папку").invoke()
-            startfile.assert_called_once_with(str(folder.resolve()))
+            # Windows may spell the same directory using a short 8.3 path.
+            # Verify the actual filesystem object, not its textual spelling.
+            startfile.assert_called_once()
+            (opened_folder,) = startfile.call_args.args
+            self.assertEqual({}, startfile.call_args.kwargs)
+            self.assertTrue(folder.samefile(opened_folder))
             self.assertTrue(notice.window.winfo_exists())
             self.button(card, "×").invoke()
             self.assertFalse(notice.window.winfo_exists())
