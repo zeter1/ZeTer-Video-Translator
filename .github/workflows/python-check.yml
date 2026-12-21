@@ -11,8 +11,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: video-translator-checks-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Keep release builds independent of routine CI (including README-only pushes).
+  group: video-translator-${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))) && 'package' || 'checks' }}-${{ github.ref }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))) }}
 
 jobs:
   verify:
