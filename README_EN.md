@@ -37,8 +37,8 @@ A key feature is **Pause Sync**: when translated speech is longer than the origi
 3. Download the project:
 
 ```bash
-git clone https://github.com/zeter1/Video-Translator-Pro.git
-cd Video-Translator-Pro
+git clone https://github.com/zeter1/ZeTer-Video-Translator.git
+cd ZeTer-Video-Translator
 ```
 
 4. Create an environment and install dependencies:

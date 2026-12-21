@@ -10,7 +10,7 @@
 
 ## Скачать готовую Windows-версию
 
-Готовый **Windows `.exe`** публикуется на странице [GitHub Releases](https://github.com/zeter1/Video-Translator-Pro/releases). Бинарная сборка включает FFmpeg и ffprobe, поэтому отдельно устанавливать Python и медиатулы для запуска EXE не нужно.
+Готовый **Windows `.exe`** публикуется на странице [GitHub Releases](https://github.com/zeter1/ZeTer-Video-Translator/releases). Бинарная сборка включает FFmpeg и ffprobe, поэтому отдельно устанавливать Python и медиатулы для запуска EXE не нужно.
 
 При первом выборе Whisper-модели программа может скачать её из интернета. Перевод и Edge TTS также зависят от сетевого доступа. Перед публикацией GitHub Actions запускает regression tests и packaged self-test, а рядом с EXE публикуется SHA-256.
 
@@ -48,8 +48,8 @@
 3. Скачайте проект:
 
 ```bash
-git clone https://github.com/zeter1/Video-Translator-Pro.git
-cd Video-Translator-Pro
+git clone https://github.com/zeter1/ZeTer-Video-Translator.git
+cd ZeTer-Video-Translator
 ```
 
 4. Создайте окружение и установите зависимости:
