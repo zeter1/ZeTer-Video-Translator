@@ -4,6 +4,10 @@
 
 **ZeTer Video Translator** — Windows-приложение для автоматического распознавания речи, перевода и озвучивания видео. Проект объединяет OpenAI Whisper, машинный перевод, Edge TTS / gTTS и FFmpeg в один устойчивый медиаконвейер.
 
+<a href="docs/screenshots/home.png"><img src="docs/screenshots/home.png" alt="Перевод видео" width="100%"></a>
+
+<a href="docs/screenshots/editor.png"><img src="docs/screenshots/editor.png" alt="Редактор перевода" width="32%"></a> <a href="docs/screenshots/voices.png"><img src="docs/screenshots/voices.png" alt="Выбор голоса" width="32%"></a> <a href="docs/screenshots/light.png"><img src="docs/screenshots/light.png" alt="Светлая тема" width="32%"></a>
+
 Главная особенность проекта — режим **Pause Sync**: если перевод получается длиннее исходной фразы, программа старается сохранить естественную речь вместо агрессивного ускорения или обрезки перевода.
 
 В актуальной версии есть постоянная очередь задач с продолжением после перезапуска, локальный и гибридный перевод (MarianMT, Argos, Google Repair), локальный Piper TTS, подсказки Whisper из glossary и SRT-файлы рядом с готовым видео. Локальные модели и голоса устанавливаются отдельно через вкладку «Переводчики и голоса».
