@@ -6,7 +6,11 @@
 
 <a href="docs/screenshots/home.png"><img src="docs/screenshots/home.png" alt="Перевод видео" width="100%"></a>
 
-<a href="docs/screenshots/editor.png"><img src="docs/screenshots/editor.png" alt="Редактор перевода" width="32%"></a> <a href="docs/screenshots/voices.png"><img src="docs/screenshots/voices.png" alt="Выбор голоса" width="32%"></a> <a href="docs/screenshots/light.png"><img src="docs/screenshots/light.png" alt="Светлая тема" width="32%"></a>
+<a href="docs/screenshots/editor.png"><img src="docs/screenshots/editor.png" alt="Редактор перевода" width="100%"></a>
+
+<a href="docs/screenshots/voices.png"><img src="docs/screenshots/voices.png" alt="Выбор голоса" width="100%"></a>
+
+<a href="docs/screenshots/light.png"><img src="docs/screenshots/light.png" alt="Светлая тема" width="100%"></a>
 
 [Скачать для Windows](https://github.com/zeter1/ZeTer-Video-Translator/releases) · [Что нового](CHANGELOG.md) · [Получить помощь](SUPPORT.md)
 
