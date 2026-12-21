@@ -182,13 +182,24 @@ class ProblemSummaryMixin:
                 "reason": details.get("reason") or "",
                 "incident": details.get("incident"),
             }
-        elif event == "tts_summary":
+        elif event == "tts_summary" or (event == "stage_finished" and details.get("tts")):
+            voice = details if event == "tts_summary" else details["tts"]
+            piper = int(voice.get("piper_segments", 0))
+            if "piper_segments" not in voice:
+                # A legacy cache only has provider counts, not voice identities.
+                piper = sum(int(voice.get(k, 0)) for k in (
+                    "piper_created", "piper_cache_hits", "piper_prepared_cache_hits"))
+            google = voice.get("gtts_fallback", 0)
+            status = voice.get("voice_consistency") or "finished"
+            if piper and status == "selected_voice_only":
+                status = "piper_only" if piper == voice.get("created") else "mixed_piper_fallback"
             self._summary["tts_voice"].update({
-                "status": details.get("voice_consistency") or "finished",
-                "selected_voice": details.get("selected_voice") or self._summary["tts_voice"].get("selected_voice", ""),
-                "fallback_provider": "gtts" if details.get("gtts_fallback", 0) else "",
-                "voice_may_differ": bool(details.get("gtts_fallback", 0)),
-                "gtts_segments": details.get("gtts_fallback", 0),
+                "status": status,
+                "selected_voice": voice.get("selected_voice") or self._summary["tts_voice"].get("selected_voice", ""),
+                "actual_voices": voice.get("actual_voices", []),
+                "fallback_provider": "gtts" if google else "piper" if piper else "",
+                "voice_may_differ": bool(google or piper),
+                "piper_segments": piper, "gtts_segments": google,
             })
         if event == "pause_sync_quality_summary":
             self._summary["pause_sync"] = {

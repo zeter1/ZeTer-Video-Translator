@@ -81,7 +81,8 @@ class LocalTranslationManager:
     def translate(self, text: str, source_lang: str, target_lang: str) -> LocalResult:
         return self.translate_many([text], source_lang, target_lang)[0]
 
-    def translate_many(self, texts: list[str], source_lang: str, target_lang: str) -> list[LocalResult]:
+    def translate_many(self, texts: list[str], source_lang: str, target_lang: str,
+                       *, exclude: str = "") -> list[LocalResult]:
         source = str(source_lang or "").lower().split("-")[0]
         target = str(target_lang or "").lower().split("-")[0]
         values = [str(text or "").strip() for text in texts]
@@ -99,7 +100,7 @@ class LocalTranslationManager:
         for engine in self.backends:
             if not pending:
                 break
-            if engine.name in self._disabled_backends:
+            if engine.name in self._disabled_backends or engine.name == exclude:
                 continue
             try:
                 if not engine.available(source, target):

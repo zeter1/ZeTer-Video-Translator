@@ -32,6 +32,7 @@ def merge_short_segments(segments: list, min_dur: float = 1.20,
 
         should_merge = (
             current_duration < min_dur
+            and current.get("_language") == seg.get("_language")
             and gap <= max_gap
             and combined_duration <= max_merged_dur
         )
@@ -89,6 +90,19 @@ def calc_quality_slot(segments: list, index: int, video_dur: float) -> tuple[flo
     hard_slot = max(0.0, min(float(video_dur or end), available_until) - start)
     target_slot = max(0.08, hard_slot * TARGET_HEADROOM)
     return spoken_slot, target_slot, hard_slot
+
+
+def pause_frame_counts(pauses, fps):
+    """Round absolute accumulated pause time, bounding drift to half a frame."""
+    counts = []
+    total = 0.0
+    previous = 0
+    for pause in pauses:
+        total += max(0.0, float(pause["duration"]))
+        boundary = int(total * float(fps) + 0.5)
+        counts.append(boundary - previous)
+        previous = boundary
+    return counts
 
 
 def sanitize_pause_plan(pause_plan: list, video_dur: float) -> list:
@@ -149,7 +163,8 @@ def merge_nearby_pause_plan(pause_plan: list, video_dur: float, segments: list,
 def make_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: float,
                                   final_dur: float, keep_original: bool,
                                   orig_vol_pct: int, audio_stream_index: int | None = None,
-                                  duck_original: bool = False, video_fps: float | None = None) -> str:
+                                  duck_original: bool = False, video_fps: float | None = None,
+                                  *, audio_only: bool = False) -> str:
     """
     Создаёт filter_complex_script для ffmpeg.
     Видео расширяется стоп-кадрами, оригинальный фон — тишиной в местах стоп-кадров,
@@ -175,7 +190,10 @@ def make_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: fl
     if not (frame_rate > 0.0):
         frame_rate = 0.0
 
-    def tpad_option(kind: str, duration: float) -> str:
+    counts = pause_frame_counts(pause_plan, frame_rate) if frame_rate > 0 else []
+    leading_frames = 0
+
+    def tpad_option(kind: str, duration: float, frames: int) -> str:
         """Prefer exact frame counts when source FPS is known.
 
         This mirrors final-video validation and avoids FFmpeg builds where
@@ -184,7 +202,6 @@ def make_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: fl
         that do not know source FPS.
         """
         if frame_rate > 0.0:
-            frames = max(1, int(float(duration) * frame_rate + 0.5))
             return f"{kind}={frames}"
         return f"{kind}_duration={f(duration)}"
 
@@ -201,18 +218,20 @@ def make_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: fl
         if at == 0.0:
             # No preceding frames exist at zero: clone the first frame instead.
             leading_pause += pause_dur
+            leading_frames += counts[pause_index] if counts else 0
             if keep_original:
                 lines.append(
                     f"anullsrc=channel_layout=stereo:sample_rate={SAMPLE_RATE}:d={f(pause_dur)}[slead]"
                 )
                 audio_labels.append("[slead]")
         elif at > cursor:
-            vlabel = f"v{chunk_index}"
-            lines.append(
-                f"[0:V:0]trim=start={f(cursor)}:end={f(at)},setpts=PTS-STARTPTS,"
-                f"{fps_filter()}tpad=stop_mode=clone:{tpad_option('stop', pause_dur)}[{vlabel}]"
-            )
-            video_labels.append(f"[{vlabel}]")
+            if not audio_only:
+                vlabel = f"v{chunk_index}"
+                lines.append(
+                    f"[0:V:0]trim=start={f(cursor)}:end={f(at)},setpts=PTS-STARTPTS,"
+                    f"{fps_filter()}tpad=stop_mode=clone:{tpad_option('stop', pause_dur, counts[pause_index] if counts else 0)}[{vlabel}]"
+                )
+                video_labels.append(f"[{vlabel}]")
 
             if keep_original:
                 alabel = f"a{chunk_index}"
@@ -229,14 +248,15 @@ def make_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: fl
         cursor = at
 
     if float(video_dur) > cursor:
-        vlabel = f"v{chunk_index}"
-        # Keep ordinary tail chunks on their native timestamps.  Only a branch that
-        # actually needs tpad is normalized to a known FPS; this avoids needlessly
-        # converting the whole Pause Sync result to CFR for variable-frame-rate input.
-        lines.append(
-            f"[0:V:0]trim=start={f(cursor)}:end={f(video_dur)},setpts=PTS-STARTPTS[{vlabel}]"
-        )
-        video_labels.append(f"[{vlabel}]")
+        if not audio_only:
+            vlabel = f"v{chunk_index}"
+            # Keep ordinary tail chunks on their native timestamps.  Only a branch that
+            # actually needs tpad is normalized to a known FPS; this avoids needlessly
+            # converting the whole Pause Sync result to CFR for variable-frame-rate input.
+            lines.append(
+                f"[0:V:0]trim=start={f(cursor)}:end={f(video_dur)},setpts=PTS-STARTPTS[{vlabel}]"
+            )
+            video_labels.append(f"[{vlabel}]")
         if keep_original:
             alabel = f"a{chunk_index}"
             lines.append(
@@ -245,48 +265,68 @@ def make_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: fl
             )
             audio_labels.append(f"[{alabel}]")
 
-    if not video_labels:
-        # Теоретический аварийный случай: очень короткое/битое видео.
-        lines.append("[0:V:0]setpts=PTS-STARTPTS[vbase]")
-        video_labels = ["[vbase]"]
+    if not audio_only:
+        if not video_labels:
+            # Теоретический аварийный случай: очень короткое/битое видео.
+            lines.append("[0:V:0]setpts=PTS-STARTPTS[vbase]")
+            video_labels = ["[vbase]"]
 
-    if leading_pause:
-        # Duration-based tpad can lose clone frames after trim/setpts on recent FFmpeg
-        # when the branch carries no reliable frame rate. Normalize only this branch.
-        leading_source = video_labels[0]
-        if frame_rate > 0.0:
-            lines.append(f"{leading_source}{fps_filter().rstrip(',')}[vlead_fps]")
-            leading_source = "[vlead_fps]"
-        lines.append(
-            f"{leading_source}tpad=start_mode=clone:{tpad_option('start', leading_pause)}[vlead]"
-        )
-        video_labels[0] = "[vlead]"
+        if leading_pause:
+            # Duration-based tpad can lose clone frames after trim/setpts on recent FFmpeg
+            # when the branch carries no reliable frame rate. Normalize only this branch.
+            leading_source = video_labels[0]
+            if frame_rate > 0.0:
+                lines.append(f"{leading_source}{fps_filter().rstrip(',')}[vlead_fps]")
+                leading_source = "[vlead_fps]"
+            lines.append(
+                f"{leading_source}tpad=start_mode=clone:{tpad_option('start', leading_pause, leading_frames)}[vlead]"
+            )
+            video_labels[0] = "[vlead]"
 
-    if len(video_labels) == 1:
-        lines.append(f"{video_labels[0]}format=yuv420p[vout]")
-    else:
-        lines.append("".join(video_labels) + f"concat=n={len(video_labels)}:v=1:a=0,format=yuv420p[vout]")
+        if len(video_labels) == 1:
+            lines.append(f"{video_labels[0]}format=yuv420p[vout]")
+        else:
+            lines.append("".join(video_labels) + f"concat=n={len(video_labels)}:v=1:a=0,format=yuv420p[vout]")
 
+    # sidechaincompress can finish at different block boundaries when the
+    # original and translated streams reach EOF at different sample counts.
+    # Align both inputs to the same exact sample timeline before ducking.
+    duck_alignment = ""
+    if keep_original and audio_labels and duck_original:
+        samples = int(float(final_dur) * SAMPLE_RATE + 0.5)
+        duck_alignment = (f",apad=whole_len={samples},atrim=end_sample={samples},"
+                          "asetpts=N/SR/TB,asetnsamples=n=1024:p=0")
     ru_chain = (
         f"[1:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"apad=whole_dur={f(final_dur)},atrim=duration={f(final_dur)},asetpts=PTS-STARTPTS,"
-        f"alimiter=limit=0.95[ru]"
+        f"alimiter=limit=0.95{duck_alignment}[ru]"
     )
     lines.append(ru_chain)
 
     if keep_original and audio_labels:
         if len(audio_labels) == 1:
-            lines.append(f"{audio_labels[0]}volume={max(0.0, min(1.0, float(orig_vol_pct) / 100.0)):.4f}[orig_ext]")
+            lines.append(f"{audio_labels[0]}volume={max(0.0, min(1.0, float(orig_vol_pct) / 100.0)):.4f}{duck_alignment}[orig_ext]")
         else:
             lines.append("".join(audio_labels) + f"concat=n={len(audio_labels)}:v=0:a=1,"
-                         f"volume={max(0.0, min(1.0, float(orig_vol_pct) / 100.0)):.4f}[orig_ext]")
+                         f"volume={max(0.0, min(1.0, float(orig_vol_pct) / 100.0)):.4f}{duck_alignment}[orig_ext]")
         lines.append(build_original_voice_mix_tail(
             "[orig_ext]", "[ru]", duck_original=duck_original, label_prefix="pause_duck"
         ))
     else:
         lines.append("[ru]anull[aout]")
 
-    script_path = os.path.join(temp_dir, "pause_sync_filter.txt")
+    script_path = os.path.join(temp_dir, "pause_audio_filter.txt" if audio_only else "pause_sync_filter.txt")
     with open(script_path, "w", encoding="utf-8") as file:
         file.write(";\n".join(lines))
     return script_path
+
+def make_audio_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: float,
+                                        final_dur: float, keep_original: bool,
+                                        orig_vol_pct: int, audio_stream_index: int | None = None,
+                                        duck_original: bool = False) -> str:
+    """Build the same continuous audio mix without any video filter branches."""
+    return make_filter_script_for_pauses(
+        temp_dir, pause_plan, video_dur, final_dur, keep_original, orig_vol_pct,
+        audio_stream_index=audio_stream_index, duck_original=duck_original,
+        audio_only=True,
+    )

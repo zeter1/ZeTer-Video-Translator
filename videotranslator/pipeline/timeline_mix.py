@@ -22,7 +22,73 @@ def run_subprocess(*args, **kwargs):
 class TimelineMixMixin:
     """Focused behavior-preserving mixin extracted for AI-local navigation."""
 
+    def _write_voice_track(self, segments, video_dur):
+        """Write non-overlapping prepared PCM once, using absolute sample positions.
+
+        Unsupported codecs/overlaps keep the full mixer. Corrupt PCM, cancellation
+        and storage failures after admission are errors, never a partial success.
+        """
+        frames = int(video_dur * SAMPLE_RATE + 0.5)
+        if frames <= 0 or frames * 4 > 0xFFFFFFFF - 64:
+            return None
+        plan = []
+        end = 0
+        for delay, path in segments:
+            self._check_cancel()
+            if not str(path).lower().endswith(".wav"):
+                return None
+            start = int(delay) * SAMPLE_RATE // 1000
+            if start < end:
+                return None
+            try:
+                with wave.open(str(path), "rb") as audio:
+                    if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(),
+                            audio.getcomptype()) != (2, 2, SAMPLE_RATE, "NONE"):
+                        return None
+                    length = audio.getnframes()
+            except (wave.Error, EOFError):
+                return None
+            if length <= 0 or start + length > frames:
+                return None
+            plan.append((start - end, path, length))
+            end = start + length
+
+        output = os.path.join(self.temp_dir, "voice_pcm.wav")
+        block = bytes(4 * SAMPLE_RATE)
+        def silence(target, remaining):
+            while remaining:
+                self._check_cancel()
+                size = min(remaining, SAMPLE_RATE)
+                target.writeframesraw(block[:4 * size])
+                remaining -= size
+
+        with wave.open(output, "wb") as target:
+            target.setparams((2, 2, SAMPLE_RATE, frames, "NONE", "PCM"))
+            for gap, path, length in plan:
+                silence(target, gap)
+                with wave.open(str(path), "rb") as audio:
+                    if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(),
+                            audio.getnframes()) != (2, 2, SAMPLE_RATE, length):
+                        raise ValueError("Формат фразы изменился при сведении")
+                    while length:
+                        self._check_cancel()
+                        size = min(length, SAMPLE_RATE)
+                        chunk = audio.readframes(size)
+                        if len(chunk) != size * 4:
+                            raise ValueError("Неполная звуковая фраза при сведении")
+                        target.writeframesraw(chunk)
+                        length -= size
+            silence(target, frames - end)
+            if target.getnframes() != frames:
+                raise ValueError("Длина речевой дорожки не совпала с планом")
+        self.log(f"      Сведение PCM за один проход, фраз {len(plan)}")
+        return output
+
     def _mix_in_batches(self, segments: list, video_dur: float) -> str:
+        if len(segments) > BATCH_SIZE:
+            pcm = self._write_voice_track(segments, video_dur)
+            if pcm:
+                return pcm
         if len(segments) <= BATCH_SIZE:
             return self._amix_batch(segments, video_dur, "final")
 

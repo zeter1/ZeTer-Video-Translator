@@ -12,10 +12,11 @@ import time
 import tempfile
 from videotranslator.config import HEAVY_PAUSE_SYNC_COUNT, SAMPLE_RATE
 from videotranslator.core.cancel import CancelledError
+from videotranslator.recovery.completion import prepare_publication, file_proof
 from videotranslator.core.diagnostics import compact_exception
 from videotranslator.media.audio import build_original_voice_mix_tail, calc_final_encode_timeout, ffmpeg_has_filter, final_video_encoder_attempts
 from videotranslator.media.process import run_subprocess as _legacy_run_subprocess
-from videotranslator.sync.pause import make_filter_script_for_pauses, sanitize_pause_plan
+from videotranslator.sync.pause import make_filter_script_for_pauses, sanitize_pause_plan, pause_frame_counts
 
 
 def run_subprocess(*args, **kwargs):
@@ -34,6 +35,11 @@ class FinalVideoSaveError(RuntimeError):
 
 def publish_video_candidate(source: str, destination: str, validate) -> None:
     """Publish without exposing an incomplete copy or replacing another file."""
+    proof = prepare_publication(source, destination)
+    if proof is not None:
+        # FFmpeg has closed the validated candidate. Flush it before publishing.
+        with open(source, "r+b") as durable:
+            os.fsync(durable.fileno())
     try:
         # Atomic, no overwrite, and no bulk I/O on the same filesystem.
         os.link(source, destination)
@@ -48,6 +54,11 @@ def publish_video_candidate(source: str, destination: str, validate) -> None:
     os.close(fd)
     try:
         shutil.copyfile(source, staged)
+        if proof is not None:
+            with open(staged, "r+b") as durable:
+                os.fsync(durable.fileno())
+            if file_proof(staged) != proof:
+                raise OSError("staged output differs from publication receipt")
         if os.path.getsize(source) != os.path.getsize(staged) or not validate(staged):
             raise RuntimeError('Копия видео не прошла проверку; исходный результат сохранён.')
         if os.name == 'nt':
@@ -61,13 +72,7 @@ def publish_video_candidate(source: str, destination: str, validate) -> None:
 
 
 def _quantize_pause_total_to_video_frames(pause_plan: list, fps: float | None) -> tuple[float, int | None]:
-    """Mirror FFmpeg tpad duration→frame quantization for Pause Sync video.
-
-    ``tpad`` converts every start/stop duration into an integer number of frames.
-    With many independent pauses, comparing the encoded video against the raw sum of
-    floating-point pause seconds accumulates a false duration mismatch.  For positive
-    durations FFmpeg's av_rescale_q nearest rounding is equivalent to floor(x + 0.5).
-    """
+    """Use exactly the frame clock used by both rendering paths."""
     try:
         frame_rate = float(fps) if fps is not None else 0.0
     except (TypeError, ValueError):
@@ -75,10 +80,7 @@ def _quantize_pause_total_to_video_frames(pause_plan: list, fps: float | None) -
     if not math.isfinite(frame_rate) or frame_rate <= 0.0:
         return sum(max(0.0, float(item.get("duration", 0.0))) for item in pause_plan), None
 
-    total_frames = 0
-    for item in pause_plan:
-        duration = max(0.0, float(item.get("duration", 0.0)))
-        total_frames += int(math.floor(duration * frame_rate + 0.5))
+    total_frames = sum(pause_frame_counts(pause_plan, frame_rate))
     return total_frames / frame_rate, total_frames
 
 
@@ -125,9 +127,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                 source_video_gap > 1.0
                 and source_video_duration < float(video_dur) * 0.80
             )
-        # Pause Sync uses FFmpeg tpad once per pause. tpad rounds every duration to an
-        # integer frame count, so the encoded video is intentionally shorter/longer than
-        # the raw floating-point pause sum by up to half a frame per pause.
+        # Both rendering paths use differences of cumulative rounded frame counts.
         uncapped_expected_video_duration = source_video_duration + effective_video_pause
     else:
         uncapped_expected_video_duration = final_dur
@@ -148,6 +148,16 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                 diagnostic(event, level=level, message=message, **details)
             except Exception:
                 pass
+
+    def encode_with_progress(cmd, timeout, log=None, cancel_event=None, heartbeat_cb=None):
+        progress_file = os.path.join(temp_dir, "ffmpeg_encode_progress.txt")
+        try:
+            os.remove(progress_file)
+        except FileNotFoundError:
+            pass
+        tracked_cmd = [cmd[0], "-nostats", "-progress", progress_file, *cmd[1:]]
+        return run_subprocess(tracked_cmd, timeout=timeout, log=log,
+                              cancel_event=cancel_event, heartbeat_cb=heartbeat_cb)
 
     duck_original = bool(
         keep_original
@@ -318,6 +328,8 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                 raise RuntimeError("Файл перенесён, но проверка video+audio не прошла.")
             remove_if_exists(build_path)
             return output_path
+        except CancelledError:
+            raise
         except Exception as exc:
             candidate = build_path if os.path.exists(build_path) else output_path
             raise FinalVideoSaveError(candidate, exc) from exc
@@ -364,6 +376,35 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
         encoder_attempts = final_video_encoder_attempts(
             ffmpeg, len(pause_plan), final_dur, log=log, diagnostic=diagnostic
         )
+        # R7: keep legacy encoding as the explicit fallback for unproved timelines.
+        if len(pause_plan) >= HEAVY_PAUSE_SYNC_COUNT or final_dur >= 3600:
+            try:
+                from videotranslator.media.fragment_assembly import build_fragmented_candidate
+                fragment_args = next((args for _name, args in encoder_attempts
+                                      if args[1] in ("h264_nvenc", "libx264")), None)
+                if fragment_args is not None:
+                    fragment_candidate = build_fragmented_candidate(
+                        ffmpeg, ffprobe, input_video, russian_audio, temp_dir, output_path,
+                        source_timing, pause_plan, video_dur, final_dur, keep_original,
+                        orig_vol_pct, audio_stream_index, duck_original, fragment_args,
+                        encode_timeout, run_subprocess, cancel_event, diag)
+                    valid, _ = validate_candidate(fragment_candidate, encoder_name="fragment recovery")
+                    if valid:
+                        return move_checked_result(fragment_candidate)
+                    remove_if_exists(fragment_candidate)
+                    diag("fragment_fallback", level="warning", message="Проверка итоговых аудио- и видеопотоков не пройдена.")
+            except (CancelledError, FinalVideoSaveError):
+                raise
+            except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                # The recovery attempt consumed its time budget (or stalled).
+                # Keep durable fragments for restart; do not begin a new full
+                # encode with a fresh timeout.
+                diag("fragment_timeout", level="warning", message=str(exc))
+                raise
+            except Exception as exc:
+                diag("fragment_fallback", level="warning", message=str(exc))
+                if log:
+                    log(f"      Сборка без восстановления фрагментов: {exc}")
         for attempt_index, (encoder_name, video_args) in enumerate(encoder_attempts, 1):
             build_path = os.path.join(temp_dir, f"final_build_pause_{attempt_index:02d}.mp4")
             remove_if_exists(build_path)
@@ -382,7 +423,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                     timeout_sec=encode_timeout,
                     command=cmd,
                 )
-                result = run_subprocess(
+                result = encode_with_progress(
                     cmd,
                     timeout=encode_timeout,
                     log=log,
@@ -424,8 +465,8 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                     )
                 if log:
                     log(f"      ⚠️ {encoder_name} не принят: {last_error[-700:]}")
-            except subprocess.TimeoutExpired:
-                last_error = f"{encoder_name}: timeout {encode_timeout}с"
+            except subprocess.TimeoutExpired as exc:
+                last_error = f"{encoder_name}: timeout {exc.timeout}с"
                 diag(
                     "video_encoder_attempt_failed",
                     level="warning",
@@ -433,7 +474,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                     encoder_name=encoder_name,
                     command=cmd,
                     elapsed_sec=round(time.monotonic() - attempt_started_at, 3),
-                    timeout_sec=encode_timeout,
+                    timeout_sec=exc.timeout,
                 )
                 if log:
                     log(f"      ⚠️ {last_error}")
@@ -517,7 +558,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             timeout_sec=copy_timeout,
             command=copy_cmd,
         )
-        result = run_subprocess(copy_cmd, timeout=copy_timeout, log=log, cancel_event=cancel_event)
+        result = encode_with_progress(copy_cmd, timeout=copy_timeout, log=log, cancel_event=cancel_event, heartbeat_cb=diagnostic)
         copy_valid = False
         if result.returncode == 0:
             copy_valid, _ = validate_candidate(copy_path, encoder_name="stream copy", return_code=result.returncode)
@@ -601,7 +642,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                 timeout_sec=encode_timeout,
                 command=cmd,
             )
-            result = run_subprocess(
+            result = encode_with_progress(
                 cmd,
                 timeout=encode_timeout,
                 log=log,
@@ -639,8 +680,8 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                 )
             if log:
                 log(f"      ⚠️ {encoder_name} не принят: {last_error[-700:]}")
-        except subprocess.TimeoutExpired:
-            last_error = f"{encoder_name}: timeout {encode_timeout}с"
+        except subprocess.TimeoutExpired as exc:
+            last_error = f"{encoder_name}: timeout {exc.timeout}с"
             diag(
                 "video_encoder_attempt_failed",
                 level="warning",
@@ -648,7 +689,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                 encoder_name=encoder_name,
                 command=cmd,
                 elapsed_sec=round(time.monotonic() - attempt_started_at, 3),
-                timeout_sec=encode_timeout,
+                timeout_sec=exc.timeout,
             )
             if log:
                 log(f"      ⚠️ {last_error}")

@@ -1,4 +1,4 @@
-"""Reproducible Windows PyInstaller build for Video Translator PRO.
+"""Reproducible Windows PyInstaller build for ZeTer Video Translator.
 
 Default is ONEDIR because native/ML dependencies are easier to diagnose and
 more reliable there. Pass --onefile only after the ONEDIR artifact works on the
@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_NAME = "VideoTranslatorPRO"
+APP_NAME = "ZeTer-Video-Translator"
 
 # These packages are imported lazily/dynamically in the application, so a
 # frozen build must explicitly collect them. Local model DATA is intentionally
@@ -65,6 +65,19 @@ def main() -> None:
         "--name",
         APP_NAME,
     ]
+    assets = ROOT / "videotranslator" / "ui" / "desktop" / "assets"
+    cmd.extend(["--add-data", f"{assets}{os.pathsep}videotranslator/ui/desktop/assets"])
+    if sys.platform == "win32":
+        from importlib.util import find_spec
+        sdk = find_spec("webview")
+        if not sdk or not sdk.origin:
+            raise SystemExit("Install the Windows dependencies in requirements.txt before building.")
+        lib = Path(sdk.origin).parent / "lib"
+        for name in ("Microsoft.Web.WebView2.Core.dll", "runtimes"):
+            source = lib / name
+            destination = "webview/lib/runtimes" if source.is_dir() else "webview/lib"
+            cmd.extend(["--add-data", f"{source}{os.pathsep}{destination}"])
+        cmd.extend(["--hidden-import", "clr", "--collect-all", "pythonnet", "--collect-all", "clr_loader"])
     for package in COLLECT_ALL:
         cmd.extend(["--collect-all", package])
     for distribution in COPY_METADATA:
@@ -109,7 +122,7 @@ def main() -> None:
     if args.onefile:
         print("NOTE: onefile is NOT a substitute for representative Windows runtime verification.")
     else:
-        print("Next: launch dist\\VideoTranslatorPRO\\VideoTranslatorPRO.exe on Windows from Explorer.")
+        print("Next: launch dist\\ZeTer-Video-Translator\\ZeTer-Video-Translator.exe on Windows from Explorer.")
 
 
 if __name__ == "__main__":

@@ -16,15 +16,7 @@ python tools/verify_project.py
 
 Checks compile, legacy API/program directory, recovery startup guard, CODE_MAP v3 canonical ownership, deterministic task routing, hard source budgets, targeted-test routing, context benchmark and the complete discovered regression suite (minimum baseline: 43 tests).
 
-## Whisper FP32 regression
-
-`tests/test_whisper_precision.py` reproduces a model boundary where FP16 produces NaN on CUDA. Four offline regressions check successful CUDA-requested transcription with FP32, merging chunks and shifted segment/word timestamps, prompt cancellation and propagation of unrelated decoder errors. The tests do not load a real model or GPU.
-
-The supplied 2026.10.14.18 archive reports a successful real-world GTX 1660 SUPER transcription of the same short sample with FP32. This does not prove packaged EXE, full GUI or end-to-end video translation. FP32 can consume more VRAM than FP16.
-
 ## Safe execution and synthetic media
-
-The regular Windows CI job measures line and branch coverage for `video_translator.py` and `videotranslator/` using the existing offline regression suite. After the suite passes, download `coverage.xml` (Cobertura) from the run's `zeter-coverage` artifact. For coverage of `main`, select the push run with the matching commit SHA. Opt-in FFmpeg scenarios and the packaged executable are verified separately.
 
 Imports do not launch the GUI. Do not call `bootstrap.main()` or instantiate `App` for offline verification: those use real settings and diagnostics. `VideoTranslator` creates a TTS cache in its constructor; offline tests patch `videotranslator.tts.cache.get_tts_cache_dir` to a temporary directory before constructing it. Pipeline tests also mock Whisper, extraction, network requests and checkpoint paths. Changing cwd/TEMP alone does not isolate program-relative state.
 
@@ -57,6 +49,8 @@ Task Manager termination during pip/model installation or live model/network dow
 
 ## Runtime-only evidence
 
+`tests/test_whisper_precision.py` reproduces a model boundary that rejects FP16 and verifies successful CUDA-requested transcription, complete merging of two chunks with segment/word offsets, cancellation before the next chunk, and propagation of unrelated decoder errors. The fake model does not prove live GPU operation. A short real-audio check on a GTX 1660 SUPER reproduced the FP16 NaN error and recognized the same sample in FP32. This does not prove completion of a full translation, all GPU models, or memory requirements of larger Whisper models. FP32 retains CUDA but can use more GPU memory than FP16.
+
 `test_encoder_inventory.py` checks one shared probe, transient failure followed by success, unparseable output, cancellation and misleading description text. Opt-in execution queries installed FFmpeg and verifies reuse for present/absent names without encoding or touching runtime state. These checks do not establish GPU availability or hardware encode speed.
 
 `test_video_stream_selection.py` asserts cover-excluding selection in copy, reencode and Pause Sync graphs. Its opt-in real FFmpeg fixture contains a red attached cover and blue video; decoded output is blue in ordinary and paused assembly. The MP4 muxer may reorder cover streams, so the real fixture alone does not reproduce cover-first ordering: command checks and the documented FFmpeg `V` selector establish that boundary. Existing Pause Sync content tests verify unaffected timing.
@@ -86,3 +80,14 @@ Unit/static checks do not prove live Whisper/GPU, Edge TTS/gTTS/VPN, NVENC or lo
 `tests/test_pause_media.py` now passes source FPS into Pause Sync so the regression fixture exercises the production frame-quantized `tpad` path. On the same FFmpeg 7.1.5 environment, the unmodified Pass 8 fixture produced ~3.92–3.96 s video for a 5 s expected timeline; Pass 9 produces the expected padded timeline and preserves post-pause content.
 
 `tests/test_final_audio_integration.py` additionally proves that a source whose selected video stream is severely truncated relative to the media timeline is rejected instead of being published as a successful translation.
+
+## 2026-12-21 — Финальная приёмка восстановления R8
+
+R8 COMPLETE / RELEASE_READY_SCOPED / 8 из 8 (100% согласованного объёма). F1: 388/388 тестов, 0 failures/errors/skipped, 7/7 проектных проверок, exit 0; VT_RUN_MEDIA_TESTS=1 и VT_RUN_NVENC_TESTS=1.
+
+D: очередь, аварийное восстановление, защита чужого MP4, durable intent/receipt, отсутствие повторной работы. Исправлен старый код языка без label (batch_start.py), добавлен test_queue_language_resume.py. E: реальный Tk GUI, Whisper Base CUDA / Argos EN→RU / Piper Dmitri, 18 файлов подтверждены после Fast Startup. Восстановлены ASR, 2/2 перевода из кэша и озвучка, 0 новых запросов, 0 дубликатов, MP4 1920×1080 25 FPS. Исправлена преждевременная инициализация локального маршрута при полностью валидном кэше (pipeline/process.py), усилен test_stage_resume.py.
+
+Полный перезапуск ядра Windows исключён владельцем (WAIVED_BY_OWNER_NOT_TESTED); подтверждён Fast Startup и новый PID. Реальный перевод проверен на синтетическом Full HD 5,883 с, не на многочасовом видео. Edge TTS вернул HTTP 403, локальный Piper завершил озвучку. Нативный GUI и тяжёлая фрагментация проверены в отдельных синтетических контурах; отключение питания и принудительное завершение активного FFmpeg не доказаны. Новый EXE не собирался и публикация не выполнялась.
+
+Доказательства и откат: repair_evidence/restart_fragments_20261218_160128_749/r8_f_final_20261221/R8_FINAL_ACCEPTANCE.md, r8_final_release_manifest.json.
+

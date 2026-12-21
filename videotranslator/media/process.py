@@ -6,6 +6,7 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+import threading
 import time
 from videotranslator.core.paths import get_bundled_resource_dir, get_program_dir
 from videotranslator.core.cancel import CancelledError
@@ -81,10 +82,113 @@ def log_subprocess_result(result: subprocess.CompletedProcess, cmd: list, log=No
         log(f"      stdout (хвост): {stdout}")
 
 
-def run_subprocess(cmd: list, timeout: int, log=None, cancel_event=None,
-                   heartbeat_cb=None) -> subprocess.CompletedProcess:
+def read_encode_progress(path):
+    """Read the latest complete FFmpeg -progress record, not a partial write."""
     try:
-        if cancel_event is None:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 32768))
+            data = f.read()
+        if not data.endswith(b"\n"):
+            data = data.rsplit(b"\n", 1)[0] + b"\n" if b"\n" in data else b""
+        record, latest = {}, {}
+        for line in data.decode("ascii", errors="ignore").splitlines():
+            key, sep, value = line.partition("=")
+            if not sep:
+                continue
+            record[key] = value.strip()
+            if key == "progress":
+                if value.strip() in ("continue", "end") and "out_time_us" in record:
+                    latest = record
+                record = {}
+        return latest
+    except OSError:
+        return {}
+
+
+def _bounded_capture(cmd, timeout, cancel_event, limit, consume_stdout=None):
+    """Bound combined pipe bytes while the child is alive, not after communicate."""
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("invalid capture limit")
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError()
+    started = time.monotonic()
+    process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, creationflags=no_console_creationflags())
+    buffers = [bytearray(), bytearray()]
+    lock = threading.Lock()
+    overflow = threading.Event()
+    failures = []
+
+    def read_pipe(pipe, target):
+        try:
+            while not overflow.is_set():
+                chunk = pipe.read1(65536)
+                if not chunk:
+                    return
+                if target is buffers[0] and consume_stdout is not None:
+                    consume_stdout(chunk)
+                    continue
+                with lock:
+                    if len(buffers[0]) + len(buffers[1]) + len(chunk) > limit:
+                        overflow.set()
+                        return
+                    target.extend(chunk)
+        except Exception as exc:
+            # Relay reader/stream validator failures to the owning thread.
+            failures.append(exc)
+
+    readers = [threading.Thread(target=read_pipe, args=(pipe, target), daemon=True)
+               for pipe, target in zip((process.stdout, process.stderr), buffers)]
+    try:
+        for reader in readers:
+            reader.start()
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError()
+            if overflow.is_set():
+                raise ValueError("subprocess capture limit exceeded")
+            if failures:
+                raise failures[0]
+            if process.poll() is not None and not any(r.is_alive() for r in readers):
+                break
+            if timeout is not None and time.monotonic() - started >= timeout:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            time.sleep(.025)
+        # Recheck flags after EOF to avoid a fast-exiting overflowing child.
+        if overflow.is_set():
+            raise ValueError("subprocess capture limit exceeded")
+        if failures:
+            raise failures[0]
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError()
+        return subprocess.CompletedProcess(cmd, process.returncode,
+                    buffers[0].decode("utf-8", "replace"), buffers[1].decode("utf-8", "replace"))
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        for reader in readers:
+            if reader.ident is not None:
+                reader.join()
+        process.stdout.close()
+        process.stderr.close()
+
+
+def run_subprocess(cmd: list, timeout: int, log=None, cancel_event=None,
+                   heartbeat_cb=None, *, max_capture_bytes=None, consume_stdout=None) -> subprocess.CompletedProcess:
+    # Only explicit probe callers opt in; leave the legacy FFmpeg progress
+    # and watchdog path unchanged.
+    if consume_stdout is not None and max_capture_bytes is None:
+        raise ValueError("streaming needs a bounded stderr")
+    if max_capture_bytes is not None:
+        if heartbeat_cb is not None or "-progress" in cmd:
+            raise ValueError("bounded capture cannot consume encode progress")
+        result = _bounded_capture(cmd, timeout, cancel_event, max_capture_bytes, consume_stdout)
+        log_subprocess_result(result, cmd, log=log)
+        return result
+    try:
+        progress_path = cmd[cmd.index("-progress") + 1] if "-progress" in cmd else None
+        if cancel_event is None and progress_path is None:
             result = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -106,9 +210,20 @@ def run_subprocess(cmd: list, timeout: int, log=None, cancel_event=None,
             creationflags=no_console_creationflags(),
         )
         last_heartbeat_at = started_at
+        last_report_at = started_at - 2
+        last_advance = started_at
+        high_water = (0, 0, 0)
+        output_high_water = 0
+        finished_encoding = False
+        duration = None
+        if progress_path is not None:
+            try:
+                duration = float(cmd[cmd.index("-t") + 1])
+            except (ValueError, IndexError):
+                pass
 
         while True:
-            if cancel_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
                 process.kill()
                 stdout, stderr = process.communicate()
                 raise CancelledError()
@@ -124,6 +239,43 @@ def run_subprocess(cmd: list, timeout: int, log=None, cancel_event=None,
                 wait_time = 0.25
 
             now = time.monotonic()
+            if progress_path is not None:
+                record = read_encode_progress(progress_path)
+                def number(key):
+                    try:
+                        return max(0, int(record.get(key, 0)))
+                    except (TypeError, ValueError):
+                        return 0
+                state = (number("frame"), number("out_time_us"), number("total_size"))
+                try:
+                    output_size = os.path.getsize(cmd[-1])
+                except OSError:
+                    output_size = 0
+                if any(a > b for a, b in zip(state, high_water)) or output_size > output_high_water:
+                    last_advance = now
+                    high_water = tuple(max(a, b) for a, b in zip(state, high_water))
+                    output_high_water = max(output_high_water, output_size)
+                seconds = high_water[1] / 1_000_000
+                # MP4 faststart can legitimately spend a long time rewriting metadata.
+                if record.get("progress") == "end" or (
+                    duration and duration > 0 and seconds >= max(duration - 2, duration * 0.98)
+                ):
+                    finished_encoding = True
+                if record and heartbeat_cb and now - last_report_at >= 2:
+                    try:
+                        heartbeat_cb("video_encode_progress", message="FFmpeg: прогресс кодирования.",
+                                     encoded_seconds=seconds, frame=high_water[0],
+                                     output_size=output_high_water, speed=record.get("speed", ""))
+                    except Exception:
+                        pass
+                    last_report_at = now
+                # Conservative no-progress watchdog; never confuse faststart with a hang.
+                if not finished_encoding and now - last_advance >= 600:
+                    process.kill()
+                    stdout, stderr = process.communicate()
+                    if log:
+                        log("      ⚠️ FFmpeg: 10 минут без продвижения кадров или размера файла.")
+                    raise subprocess.TimeoutExpired(cmd, 600, output=stdout, stderr=stderr)
             if (log or heartbeat_cb) and now - last_heartbeat_at >= 60:
                 executable = os.path.basename(str(cmd[0])) if cmd else "процесс"
                 elapsed = int(now - started_at)
@@ -142,6 +294,17 @@ def run_subprocess(cmd: list, timeout: int, log=None, cancel_event=None,
 
             try:
                 stdout, stderr = process.communicate(timeout=wait_time)
+                if progress_path is not None and heartbeat_cb:
+                    record = read_encode_progress(progress_path)
+                    if record:
+                        try:
+                            heartbeat_cb("video_encode_progress", message="FFmpeg: итог кодирования.",
+                                         encoded_seconds=max(high_water[1], int(record.get("out_time_us", 0))) / 1_000_000,
+                                         frame=max(high_water[0], int(record.get("frame", 0))),
+                                         output_size=max(output_high_water, os.path.getsize(cmd[-1])),
+                                         speed=record.get("speed", ""))
+                        except Exception:
+                            pass
                 result = subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
                 log_subprocess_result(result, cmd, log=log)
                 return result
@@ -149,7 +312,7 @@ def run_subprocess(cmd: list, timeout: int, log=None, cancel_event=None,
                 continue
     except subprocess.TimeoutExpired as exc:
         if log:
-            log(f"      ⚠️ ffmpeg timeout: {timeout}с")
+            log(f"      ⚠️ ffmpeg timeout: {exc.timeout}с")
             log(f"      ⚠️ Команда внешнего процесса: {format_subprocess_command(cmd)}")
             stderr = redact_diagnostic_text((getattr(exc, "stderr", "") or "")[-4000:], max_len=4000).strip()
             if stderr:

@@ -246,12 +246,7 @@ def polish_tts_audio(ffmpeg: str, src: str, dst: str, log=None, cancel_event=Non
         "aresample={}".format(SAMPLE_RATE),
         "aformat=sample_fmts=fltp:channel_layouts=stereo",
     ]
-    if settings["noise_reduction"] and ffmpeg_has_filter(ffmpeg, "afftdn", log=log):
-        filter_parts.append("afftdn=nf=-25")
-    if settings["highpass_hz"] > 0:
-        filter_parts.append(f"highpass=f={settings['highpass_hz']}")
-    if settings["lowpass_hz"] > 0:
-        filter_parts.append(f"lowpass=f={settings['lowpass_hz']}")
+    # Apply the chosen EQ and noise reduction once, at final mastering.
     filter_parts.append("alimiter=limit={:.2f}".format(VOICE_LIMIT))
     filters = ",".join(filter_parts)
     cmd = [

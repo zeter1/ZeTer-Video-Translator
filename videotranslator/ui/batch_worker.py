@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from videotranslator.core.compat_bridge import call_legacy_override
 
-from tkinter import messagebox
+from videotranslator.ui import dialogs as messagebox
 import os
 import time
 import traceback
 from videotranslator.core.diagnostics import classify_exception, compact_exception
+from videotranslator.core.cancel import CancelledError
+from videotranslator.recovery.completion import (publication_hook, checkpoint_cleanup_hook,
+    make_receipt, matches_receipt)
+from videotranslator.recovery.stages import _identity, _digest
+from pathlib import Path
 from videotranslator.media.process import find_ffmpeg as _legacy_find_ffmpeg, find_ffprobe as _legacy_find_ffprobe
 from videotranslator.media.video import output_has_video_and_audio as _legacy_output_has_video_and_audio
 from videotranslator.network.translation_circuit import SharedTranslationCircuit
@@ -58,6 +63,8 @@ class UIBatchWorkerMixin:
             queue_initialized and task_id and hasattr(self, "_on_task_batch_finished")
         )
         batch_started_at = time.monotonic()
+        receipt_settings = _digest([batch_state.get("settings") or {},
+            voice, model, keep, volume, target_info, review, audio_settings])
         # Shared across all VideoTranslator instances in this batch.  If Google
         # repair hits a rate limit on one video, following videos keep using
         # local translation instead of reopening a fresh request storm.
@@ -96,9 +103,17 @@ class UIBatchWorkerMixin:
                 return False
 
         def save_state_safely():
+            # The primary queue is authoritative. Never treat a legacy mirror
+            # write as an acknowledgement from a missing/stale/failed owner.
+            if queue_initialized:
+                if (not hasattr(self, "_save_task_queue_state_from_worker")
+                        or self._save_task_queue_state_from_worker(batch_state) is not True):
+                    return False
+            legacy_saved = False
             try:
                 save_batch_recovery_state(batch_state)
-            except OSError as exc:
+                legacy_saved = True
+            except (OSError, TypeError, ValueError) as exc:
                 self._problem(
                     "batch_recovery_save_failed",
                     level="warning",
@@ -110,8 +125,11 @@ class UIBatchWorkerMixin:
                         "message": compact_exception(exc),
                     },
                 )
-            if queue_initialized and hasattr(self, "_save_task_queue_state_from_worker"):
-                self._save_task_queue_state_from_worker(batch_state)
+            return queue_initialized or legacy_saved
+
+        def owned_output(entry, idx):
+            return (matches_receipt(entry, task_id, idx, receipt_settings, self._cancel_event)
+                    and verified_output(entry.get("output_path")))
 
         try:
             problem_log_path = str(self.problem_logger.problem_path) if self.problem_logger else "не создан"
@@ -155,7 +173,13 @@ class UIBatchWorkerMixin:
                     source_changed = False
                     if file_path and os.path.isfile(file_path):
                         source_changed = input_signature_changed(input_info, input_file_signature(file_path))
-                    if verified_output(existing_output) and not source_changed:
+                    try:
+                        receipt_ok = (owned_output(entry, idx) if "completion_receipt" in entry
+                                      else verified_output(existing_output))
+                    except CancelledError:
+                        cancelled = True
+                        break
+                    if receipt_ok and not source_changed:
                         continue
                     successful = max(0, successful - 1)
                     entry.update({
@@ -193,6 +217,19 @@ class UIBatchWorkerMixin:
                 self._log(f"\n[{idx}/{total}] ▶ {os.path.basename(file_path)}")
                 file_started_at = time.monotonic()
                 if not file_path or not os.path.isfile(file_path):
+                    # A passthrough move can leave only the receipt and destination.
+                    try:
+                        recovered_output = owned_output(entry, idx)
+                    except CancelledError:
+                        cancelled = True
+                        break
+                    if recovered_output:
+                        entry.update(status="succeeded", elapsed_sec=0.0, last_error="")
+                        if not save_state_safely():
+                            entry["status"] = "processing"
+                            raise OSError("completion queue commit failed")
+                        successful += 1
+                        continue
                     entry.update({
                         "status": "missing",
                         "elapsed_sec": 0.0,
@@ -224,7 +261,11 @@ class UIBatchWorkerMixin:
                     # его и не считаем завершённым — ниже будет выбрано новое уникальное имя.
                     output_path = ""
                 if output_path and os.path.exists(output_path):
-                    verified_existing = verified_output(output_path)
+                    try:
+                        verified_existing = owned_output(entry, idx)
+                    except CancelledError:
+                        cancelled = True
+                        break
                     if verified_existing:
                         successful += 1
                         entry.update({
@@ -232,7 +273,10 @@ class UIBatchWorkerMixin:
                             "elapsed_sec": 0.0,
                             "last_error": "",
                         })
-                        save_state_safely()
+                        if not save_state_safely():
+                            entry["status"] = "processing"
+                            successful -= 1
+                            raise OSError("completion queue commit failed")
                         self._problem(
                             "batch_file_recovered_from_verified_output",
                             message="Найден и проверен готовый MP4 прерванной задачи; повторная обработка не нужна.",
@@ -261,6 +305,10 @@ class UIBatchWorkerMixin:
                         target_info.get("suffix", "_TR"),
                         ".mp4",
                     )
+                if self._cancel_event.is_set():
+                    cancelled = True
+                    break
+                entry.pop("completion_receipt", None)
                 entry.update({
                     "input": current_input,
                     "status": "processing",
@@ -288,6 +336,23 @@ class UIBatchWorkerMixin:
                 )
                 translator.shared_translation_circuit = shared_translation_circuit
                 self._active_translator = translator
+                source_identity = _identity(Path(file_path))
+
+                def record_publication(candidate, destination, kind):
+                    receipt = make_receipt(task_id, idx, current_input, receipt_settings,
+                                           source_identity, candidate, destination, kind, self._cancel_event)
+                    previous_output = entry["output_path"]
+                    entry["completion_receipt"] = receipt
+                    entry["output_path"] = receipt["output_path"]
+                    if not save_state_safely():
+                        entry.pop("completion_receipt", None)
+                        entry["output_path"] = previous_output
+                        raise OSError("publication intent was not durably committed")
+                    return receipt["output_proof"]
+
+                cleanups = []
+                token = publication_hook.set(record_publication)
+                cleanup_token = checkpoint_cleanup_hook.set(cleanups)
                 try:
                     file_ok = translator.process(
                         file_path,
@@ -363,10 +428,24 @@ class UIBatchWorkerMixin:
                         elapsed_sec=entry["elapsed_sec"],
                     )
                 finally:
+                    publication_hook.reset(token)
+                    checkpoint_cleanup_hook.reset(cleanup_token)
                     if self._active_translator is translator:
                         self._active_translator = None
                     self._safe_after(0, self._close_vpn_notice)
-                    save_state_safely()
+                    committed = save_state_safely()
+                    receipt = entry.get("completion_receipt")
+                    if entry.get("status") == "succeeded" and receipt:
+                        if not committed:
+                            entry["status"] = "processing"
+                            successful = max(0, successful - 1)
+                            raise OSError("completion queue commit failed")
+                        if queue_owned and cleanups and hasattr(self, "_release_completed_checkpoints"):
+                            try:
+                                self._release_completed_checkpoints(task_id, idx, receipt, cleanups)
+                            except Exception as exc:
+                                self._problem("completed_checkpoint_cleanup_failed",
+                                              level="warning", exception=compact_exception(exc))
 
                 if queue_owned and hasattr(self, "_set_progress_for_task"):
                     self._safe_after(300, self._set_progress_for_task, task_id, 0, "")

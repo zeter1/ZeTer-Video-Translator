@@ -15,7 +15,8 @@ from videotranslator.recovery.translation import save_translation_checkpoint
 from videotranslator.translation.batching import build_translation_batch, parse_translation_batch, split_translation_text
 from videotranslator.translation.local.manager import LocalTranslationManager
 from videotranslator.translation.quality import InvalidTranslationResponseError, ensure_valid_translation_response
-from videotranslator.translation.quality_checker import inspect as inspect_local_translation
+from videotranslator.translation.quality_checker import inspect as inspect_local_translation, prefer_repair
+from videotranslator.translation.context import polish_course
 
 
 class TranslationMixin:
@@ -276,6 +277,7 @@ class TranslationMixin:
             try:
                 local = manager.translate(text, source, target)
                 local_candidate, local_engine = local.text.strip(), local.engine
+                local_candidate = polish_course(text, local_candidate, getattr(self, "course_topic", ""))
                 inspection = inspect_local_translation(text, local_candidate, source, target)
                 self._problem(
                     "local_translation_completed", message="Сегмент переведён локальным движком.",
@@ -300,6 +302,9 @@ class TranslationMixin:
         try:
             repaired = self._translate_google_segment(text, index=index, attempts=attempts)
             if local_candidate:
+                repaired = polish_course(text, repaired, getattr(self, "course_topic", ""))
+                if not prefer_repair(inspection, inspect_local_translation(text, repaired, source, target)):
+                    return local_candidate
                 self._problem(
                     "translation_google_repair_applied", message="Google использован только для проблемного локального сегмента.",
                     segment_index=index, local_engine=local_engine, source_language=source, target_language=target,
@@ -449,21 +454,65 @@ class TranslationMixin:
             text = str(record.get("source") or "").strip()
             try:
                 local = local_batch_results[position] if local_batch_results is not None else manager.translate(text, source, target)
-                inspection = inspect_local_translation(text, local.text, source, target)
-                local_candidates[index] = (local.text, local.engine, inspection)
+                candidate = polish_course(text, local.text, getattr(self, "course_topic", ""))
+                inspection = inspect_local_translation(text, candidate, source, target)
+                local_candidates[index] = (candidate, local.engine, inspection)
                 if inspection["ok"]:
-                    results[index] = local.text
-                    record["translated"] = local.text
+                    results[index] = candidate
+                    record["translated"] = candidate
                 else:
                     repair_records.append((index, record))
             except Exception as exc:
                 local_failures.append((index, record, exc))
                 repair_records.append((index, record))
 
+        # Check only doubtful rows with the other installed local model.
+        # A local alternative can resolve the warning without sending text online.
+        if (repair_records and getattr(self, "audio_settings", {}).get("auto_ru") and source == "en" and target == "ru"
+                and "marian" in getattr(self, "_local_backends", ())):
+            alternate = [(i, row) for i, row in repair_records
+                         if i in local_candidates and local_candidates[i][1] == "marian"]
+            if alternate and "argos" in self._local_backends:
+                self._check_cancel()
+                try:
+                    other = manager.translate_many([row["source"] for _, row in alternate],
+                                                   source, target, exclude="marian")
+                    if len(other) != len(alternate):
+                        raise ValueError("Неполный ответ локальной модели")
+                except CancelledError:
+                    raise
+                except Exception as exc:
+                    self._problem("alternate_translation_unavailable", level="warning",
+                                  message="Второй локальный переводчик недоступен.",
+                                  error_type=type(exc).__name__)
+                    self._local_backends = tuple(b for b in self._local_backends if b != "argos")
+                else:
+                    for (i, row), item in zip(alternate, other):
+                        self._check_cancel()
+                        candidate = polish_course(row["source"], item.text, getattr(self, "course_topic", ""))
+                        check = inspect_local_translation(row["source"], candidate, source, target)
+                        if candidate.strip() and prefer_repair(local_candidates[i][2], check):
+                            local_candidates[i] = (candidate, item.engine, check)
+                            if check["ok"]:
+                                results[i] = row["translated"] = candidate
+                    repair_records = [(i, row) for i, row in repair_records if i not in results]
+            elif alternate and not getattr(self, "_alternate_offered", False):
+                self._alternate_offered = True
+                self._problem("local_model_suggested", message="Есть фразы для проверки в Argos.",
+                              model_id="argos-en-ru")
         repaired, repair_failures = self._translate_google_records_batch(
             repair_records, attempts=attempts, segment_func=self._translate_google_segment
         ) if repair_records else ({}, [])
-        for index, value in repaired.items():
+        by_index = dict(repair_records)
+        for index, value in list(repaired.items()):
+            original = by_index[index]["source"]
+            value = polish_course(original, value, getattr(self, "course_topic", ""))
+            check = inspect_local_translation(original, value, source, target)
+            if index in local_candidates and local_candidates[index][0].strip() and not prefer_repair(
+                    local_candidates[index][2], check):
+                repaired.pop(index)
+                repair_failures.append((index, by_index[index], ValueError("Повторный перевод не улучшил результат")))
+                continue
             results[index] = value
             for row_index, record in repair_records:
                 if row_index == index:

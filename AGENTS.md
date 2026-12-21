@@ -1,4 +1,4 @@
-# AGENTS.md — Video Translator PRO / Codex Context v4
+# AGENTS.md — ZeTer Video Translator / Codex Context v4
 
 Goal: **route first, then read ~50–150 source lines**. Do not inspect the repository recursively for a local task.
 
@@ -66,6 +66,10 @@ Keep historical `import video_translator as vt` and monkeypatch compatibility vi
 Runtime is not source: `logs/`, `Логи проблем/`, `translated_texts/`, `tts_cache/`, `work/`, `__pycache__/`.
 
 Do not delete source videos. Final success requires verified MP4 video+audio. Recovery/checkpoint is a data-safety contract.
+
+## Version and verification
+
+Follow [the version procedure](docs/ARCHITECTURE.md#application-version) once per delivered update and record the same version in the root CHANGELOG.
 
 ## Verification truthfulness
 

@@ -5,7 +5,7 @@ cd /d "%~dp0"
 set PYTHONUTF8=1
 
 echo ================================================
-echo   Сборка VideoTranslatorPRO.exe
+echo   Сборка ZeTer-Video-Translator.exe
 echo   По умолчанию: надёжный ONEDIR build
 echo ================================================
 
@@ -44,7 +44,7 @@ echo Запускаю сборку...
 if errorlevel 1 goto :fail
 
 echo.
-echo Готово. Результат находится в dist\VideoTranslatorPRO\
+echo Готово. Результат находится в dist\ZeTer-Video-Translator\
 pause
 exit /b 0
 

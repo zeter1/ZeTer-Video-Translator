@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 import threading
+import queue
+import os
+import sys
 import tkinter as tk
 from videotranslator.core.diagnostics import classify_exception, compact_exception, redact_diagnostic_text
 from videotranslator.diagnostics.problem_logger import ProblemLogger
@@ -23,8 +26,22 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Видео Переводчик PRO — автоязык → выбранный язык")
-        self.root.geometry("760x930")
+        self.root.title("ZeTer Video Translator")
+        height = min(750, max(570, self.root.winfo_screenheight() - 115))
+        self.desktop = None
+        self.light_theme = False
+        self.voice_mode = "auto"
+        self.pronunciation = ""
+        self.show_notifications = True
+        modern = os.name == "nt" and "--classic" not in sys.argv
+        if modern:
+            width = max(690, min(1366, self.root.winfo_screenwidth() - 70))
+            height = max(540, min(820, self.root.winfo_screenheight() - 115))
+            self.root.configure(bg="#101115")
+        else:
+            width = 820
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(690, 540)
         self.root.resizable(True, True)
 
         self.config_file = Path.home() / ".video_translator_max_quality_sync.json"
@@ -34,6 +51,8 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
         self._closing = False
         self._suspend_save = True
         self._settings_save_after_id = None
+        self._ui_events = queue.SimpleQueue()
+        self._ui_pump = self.root.after(25, self._drain_ui_events)
         self._worker_thread = None
         self._task_queue_lock = threading.RLock()
         self._task_queue_state = {"schema_version": 1, "tasks": []}
@@ -57,18 +76,46 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
 
         self._build_ui()
         self.load_settings()
+        self._show_translation_mode()
         self._load_task_queue()
         self._suspend_save = False
         self._apply_keep_state(save=False)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        if modern:
+            from videotranslator.ui.desktop import Desktop
+            self.desktop = Desktop(self)
+            self.root._vt_desktop = self.desktop
+            from videotranslator.ui.surfaces import app_icon, titlebar
+            app_icon(self.root)
+            titlebar(self.root, light=self.light_theme)
         self._safe_after(250, self._offer_batch_recovery)
         self._safe_after(900, self.schedule_model_maintenance)
         self._safe_after(1800, self._dispatch_next_task)
 
 
+    def _drain_ui_events(self):
+        self._ui_pump = None
+        if self._closing:
+            return
+        try:
+            for _ in range(120):
+                if self._ui_events.empty() or self._closing:
+                    break
+                delay, func, args = self._ui_events.get()
+                if delay:
+                    self._safe_after(delay, func, *args)
+                else:
+                    func(*args)
+        finally:
+            if not self._closing:
+                self._ui_pump = self.root.after(25, self._drain_ui_events)
+
     def _safe_after(self, delay_ms: int, func, *args):
         if self._closing:
             return False
+        if threading.current_thread() is not threading.main_thread() and hasattr(self, "_ui_events"):
+            self._ui_events.put((delay_ms, func, args))
+            return True
         try:
             self.root.after(delay_ms, func, *args)
             return True
@@ -88,6 +135,8 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
 
 
     def _problem(self, event: str, level: str = "info", message: str = "", **details):
+        if event == "local_model_suggested" and not self._closing:
+            self._safe_after(0, self._suggest_model, details.get("model_id", ""), details.get("language", ""))
         try:
             if self.problem_logger:
                 self.problem_logger.event(event, level=level, message=message, **details)
@@ -137,9 +186,14 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
                 message=redact_diagnostic_text(text),
             )
 
+        task_id = getattr(self, "_active_task_id", None)
+
         def do_log():
             if self._closing:
                 return
+            view = getattr(self, "desktop", None)
+            if view and not view.closed:
+                view.record(text, task_id)
             self.txt_log.config(state="normal")
             self.txt_log.insert(tk.END, msg + "\n")
             self.txt_log.see(tk.END)

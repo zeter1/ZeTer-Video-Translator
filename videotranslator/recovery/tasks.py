@@ -284,6 +284,9 @@ def recover_interrupted_tasks(state: dict) -> bool:
                 and all(
                     isinstance(entry, dict)
                     and str(entry.get("status") or "") == "succeeded"
+                    # New receipt-bearing rows must be verified by the worker,
+                    # not promoted by a mere existence check at startup.
+                    and "completion_receipt" not in entry
                     and bool(str(entry.get("output_path") or "").strip())
                     and os.path.isfile(str(entry.get("output_path") or ""))
                     for entry in entries

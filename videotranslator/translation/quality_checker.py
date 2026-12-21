@@ -23,10 +23,17 @@ _PROTECTED_TOKEN_RE = re.compile(
 )
 
 
-def _numeric_tokens(text: str) -> Counter:
+def _numeric_tokens(text: str, language: str = "") -> Counter:
     values = []
     for match in _NUMERIC_TOKEN_RE.finditer(str(text or "")):
-        digits = "".join(ch for ch in match.group(0) if ch.isdigit())
+        digits = re.sub(r"[ \u00a0]", "", match.group(0))
+        if language == "en" and re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", digits):
+            digits = digits.replace(",", "")
+        digits = digits.replace(",", ".")
+        # A mixed range and separate numbers share endpoints, not digits.
+        if "-" in digits:
+            values.extend(digits.split("-"))
+            continue
         if digits:
             values.append(digits)
     return Counter(values)
@@ -88,9 +95,38 @@ def inspect(source: str, translated: str, source_lang: str = "", target_lang: st
     # e-mail addresses. These tokens are factual payload, not prose. Trigger the
     # existing selective online repair instead of silently changing them. Numeric
     # punctuation is normalized (3.14 == 3,14), but digit content/count is kept.
-    source_numbers = _numeric_tokens(src)
-    if source_numbers and _counter_missing(source_numbers, _numeric_tokens(dst)):
+    source_numbers = _numeric_tokens(src, source_code)
+    target_numbers = _numeric_tokens(dst, target_code)
+    if source_numbers and _counter_missing(source_numbers, target_numbers):
         reasons.append("numeric_token_changed")
+    if _counter_missing(target_numbers, source_numbers):
+        reasons.append("unexpected_number")
+    if src.count("%") != dst.count("%") and not re.search(r"процент|percent", dst+src, re.I):
+        reasons.append("percent_changed")
+    if source_code == "en" and target_code == "ru":
+        neg = r"\b(?:not|never|cannot|without|neither)\b|n['’]t\b"
+        if re.search(neg, src, re.I) and not re.search(
+                r"\b(?:не|нет|ни|без|нельзя|никогда|никто|ничто|никак|никому|невозможн\w*|неважн\w*)\b", dst, re.I):
+            reasons.append("negation_missing")
+        for unit, localized in ((r"\b(?:usd|dollars?)\b|\$", r"\$|доллар|usd"),
+                                (r"\b(?:kg|kilograms?)\b", r"\bкг\b|килограмм"),
+                                (r"\b(?:ms|milliseconds?)\b", r"\bмс\b|миллисекунд"),
+                                (r"\b(?:gb|gigabytes?)\b", r"\bгб\b|гигабайт")):
+            if source_numbers and re.search(unit, src, re.I) and not re.search(localized, dst, re.I):
+                reasons.append("unit_missing")
+                break
+        if re.search(r"\d\s*(?:[–—-]|\bto\b)\s*\$?\d",src,re.I) and not re.search(
+                r"\d\s*(?:[–—-]|\bдо\b|\bи\b)\s*\$?\d",dst,re.I):
+            reasons.append("range_changed")
+        if ((src.count(",") >= 2 and dst.count(",")+2 <= src.count(",") and len(dst) < .75*len(src))
+                or (re.search(r"\belections?\b",src,re.I) and not re.search("выбор|избират",dst,re.I))
+                or (re.search(r"\bpolitics\b",src,re.I) and not re.search("политик|политич",dst,re.I))):
+            reasons.append("list_incomplete")
+        if len(src) > 60 and len(dst) < .52 * len(src) and "too_short" not in reasons:
+            reasons.append("possible_omission")
+        if re.search(r"\byou(?:r|rs)?\b",src,re.I) and re.search(
+                r"\b(?:ты|тебе|тебя|твой|твоя|твои|твою)\b",dst,re.I):
+            reasons.append("informal_address")
     source_protected = _protected_tokens(src)
     if source_protected and _counter_missing(source_protected, _protected_tokens(dst)):
         reasons.append("protected_token_changed")
@@ -161,3 +197,29 @@ def inspect(source: str, translated: str, source_lang: str = "", target_lang: st
         "similarity": round(similarity, 4),
         "repair": bool(reasons),
     }
+
+
+FACT_WARNINGS = {"numeric_token_changed", "unexpected_number", "unit_missing",
+                 "negation_missing", "range_changed", "percent_changed", "protected_token_changed",
+                 "list_incomplete"}
+
+
+def prefer_repair(local_check, repaired_check):
+    """Do not introduce a new factual error to repair a less serious warning."""
+    def score(report):
+        issues = set(report["reasons"])
+        return (len(issues & FACT_WARNINGS), len(issues))
+    return (repaired_check["ok"] or
+            (not (set(repaired_check["reasons"]) & FACT_WARNINGS -
+                  set(local_check["reasons"])) and score(repaired_check) < score(local_check)))
+
+
+def review_flags(source, translated, src_lang="en", dst_lang="ru"):
+    issues = inspect(source, translated, src_lang, dst_lang)["reasons"]
+    names = {"numeric_token_changed":"числа", "unexpected_number":"добавлено число",
+             "percent_changed":"проценты", "range_changed":"диапазон", "unit_missing":"единицы",
+             "negation_missing":"отрицание", "list_incomplete":"перечисление",
+             "informal_address":"обращение на «ты»", "possible_omission":"пропуск",
+             "too_short":"короткий перевод", "protected_token_changed":"ссылка",
+             "empty":"пустая строка", "mostly_unchanged":"нет перевода"}
+    return list(dict.fromkeys(names.get(x, "исходные слова") for x in issues))

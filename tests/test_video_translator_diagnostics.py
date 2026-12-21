@@ -723,7 +723,7 @@ class BatchRecoveryTests(unittest.TestCase):
             self.assertEqual(saved["files"][0]["status"], "succeeded")
             self.assertIsNone(app._resume_batch_state)
 
-    def test_worker_reuses_only_verified_existing_output(self):
+    def test_worker_preserves_verified_legacy_succeeded_output(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             directory = Path(temp_dir)
             input_path = directory / "one.mp4"
@@ -736,7 +736,7 @@ class BatchRecoveryTests(unittest.TestCase):
             state = vt.create_batch_recovery_state(
                 [str(input_path)], str(output_dir), {"voice": "voice", "model": "small"}
             )
-            state["files"][0].update({"status": "processing", "output_path": str(output_path)})
+            state["files"][0].update({"status": "succeeded", "output_path": str(output_path)})
             app = self._worker_app()
 
             with mock.patch.object(vt, "VideoTranslator") as translator_class, \
@@ -1138,6 +1138,8 @@ class NetworkAndCacheTests(unittest.TestCase):
             translator.tts_cache = vt.TTSCache(Path(temp_dir))
             translator._sleep_or_cancel = mock.Mock(side_effect=AssertionError("VPN wait must not run"))
             translator._run_edge_tts = mock.Mock(side_effect=AssertionError("Edge must be bypassed"))
+            # Exercise gTTS recovery when no compatible local Piper voice is available.
+            translator._resolve_piper_cache_identities = mock.Mock(return_value=[])
             for _ in range(5):
                 translator.edge_network_guard.record_failure("edge_tts", TimeoutError("vpn timeout"))
 
@@ -1397,7 +1399,7 @@ class TTSParallelTests(unittest.TestCase):
             ("fast-edge.wav", "edge_tts"),
         ])
 
-        with mock.patch("videotranslator.pipeline.tts_prepare.get_audio_duration", side_effect=[2.0, 1.4]), \
+        with mock.patch("videotranslator.pipeline.tts_prepare.get_audio_duration", side_effect=[2.0, 1.60]), \
              mock.patch("videotranslator.pipeline.tts_prepare.edge_rate_from_speed", return_value=25):
             path, _duration, stats = translator._prepare_tts_segment("text", "voice", 1, 1.5, 1.5)
 

@@ -57,7 +57,7 @@ class UIControlsMixin:
             # editable and the user can enqueue the next task while translation runs.
             self.btn_start.config(
                 state="normal",
-                text="➕ ДОБАВИТЬ В ОЧЕРЕДЬ" if busy else "▶  НАЧАТЬ ОБРАБОТКУ",
+                text="Добавить в очередь" if busy else "Переводить",
             )
             self.btn_cancel.config(state="normal" if busy else "disabled")
             if hasattr(self, "_refresh_model_button_state"):
@@ -67,7 +67,7 @@ class UIControlsMixin:
 
         self.btn_start.config(
             state="disabled" if busy else "normal",
-            text="⏳ Обработка..." if busy else "▶  НАЧАТЬ ОБРАБОТКУ",
+            text="Обработка…" if busy else "Переводить",
         )
         self.btn_cancel.config(state="normal" if busy else "disabled")
         if hasattr(self, "_refresh_model_button_state"):
@@ -138,6 +138,8 @@ class UIControlsMixin:
 
     def _get_audio_settings(self) -> dict:
         return normalize_audio_settings({
+            "voice_mode": getattr(self, "voice_mode", "auto"),
+            "pronunciation": getattr(self, "pronunciation", ""),
             "voice_volume_pct": int(float(self.var_voice_volume.get())),
             "highpass_hz": int(float(self.var_highpass.get())),
             "lowpass_hz": int(float(self.var_lowpass.get())),

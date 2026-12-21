@@ -1,0 +1,225 @@
+"""Persistent, validated checkpoints for completed ASR and voice timeline stages."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import wave
+
+from videotranslator.core.cancel import CancelledError
+from videotranslator.core.io import atomic_write_json, read_json_file
+
+# Admission limits, not a destructive eviction policy. Keep completed stages
+# until their job succeeds, even when an interrupted job is old.
+MAX_STAGE_RECOVERY_BYTES = 32 * 1024 ** 3
+MIN_STAGE_RECOVERY_FREE_BYTES = 1024 ** 3
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                     allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def _identity(path):
+    stat = path.stat()
+    return [os.path.normcase(str(path.resolve())), stat.st_size, stat.st_mtime_ns,
+            stat.st_dev, stat.st_ino]
+
+
+def _valid_asr(result):
+    if not isinstance(result, dict) or not str(result.get("text") or "").strip():
+        return False
+    if not isinstance(result.get("language"), str) or not result["language"]:
+        return False
+    segments = result.get("segments")
+    if not isinstance(segments, list) or not segments:
+        return False
+    for seg in segments:
+        if not isinstance(seg, dict) or not isinstance(seg.get("text"), str):
+            return False
+        start, end = float(seg["start"]), float(seg["end"])
+        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end < start:
+            return False
+    return True
+
+
+def _check_audio(path, duration):
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("invalid timeline duration")
+    with wave.open(str(path), "rb") as wav:
+        frames, rate = wav.getnframes(), wav.getframerate()
+        if rate <= 0 or frames <= 0 or abs(frames / rate - duration) > max(0.5, 2 / rate):
+            raise ValueError("voice duration mismatch")
+        if frames * wav.getsampwidth() * wav.getnchannels() > path.stat().st_size:
+            raise ValueError("truncated voice WAV")
+        wav.setpos(frames - 1)
+        if len(wav.readframes(1)) != wav.getsampwidth() * wav.getnchannels():
+            raise ValueError("truncated voice WAV")
+
+
+def _valid_pauses(pauses, duration):
+    if not isinstance(pauses, list):
+        return False
+    for item in pauses:
+        start, length = float(item["at"]), float(item["duration"])
+        if not math.isfinite(start) or not math.isfinite(length) or start < 0 or length <= 0 or start + length > duration + 1:
+            return False
+    return True
+
+
+class StageRecovery:
+    """Never reuse an incomplete or mismatched stage; no source files are modified."""
+    def __init__(self, root, source, settings, cancel_event=None):
+        self.source = Path(source)
+        self.identity = _identity(self.source)
+        self.root = Path(root) / _digest([1, self.identity, settings])
+        self.cancel_event = cancel_event
+
+    def _check_cancel(self):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise CancelledError()
+
+    def _current(self):
+        return _identity(self.source) == self.identity
+
+    def _ensure_capacity(self, incoming_bytes):
+        self._check_cancel()
+        self.root.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(self.root).free < incoming_bytes + MIN_STAGE_RECOVERY_FREE_BYTES:
+            raise OSError("Stage recovery: insufficient free space; existing checkpoints preserved")
+        used = 0
+        for directory in self.root.parent.iterdir():
+            self._check_cancel()
+            if (not re.fullmatch(r"[0-9a-f]{64}", directory.name) or directory.is_symlink()
+                    or getattr(directory, "is_junction", lambda: False)() or not directory.is_dir()):
+                continue
+            for entry in directory.iterdir():
+                self._check_cancel()
+                if not entry.is_symlink() and entry.is_file():
+                    used += entry.stat().st_size
+            if used + incoming_bytes > MAX_STAGE_RECOVERY_BYTES:
+                raise OSError("Stage recovery: storage limit reached; existing checkpoints preserved")
+        if used + incoming_bytes > MAX_STAGE_RECOVERY_BYTES:
+            raise OSError("Stage recovery: storage limit reached; existing checkpoints preserved")
+
+    def _hash(self, path):
+        digest = hashlib.sha256()
+        with open(path, "rb") as f:
+            while True:
+                self._check_cancel()
+                block = f.read(1024 * 1024)
+                if not block:
+                    break
+                digest.update(block)
+        return digest.hexdigest()
+
+    def load_asr(self):
+        self._check_cancel()
+        try:
+            if not self._current():
+                return None
+            data = read_json_file(self.root / "asr.json")
+            payload = data["payload"]
+            result, features = payload["result"], payload["features"]
+            if (data["hash"] != _digest(payload) or not _valid_asr(result)
+                    or not isinstance(features, dict) or features.get("early_language_stop")):
+                return None
+            self._check_cancel()
+            return (result, features) if self._current() else None
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
+            return None
+
+    def save_asr(self, result, features):
+        self._check_cancel()
+        if not self._current() or not _valid_asr(result) or features.get("early_language_stop"):
+            return
+        payload = {"result": result, "features": features}
+        envelope = {"payload": payload, "hash": _digest(payload)}
+        self._ensure_capacity(len(json.dumps(envelope, ensure_ascii=False, indent=2).encode("utf-8")))
+        atomic_write_json(self.root / "asr.json", envelope)
+
+    def _audio_paths(self, settings):
+        key = _digest(settings)
+        return self.root / (key + ".wav"), self.root / (key + ".json")
+
+    def load_audio(self, settings):
+        self._check_cancel()
+        try:
+            if not self._current():
+                return None
+            audio, manifest = self._audio_paths(settings)
+            data = read_json_file(manifest)
+            payload = data["payload"]
+            duration = float(payload["duration"])
+            if data["hash"] != _digest(payload) or not _valid_pauses(payload["pauses"], duration):
+                return None
+            if not isinstance(payload["stats"], dict) or audio.stat().st_size != payload["size"]:
+                return None
+            _check_audio(audio, duration)
+            if self._hash(audio) != payload["sha256"]:
+                return None
+            self._check_cancel()
+            if not self._current():
+                return None
+            return str(audio), payload["pauses"], duration, payload["stats"]
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, EOFError, wave.Error):
+            return None
+
+    def save_audio(self, settings, source, pauses, duration, stats):
+        self._check_cancel()
+        if not self._current():
+            return
+        source = Path(source)
+        duration = float(duration)
+        _check_audio(source, duration)
+        if not _valid_pauses(pauses, duration):
+            raise ValueError("invalid pause plan")
+        audio, manifest = self._audio_paths(settings)
+        # Include the temporary WAV and exact manifest metadata in the peak budget.
+        metadata = {"duration": duration, "pauses": pauses, "stats": stats,
+                    "size": source.stat().st_size, "sha256": "0" * 64}
+        envelope_size = len(json.dumps({"payload": metadata, "hash": "0" * 64},
+                                       ensure_ascii=False, indent=2).encode("utf-8"))
+        self._ensure_capacity(source.stat().st_size + envelope_size)
+        fd, name = tempfile.mkstemp(prefix=".voice-", suffix=".tmp", dir=self.root)
+        tmp = Path(name)
+        digest = hashlib.sha256()
+        try:
+            with os.fdopen(fd, "wb") as target, source.open("rb") as origin:
+                while True:
+                    self._check_cancel()
+                    block = origin.read(1024 * 1024)
+                    if not block:
+                        break
+                    digest.update(block)
+                    target.write(block)
+                target.flush()
+                os.fsync(target.fileno())
+            _check_audio(tmp, duration)
+            self._check_cancel()
+            if not self._current():
+                return
+            payload = {"duration": duration, "pauses": pauses, "stats": stats,
+                       "size": tmp.stat().st_size, "sha256": digest.hexdigest()}
+            envelope = {"payload": payload, "hash": _digest(payload)}
+            os.replace(tmp, audio)
+            atomic_write_json(manifest, envelope)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def discard(self, settings=None):
+        # Only exact owned files for the completed job; never scan/delete other jobs.
+        paths = [self.root / "asr.json"]
+        if settings is not None:
+            paths.extend(self._audio_paths(settings))
+        for path in paths:
+            path.unlink(missing_ok=True)
+        try:
+            self.root.rmdir()
+        except OSError:
+            pass

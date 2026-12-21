@@ -118,9 +118,7 @@ class OutputDurationTests(unittest.TestCase):
             self.assertTrue(all(abs(audio - 10.5) < 1e-9 for _, audio in seen), seen)
 
     def test_pause_sync_video_expectation_matches_ffmpeg_frame_quantization(self):
-        # Reproduces the 2026-09-12 LARK failure class: many tpad durations are
-        # rounded independently to 25 fps frames, so their raw seconds cannot be
-        # added directly to the expected video duration.
+        # Round the cumulative duration. Independent rounding lost 12 frames here.
         pauses = [
             3.73, 2.45, 3.01, 2.13, 0.21, 1.41, 2.93, 2.85, 3.65, 1.73,
             3.33, 1.89, 2.53, 2.29, 1.81, 2.45, 1.89, 2.37, 2.61, 2.45,
@@ -131,10 +129,10 @@ class OutputDurationTests(unittest.TestCase):
         effective, frames = final_video._quantize_pause_total_to_video_frames(
             [{"duration": value} for value in pauses], 25.0
         )
-        self.assertEqual(frames, 2926)
-        self.assertAlmostEqual(effective, 117.04, places=6)
-        self.assertAlmostEqual(311.36 + effective, 428.40, places=6)
-        self.assertGreater(sum(pauses) - effective, 0.40)
+        self.assertEqual(frames, 2938)
+        self.assertAlmostEqual(effective, 117.52, places=6)
+        self.assertAlmostEqual(311.36 + effective, 428.88, places=6)
+        self.assertLessEqual(abs(sum(pauses) - effective), 0.5 / 25)
 
     def _validate(self, update):
         streams = [{"codec_type":"video", "duration":"4", "start_time":"0", "avg_frame_rate":"25/1"},

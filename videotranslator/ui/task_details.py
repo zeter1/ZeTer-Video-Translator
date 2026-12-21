@@ -126,8 +126,12 @@ def build_task_details_snapshot(task: dict | None) -> dict:
         "finished_at": _format_time(task.get("finished_at")),
         "output_dir": str(batch.get("output_dir") or "") or "—",
         "language": str(settings.get("language_label") or settings.get("target_language") or "—"),
-        "voice": str(settings.get("voice") or "—"),
-        "model": str(settings.get("model") or "—"),
+        "voice": ("Автоматически" if settings.get("model") == "auto" and
+                  (settings.get("audio") or {}).get("voice_mode", "auto") == "auto"
+                  else str((settings.get("audio") or {}).get("preferred_piper_voice") or "Piper")
+                  if (settings.get("audio") or {}).get("voice_mode") == "piper"
+                  else str(settings.get("voice") or "—")),
+        "model": "Автоматически" if settings.get("model") == "auto" else str(settings.get("model") or "—"),
         "log_path": str(runtime.get("log_path") or "") or "—",
         "rows": rows,
     }
@@ -163,6 +167,9 @@ class TaskDetailsWindow:
             pass
 
         self._build_ui()
+        if getattr(master, "_vt_desktop", None):
+            from .surfaces import style_monitor
+            style_monitor(self.window, master)
         self.refresh()
 
     def exists(self) -> bool:
@@ -204,8 +211,8 @@ class TaskDetailsWindow:
 
         title_row = ttk.Frame(root)
         title_row.pack(fill="x")
-        ttk.Label(title_row, text="Ход выполнения задачи", font=("Arial", 14, "bold")).pack(side="left")
-        self.lbl_status_badge = ttk.Label(title_row, text="—", font=("Arial", 11, "bold"))
+        ttk.Label(title_row, text="Ход выполнения задачи", font=("Segoe UI", 14, "bold")).pack(side="left")
+        self.lbl_status_badge = ttk.Label(title_row, text="—", font=("Segoe UI", 11, "bold"))
         self.lbl_status_badge.pack(side="right")
 
         self.lbl_task_id = ttk.Label(root, text="", foreground="#666")
@@ -214,13 +221,13 @@ class TaskDetailsWindow:
         live = ttk.LabelFrame(root, text="Сейчас", padding=10)
         live.pack(fill="x", pady=(0, 10))
         live.columnconfigure(1, weight=1)
-        ttk.Label(live, text="Этап:", width=18).grid(row=0, column=0, sticky="w", pady=2)
-        self.lbl_stage = ttk.Label(live, text="—", font=("Arial", 10, "bold"))
+        ttk.Label(live, text="Этап", width=18).grid(row=0, column=0, sticky="w", pady=2)
+        self.lbl_stage = ttk.Label(live, text="—", font=("Segoe UI", 10, "bold"))
         self.lbl_stage.grid(row=0, column=1, sticky="ew", pady=2)
-        ttk.Label(live, text="Видео:", width=18).grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Label(live, text="Видео", width=18).grid(row=1, column=0, sticky="w", pady=2)
         self.lbl_current_file = ttk.Label(live, text="—")
         self.lbl_current_file.grid(row=1, column=1, sticky="ew", pady=2)
-        ttk.Label(live, text="Прогресс этапа:", width=18).grid(row=2, column=0, sticky="w", pady=(5, 2))
+        ttk.Label(live, text="Прогресс", width=18).grid(row=2, column=0, sticky="w", pady=(5, 2))
         progress_row = ttk.Frame(live)
         progress_row.grid(row=2, column=1, sticky="ew", pady=(5, 2))
         progress_row.columnconfigure(0, weight=1)
@@ -259,7 +266,7 @@ class TaskDetailsWindow:
         for idx, (label, key) in enumerate(meta_items):
             row = idx // 2
             column = (idx % 2) * 2
-            ttk.Label(meta, text=label).grid(row=row, column=column, sticky="nw", padx=(0, 6), pady=2)
+            ttk.Label(meta, text=label.rstrip(":")).grid(row=row, column=column, sticky="nw", padx=(0, 6), pady=2)
             ttk.Label(meta, textvariable=self._meta_vars[key], wraplength=430, justify="left").grid(
                 row=row, column=column + 1, sticky="ew", padx=(0, 14), pady=2
             )
@@ -267,7 +274,7 @@ class TaskDetailsWindow:
         files_frame = ttk.LabelFrame(root, text="Видео в задаче", padding=6)
         files_frame.pack(fill="both", expand=True)
         columns = ("index", "status", "name", "elapsed", "output", "detail")
-        self.files_tree = ttk.Treeview(files_frame, columns=columns, show="headings", height=11)
+        self.files_tree = ttk.Treeview(files_frame, columns=columns, show="headings", height=5)
         headings = {
             "index": "№",
             "status": "Статус",
@@ -297,7 +304,7 @@ class TaskDetailsWindow:
         self.files_tree.bind("<<TreeviewSelect>>", lambda _event: self._update_selected_file_details())
 
         detail_frame = ttk.LabelFrame(root, text="Выбранное видео", padding=6)
-        detail_frame.pack(fill="x", pady=(10, 0))
+        detail_frame.pack(side="bottom", before=files_frame, fill="x", pady=(10, 0))
         self.txt_file_details = tk.Text(detail_frame, height=5, wrap="word", font=("Consolas", 9))
         self.txt_file_details.pack(fill="x")
         self.txt_file_details.configure(state="disabled")

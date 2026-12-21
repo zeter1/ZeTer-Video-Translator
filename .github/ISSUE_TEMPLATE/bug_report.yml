@@ -1,5 +1,5 @@
 name: Сообщить об ошибке
-description: Сообщение о проблеме Video Translator Pro
+description: Сообщение о проблеме ZeTer Video Translator
 title: "[Bug] "
 body:
   - type: markdown

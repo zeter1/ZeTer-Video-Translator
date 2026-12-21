@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import hashlib
 import os
 from videotranslator.core.cancel import CancelledError
@@ -34,7 +35,9 @@ class TTSGenerateMixin:
         """Resolve every usable local Piper voice in automatic fallback order."""
         settings = getattr(self, "hybrid_translation_settings", {}) or {}
         preferred_id = str(settings.get("preferred_piper_voice") or "piper-dmitri-ru")
-        manager = RuntimeModelManager()
+        manager = getattr(self, "_piper_manager", None)
+        if manager is None:
+            manager = self._piper_manager = RuntimeModelManager()
         list_method = getattr(manager, "installed_piper_voices", None)
         if callable(list_method):
             resolved = list(list_method(preferred_id, language="ru"))
@@ -51,7 +54,8 @@ class TTSGenerateMixin:
                 "voice_revision": _piper_model_revision(model_path),
             })
 
-        if report_substitution and identities and identities[0]["resolved_voice_id"] != preferred_id:
+        if (report_substitution and identities and not getattr(self, "_locked_piper", "")
+                and identities[0]["resolved_voice_id"] != preferred_id):
             self._problem(
                 "tts_piper_voice_substituted",
                 level="warning",
@@ -59,6 +63,9 @@ class TTSGenerateMixin:
                 preferred_piper_voice=preferred_id,
                 actual_piper_voice=identities[0]["resolved_voice_id"],
             )
+        locked = getattr(self, "_locked_piper", "")
+        if locked:
+            identities = [item for item in identities if item["resolved_voice_id"] == locked]
         return identities
 
     def _resolve_piper_cache_identity(self, *, report_substitution: bool = True) -> dict:
@@ -90,6 +97,15 @@ class TTSGenerateMixin:
     def _run_edge_tts(self, text: str, path: str, voice: str, rate: str = "+0%"):
         asyncio.run(self._edge_tts_async(text, path, voice, rate=rate))
 
+    @property
+    def _last_piper_provider_identity(self):
+        return getattr(getattr(self, "_piper_thread", None), "identity", None)
+
+    @_last_piper_provider_identity.setter
+    def _last_piper_provider_identity(self, value):
+        local = self.__dict__.setdefault("_piper_thread", threading.local())
+        local.identity = value
+
     def generate_tts(self, text: str, path: str, voice: str, rate_pct: int = 0,
                      segment_index: int = 0, allow_gtts: bool | None = None) -> str | None:
         self._check_cancel()
@@ -107,6 +123,14 @@ class TTSGenerateMixin:
         edge_key = self.tts_cache.make_key(text, voice, rate_pct, "edge_tts", target_code)
 
         # CODEX-PHASE TG1 EDGE_CACHE — exact selected-voice Edge TTS cache lookup
+        mode = getattr(self, "_voice_mode", "auto")
+        if mode != "piper":
+            return self._edge_or_fallback(text, path, voice, rate_pct, segment_index,
+                                          allow_gtts, rate, target_code, text_hash, edge_key)
+        return self._fallback_voice(text, path, voice, rate_pct, segment_index, False, target_code, text_hash)
+
+    def _edge_or_fallback(self, text, path, voice, rate_pct, segment_index, allow_gtts,
+                          rate, target_code, text_hash, edge_key):
         with self.tts_cache.key_lock(edge_key):
             if self.tts_cache.restore(edge_key, path):
                 self._increment_tts_stat("cache_hits")
@@ -197,6 +221,14 @@ class TTSGenerateMixin:
                         if parallel_acquired:
                             self.edge_parallel_gate.release()
 
+        if getattr(self, "_voice_mode", "auto") == "edge":
+            return None
+        return self._fallback_voice(text, path, voice, rate_pct, segment_index,
+                                    allow_gtts, target_code, text_hash)
+
+    def _fallback_voice(self, text, path, voice, rate_pct, segment_index,
+                        allow_gtts, target_code, text_hash):
+        rate = f"{rate_pct:+d}%"
         # CODEX-PHASE TG3 FALLBACK_GATE — local Piper is allowed immediately because
         # it does not touch the network.  Native Edge rate requests still return None;
         # the normal-rate Piper audio can be time-stretched later by the existing pipeline.
@@ -213,6 +245,10 @@ class TTSGenerateMixin:
                 identities = []
                 piper_errors.append((preferred_id, exc))
 
+            if not identities and not piper_errors and not getattr(self, "_piper_offer_sent", False):
+                self._piper_offer_sent = True
+                self._problem("local_model_suggested", message="Не найден голос Piper.",
+                              model_id=preferred_id)
             for identity in identities:
                 preferred_id = identity["requested_voice_id"]
                 resolved_voice_id = identity["resolved_voice_id"]
@@ -266,7 +302,8 @@ class TTSGenerateMixin:
                     self._problem(
                         "tts_piper_voice_failed_trying_next",
                         level="warning",
-                        message="Один локальный Piper-голос не сработал; программа автоматически пробует следующий установленный голос.",
+                        message=("Закреплённый голос Piper не сработал." if getattr(self, "_locked_piper", "")
+                                 else "Локальный голос Piper не сработал. Проверяем оставшиеся голоса."),
                         tts_segment_index=segment_index,
                         preferred_piper_voice=preferred_id,
                         failed_piper_voice=resolved_voice_id,
@@ -280,10 +317,17 @@ class TTSGenerateMixin:
 
             if piper_errors:
                 last_voice, last_exc = piper_errors[-1]
+                if (not getattr(self, "_piper_offer_sent", False)
+                        and isinstance(last_exc, (RuntimeError, ImportError))
+                        and not PiperVoice().available()):
+                    self._piper_offer_sent = True
+                    self._problem("local_model_suggested", message="Недоступен движок Piper.",
+                                  model_id="piper-engine")
                 self._problem(
                     "tts_piper_fallback_failed",
                     level="warning",
-                    message="Все доступные локальные Piper-голоса исчерпаны; программа автоматически продолжит через сетевой TTS.",
+                    message=("Закреплённый голос Piper недоступен. Другой голос не подставлен."
+                             if getattr(self, "_locked_piper", "") else "Не удалось озвучить фразу через Piper."),
                     tts_segment_index=segment_index,
                     preferred_piper_voice=preferred_id,
                     attempted_piper_voices=[voice_id for voice_id, _exc in piper_errors],
@@ -295,6 +339,8 @@ class TTSGenerateMixin:
                     },
                 )
 
+        if getattr(self, "_voice_mode", "auto") == "piper":
+            return None
         if not allow_gtts:
             self._increment_tts_stat("edge_deferred")
             self._begin_edge_voice_preservation(reason="edge_base_voice_unavailable")

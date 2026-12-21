@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
 import threading
 
@@ -24,6 +25,32 @@ def is_cuda_available() -> bool:
         return bool(torch.cuda.is_available())
     except Exception:
         return False
+
+
+def automatic_whisper_model(cuda: bool) -> str:
+    """Prefer a cached multilingual model. Avoid downloading an optional larger model."""
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home()/".cache")/"whisper"
+    sizes = {"medium": 1_500_000_000, "small": 480_000_000, "base": 140_000_000}
+    candidates = ["base", "small"]
+    if cuda:
+        candidates = ["small", "base"]
+        try:
+            import torch
+            free, _ = torch.cuda.mem_get_info()
+            if free >= 8 * 1024**3:
+                candidates.insert(0, "medium")
+            elif free < 3 * 1024**3 and ("small", "cuda") not in _whisper_cache:
+                candidates = ["base", "small"]
+        except (ImportError, RuntimeError, AttributeError):
+            pass  # Older torch releases may not expose free device memory.
+    for size in candidates:
+        try:
+            if (size, "cuda" if cuda else "cpu") in _whisper_cache or (
+                    cache / (size + ".pt")).stat().st_size >= sizes[size]:
+                return size
+        except OSError:
+            continue
+    return "base"
 
 
 def get_whisper_model(size: str):
@@ -162,6 +189,10 @@ def transcribe_video(
     detected_language = ""
     processed_chunks = 0
     early_language_stop = False
+    sampled = {}
+    mixed_source = False
+    # Short synthetic/legacy callers can still opt into the original early stop.
+    verify_russian = "ru" in stop_languages and sample_count > WHISPER_SAMPLE_RATE * 30
 
     for sample_start in range(0, sample_count, chunk_samples):
         check_cancel()
@@ -170,7 +201,11 @@ def transcribe_video(
         if detected_language:
             options["language"] = detected_language
 
-        chunk_result = call_transcribe(chunk)
+        if mixed_source:
+            options["language"] = None
+        chunk_result = sampled.pop(sample_start, None)
+        if chunk_result is None:
+            chunk_result = call_transcribe(chunk)
         processed_chunks += 1
         check_cancel()
 
@@ -183,6 +218,8 @@ def transcribe_video(
         chunk_segments = list(chunk_result.get("segments") or [])
         for raw_segment in chunk_segments:
             segment = dict(raw_segment)
+            if candidate_language:
+                segment["_language"] = candidate_language
             for key in ("start", "end"):
                 try:
                     segment[key] = float(segment.get(key, 0.0)) + offset
@@ -215,14 +252,44 @@ def transcribe_video(
             and chunk_segments
             and (detected_language != "ru" or looks_like_russian_text(chunk_text))
         ):
+            if verify_russian:
+                # Probe actual speech independently. Never force Russian on the samples.
+                last = (sample_count - 1) // chunk_samples
+                probes = sorted({last // 2, max(0, last - 1), last} - set(range(processed_chunks)))
+                confirmed = bool(probes)
+                other = ""
+                for pos in probes:
+                    check_cancel()
+                    n = pos * chunk_samples
+                    options["language"] = None
+                    probe = call_transcribe(audio[n:n + chunk_samples])
+                    check_cancel()
+                    sampled[n] = probe
+                    code = str(probe.get("language") or "").lower().split("-")[0]
+                    phrase = str(probe.get("text") or "").strip()
+                    if code != "ru" or not looks_like_russian_text(phrase) or not probe.get("segments"):
+                        confirmed = False
+                        if code and code != "ru" and phrase:
+                            other = other or code
+                if not confirmed:
+                    mixed_source = True
+                    detected_language = other or "ru"
+                    stop_languages.clear()
+                    continue
             early_language_stop = True
             break
 
+    if mixed_source and detected_language == "ru":
+        detected_language = next((s["_language"] for s in merged_segments
+                                  if s.get("_language") and s["_language"] != "ru"
+                                  and str(s.get("text") or "").strip()), "ru")
     result = {
         "text": " ".join(text_parts).strip(),
         "language": detected_language or str(options.get("language") or ""),
         "segments": merged_segments,
     }
+    if mixed_source and detected_language == "ru":
+        result["uncertain_language"] = True
     return result, features(
         chunked=True,
         chunks_processed=processed_chunks,

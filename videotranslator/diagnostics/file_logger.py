@@ -56,7 +56,7 @@ class FileLogger:
         self.path = logs_dir / f"{safe_log_filename(prefix)}_{stamp}_{os.getpid()}_{uuid4().hex}.txt"
         self.file = open(self.path, "x", encoding="utf-8", buffering=1)
         self.write("=" * 72)
-        self.write("ЛОГ ПРОГРАММЫ: Видео Переводчик PRO")
+        self.write("ЛОГ ПРОГРАММЫ: ZeTer Video Translator")
         self.write(f"Дата запуска: {datetime.now():%Y-%m-%d %H:%M:%S}")
         self.write(f"Папка программы: {get_program_dir()}")
         self.write(f"Файл лога: {self.path}")

@@ -6,6 +6,7 @@ from videotranslator.core.compat_bridge import call_legacy_override
 
 import errno
 import hashlib
+import math
 import os
 from pathlib import Path
 import shutil
@@ -16,7 +17,9 @@ from videotranslator.config import DEFAULT_TARGET_LANGUAGE, EDGE_TTS_MAX_TIMEOUT
 from videotranslator.core.cancel import CancelledError
 from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain, redact_diagnostic_text
 from videotranslator.core.timefmt import fmt_time
-from videotranslator.core.paths import get_translation_glossary_path
+from videotranslator.core.paths import get_translation_glossary_path, get_translation_checkpoints_dir
+from videotranslator.recovery.stages import StageRecovery
+from videotranslator.recovery.completion import prepare_publication, register_checkpoint_cleanup
 from videotranslator.diagnostics.heartbeat import ActivityHeartbeat
 from videotranslator.media.audio import calc_audio_work_timeout
 from videotranslator.media.probe import select_audio_stream
@@ -29,6 +32,8 @@ from videotranslator.speech.whisper import get_whisper_model as _legacy_get_whis
 from videotranslator.sync.pause import merge_short_segments
 from videotranslator.translation.batching import split_translation_batches
 from videotranslator.translation.glossary import Glossary
+from videotranslator.translation.context import detect_topic, join_sentences, subtitle_segments, polish_course
+from videotranslator.translation.quality_checker import review_flags
 from videotranslator.translation.quality import inspect_translation_response
 
 
@@ -79,7 +84,7 @@ def _passthrough_output_path(input_path: str, requested_output_path: str) -> str
         index += 1
 
 
-def _move_source_video(input_path: str, output_path: str, cancel_event=None) -> str:
+def _move_source_video(input_path: str, output_path: str, cancel_event=None, *, keep_source=False) -> str:
     """Move without overwrite; a cross-volume copy remains cancellable and fail-safe."""
     source = Path(input_path)
     destination = Path(output_path)
@@ -90,13 +95,15 @@ def _move_source_video(input_path: str, output_path: str, cancel_event=None) -> 
 
     source_size = source.stat().st_size
     destination.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.rename(source, destination)
-    except OSError as exc:
-        cross_device = exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
-        if not cross_device:
-            raise
-
+    copy_needed = keep_source
+    if not keep_source:
+        try:
+            os.rename(source, destination)
+        except OSError as exc:
+            copy_needed = exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
+            if not copy_needed:
+                raise
+    if copy_needed:
         fd, partial_name = tempfile.mkstemp(
             prefix=f".{destination.stem}.vt-moving-",
             suffix=".partial",
@@ -130,14 +137,15 @@ def _move_source_video(input_path: str, output_path: str, cancel_event=None) -> 
                     raise FileExistsError(f"Файл результата уже существует: {destination}")
                 os.rename(partial, destination)
 
-            try:
-                source.unlink()
-            except Exception:
+            if not keep_source:
                 try:
-                    destination.unlink()
+                    source.unlink()
                 except Exception:
-                    pass
-                raise
+                    try:
+                        destination.unlink()
+                    except Exception:
+                        pass
+                    raise
         finally:
             try:
                 partial.unlink(missing_ok=True)
@@ -173,6 +181,8 @@ class ProcessMixin:
         checkpoint_segments = None
         pipeline_succeeded = False
         preserve_temp = False
+        stage_recovery = None
+        audio_recovery_settings = None
 
         self.completed_output_path = ""
         self._local_translation_route_available = None
@@ -180,6 +190,13 @@ class ProcessMixin:
         try:
             self.target_info = dict(target_info or get_target_language(DEFAULT_TARGET_LANGUAGE))
             self.audio_settings = normalize_audio_settings(audio_settings)
+            automatic = self.audio_settings.get("auto_ru") is True and self.target_info.get("code") == "ru"
+            if model_size == "auto":
+                from videotranslator.speech.whisper import automatic_whisper_model
+                model_size = automatic_whisper_model(is_cuda_available())
+                self.log(f"   Автоматический выбор распознавания — Whisper {model_size}")
+            if automatic:
+                review_before_tts = False
             self.hybrid_translation_settings = {
                 "local_first": bool(self.audio_settings.get("hybrid_local_first", True)),
                 "auto_install_argos_pairs": bool(self.audio_settings.get("auto_install_argos_pairs", True)),
@@ -230,7 +247,7 @@ class ProcessMixin:
                     "review_before_tts": bool(review_before_tts),
                     "keep_original_audio": bool(keep_original),
                     "original_volume_pct": int(orig_vol_pct),
-                    "audio": self.audio_settings,
+                    "audio": {k:v for k,v in self.audio_settings.items() if k != "pronunciation"},
                     "network_timeout_sec": {
                         "connect": NETWORK_CONNECT_TIMEOUT_SEC,
                         "read": NETWORK_READ_TIMEOUT_SEC,
@@ -307,10 +324,13 @@ class ProcessMixin:
                 f"loudness {self.audio_settings['master_loudness_i']} LUFS, "
                 f"speed≤x{self.speech_speed_limit:.2f}"
             )
-            self.log(
-                "   🔀 Авто-fallback TTS: Edge → установленный Piper → gTTS; "
-                "смена VPN и подтверждения пользователя не требуются"
-            )
+            mode = self.audio_settings.get("voice_mode", "auto")
+            if mode != "auto":
+                self.log(f"   Закреплён голос — {mode}. Автоматическая замена выключена.")
+            elif automatic and self.hybrid_translation_settings["local_piper_fallback"]:
+                self.log("   Автоматическая озвучка — сначала установленный русский голос Piper, затем сетевой резерв.")
+            else:
+                self.log("   Сначала выбранный голос Edge. При ошибке проверим доступный резерв.")
 
             self.ffmpeg = find_ffmpeg()
             self.ffprobe = find_ffprobe(self.ffmpeg)
@@ -337,23 +357,40 @@ class ProcessMixin:
             if video_dur <= 0:
                 raise RuntimeError("Не удалось определить длительность видео.")
 
+            target_code = str(self.target_info.get("code") or "ru").lower().split("-")[0]
             extract_timeout = calc_audio_work_timeout(video_dur, min_timeout=600, factor=0.55, extra=300)
             audio_stream_index = select_audio_stream(self.ffprobe, input_path, log=self.log, cancel_event=self.cancel)
-            if not extract_audio_for_whisper(
-                self.ffmpeg,
-                input_path,
-                tmp_wav,
-                self.log,
-                cancel_event=self.cancel,
-                timeout=extract_timeout,
-                audio_stream_index=audio_stream_index,
-            ):
-                raise RuntimeError("Не удалось извлечь аудиодорожку из видео. Проверьте, что в файле есть звук.")
+            try:
+                stage_recovery = StageRecovery(
+                    get_translation_checkpoints_dir() / "stage-recovery-v1",
+                    input_path, {"model": model_size, "target": target_code,
+                                 "prompt": glossary_prompt, "audio_stream": audio_stream_index},
+                    self.cancel,
+                )
+                cached_asr = stage_recovery.load_asr()
+            except CancelledError:
+                raise
+            except Exception as exc:
+                cached_asr = None
+                self.log(f"   ⚠️ Контрольная точка распознавания недоступна: {exc}")
+            if cached_asr is None:
+                if not extract_audio_for_whisper(
+                    self.ffmpeg,
+                    input_path,
+                    tmp_wav,
+                    self.log,
+                    cancel_event=self.cancel,
+                    timeout=extract_timeout,
+                    audio_stream_index=audio_stream_index,
+                ):
+                    raise RuntimeError("Не удалось извлечь аудиодорожку из видео. Проверьте, что в файле есть звук.")
+            else:
+                self.log("   💾 Распознавание восстановлено; извлечение аудио пропущено.")
 
             self.log(f"   ✅ {fmt_time(video_dur)} ({video_dur:.1f}с)")
             self._problem(
                 "stage_finished",
-                message="Аудиодорожка извлечена.",
+                message="Распознавание восстановлено; извлечение не требуется." if cached_asr is not None else "Аудиодорожка извлечена.",
                 stage_number=1,
                 elapsed_sec=round(time.monotonic() - stage_started_at, 3),
                 media_duration_sec=round(video_dur, 3),
@@ -374,34 +411,46 @@ class ProcessMixin:
             )
             self.set_progress(12, "Загрузка Whisper...")
             self.log(f"\n🧠 Шаг 2/5: Распознавание (модель: {model_size})...")
-            use_cuda = is_cuda_available()
-            with ActivityHeartbeat(
-                self.log,
-                "Загрузка модели Whisper",
-                interval=60,
-                event_cb=self._problem,
-                stage_number=2,
-            ):
-                model = get_whisper_model(model_size)
-            self._check_cancel()
+            if cached_asr is not None:
+                result, whisper_features = cached_asr
+                self.set_progress(28, "Распознавание восстановлено")
+                self._problem("asr_checkpoint_restored", message="Распознавание восстановлено из контрольной точки.")
+            else:
+                use_cuda = is_cuda_available()
+                with ActivityHeartbeat(
+                    self.log,
+                    "Загрузка модели Whisper",
+                    interval=60,
+                    event_cb=self._problem,
+                    stage_number=2,
+                ):
+                    model = get_whisper_model(model_size)
+                self._check_cancel()
 
-            self.set_progress(18, "Распознавание речи...")
-            target_code = str(self.target_info.get("code") or "ru").lower().split("-")[0]
-            with ActivityHeartbeat(
-                self.log,
-                "Распознавание речи",
-                interval=60,
-                event_cb=self._problem,
-                stage_number=2,
-            ):
-                result, whisper_features = transcribe_video(
-                    model,
-                    tmp_wav,
-                    use_cuda=use_cuda,
-                    initial_prompt=glossary_prompt,
-                    cancel_event=self.cancel,
-                    stop_after_detected_languages={"ru"} if target_code == "ru" else None,
-                )
+                self.set_progress(18, "Распознавание речи...")
+                with ActivityHeartbeat(
+                    self.log,
+                    "Распознавание речи",
+                    interval=60,
+                    event_cb=self._problem,
+                    stage_number=2,
+                ):
+                    result, whisper_features = transcribe_video(
+                        model,
+                        tmp_wav,
+                        use_cuda=use_cuda,
+                        initial_prompt=glossary_prompt,
+                        cancel_event=self.cancel,
+                        stop_after_detected_languages={"ru"} if target_code == "ru" else None,
+                    )
+                self._check_cancel()
+                if stage_recovery is not None:
+                    try:
+                        stage_recovery.save_asr(result, whisper_features)
+                    except CancelledError:
+                        raise
+                    except Exception as exc:
+                        self.log(f"   ⚠️ Не удалось сохранить распознавание: {exc}")
             self._check_cancel()
 
             segs_raw = result.get("segments", []) or []
@@ -447,6 +496,8 @@ class ProcessMixin:
                 self.source_language == "ru"
                 and target_code == "ru"
                 and looks_like_russian_text(full_text)
+                and not result.get("uncertain_language")
+                and not any(s.get("_language") not in (None, "", "ru") for s in segs_raw)
             ):
                 self._problem(
                     "stage_finished",
@@ -459,25 +510,27 @@ class ProcessMixin:
                     text_length=len(full_text),
                     early_language_stop=bool(whisper_features.get("early_language_stop")),
                 )
-                self.current_stage = "russian_source_move"
-                self.set_progress(95, "Русская речь — перемещение без перевода...")
+                self.current_stage = "russian_source_copy" if automatic else "russian_source_move"
+                self.set_progress(95, "Русская речь — сохраняю без переозвучки…")
                 passthrough_path = _passthrough_output_path(input_path, output_path)
-                moved_path = _move_source_video(input_path, passthrough_path, cancel_event=self.cancel)
+                prepare_publication(input_path, passthrough_path, "passthrough")
+                moved_path = _move_source_video(input_path, passthrough_path, cancel_event=self.cancel,
+                                                keep_source=automatic)
                 self.completed_output_path = moved_path
                 self._problem(
-                    "russian_source_moved_without_translation",
-                    message="Исходное видео уже на русском и перемещено в папку результатов без перевода/озвучки.",
+                    "russian_source_copied_without_translation" if automatic else "russian_source_moved_without_translation",
+                    message="Видео на русском сохранено в папке результатов без переозвучки.",
                     detected_language=lang,
                     target_language=target_code,
                     final_path=os.path.abspath(moved_path),
-                    source_removed=True,
+                    source_removed=not automatic,
                 )
                 self.set_progress(100, "Готово: видео уже на русском")
                 self.log(f"\n✅ УЖЕ НА РУССКОМ → {moved_path}")
                 self.current_stage = "finished"
                 self._problem(
                     "file_pipeline_finished",
-                    message="Видео уже содержало русскую речь; исходник перемещён без перевода.",
+                    message="Видео уже содержало русскую речь. Сохранено без перевода.",
                     elapsed_sec=round(time.monotonic() - process_started_at, 3),
                     final_path=os.path.abspath(moved_path),
                     bypass_reason="source_language_is_russian",
@@ -485,51 +538,6 @@ class ProcessMixin:
                 pipeline_succeeded = True
                 return True
 
-            if self.hybrid_translation_settings.get("local_first") and self.source_language and self.source_language != target_code:
-                try:
-                    manager = self._get_local_translation_manager()
-                    has_route = manager.has_local_route(self.source_language, target_code)
-                    if not has_route and self.hybrid_translation_settings.get("auto_install_argos_pairs"):
-                        self.log(
-                            f"   📦 Локальный пакет {self.source_language}→{target_code} не найден; "
-                            "пытаюсь установить Argos автоматически…"
-                        )
-                        has_route = manager.ensure_pair(
-                            self.source_language,
-                            target_code,
-                            progress_cb=lambda message: self.log(f"      {message}"),
-                        )
-                    self._local_translation_route_available = bool(has_route)
-                    if has_route:
-                        self.log(
-                            "   🧠 Hybrid AI: основной перевод локальный; Google будет вызван только "
-                            "для подозрительных фрагментов."
-                        )
-                        self._problem(
-                            "local_translation_route_ready",
-                            message="Локальный маршрут перевода готов.",
-                            source_language=self.source_language,
-                            target_language=target_code,
-                            backends=manager.available_backends(self.source_language, target_code),
-                        )
-                    else:
-                        self.log("   ⚠️ Локального маршрута нет; для этого видео используется Google Translate.")
-                except Exception as exc:
-                    self._local_translation_route_available = False
-                    self.log(f"   ⚠️ Подготовка локального перевода не удалась: {compact_exception(exc)}")
-                    self._problem(
-                        "local_translation_setup_failed",
-                        level="warning",
-                        message="Локальный перевод недоступен; сохранён online fallback.",
-                        source_language=self.source_language,
-                        target_language=target_code,
-                        exception={
-                            "type": type(exc).__name__,
-                            "category": classify_exception(exc),
-                            "message": compact_exception(exc, max_len=1000),
-                            "chain": exception_chain(exc),
-                        },
-                    )
             segs = merge_short_segments(segs_raw, min_dur=1.5)
             self.log(f"   🔀 После слияния: {len(segs)} сегментов")
             self._problem(
@@ -559,8 +567,9 @@ class ProcessMixin:
 
 # CODEX-PHASE VT3A CHECKPOINT_PLAN — restore cached segment translations and build pending plan
             checkpoint_path = translation_checkpoint_path(input_path, self.target_info.get("code") or "target")
+            annotations = {}
             try:
-                checkpoint_cache = load_translation_checkpoint(checkpoint_path)
+                checkpoint_cache = load_translation_checkpoint(checkpoint_path, annotations=annotations)
             except Exception as exc:
                 checkpoint_cache = {}
                 self.log(f"   ⚠️ Не удалось прочитать контрольную точку перевода: {compact_exception(exc)}")
@@ -576,6 +585,14 @@ class ProcessMixin:
                     },
                 )
 
+            self.course_topic = ""
+            self._local_backends = ()
+            self._alternate_offered = False
+            if self.source_language == "en" and target_code == "ru":
+                self.course_topic = detect_topic(full_text)
+                segs = join_sentences(segs, translation_segment_key, checkpoint_cache)
+                self.log(f"   Смысловых групп {len(segs)}. Тема — {self.course_topic or 'общая'}.")
+            subtitle_groups = {(s["start"],s["end"]): s["_pieces"] for s in segs if s.get("_pieces")}
             translated = []
             failed_records = []
             pending_records = []
@@ -596,10 +613,13 @@ class ProcessMixin:
                 }
                 key = translation_segment_key(record["start"], record["end"], source_text)
                 cached_text = checkpoint_cache.get(key, "")
-                if cached_text:
+                if not cached_text and target_code == "ru" and seg.get("_language") == "ru" and looks_like_russian_text(source_text):
+                    record["translated"] = source_text
+                elif cached_text:
                     cached_inspection = inspect_translation_response(cached_text, source_text=source_text)
                     if cached_inspection.get("valid"):
                         record["translated"] = cached_text
+                        record.update(annotations.get(key, {}))
                         cache_hits += 1
                     else:
                         rejected_checkpoint_entries += 1
@@ -646,6 +666,61 @@ class ProcessMixin:
                 max_segments_per_batch=TRANSLATION_BATCH_MAX_SEGMENTS,
                 max_request_chars=TRANSLATION_BATCH_MAX_CHARS,
             )
+
+            # A fully validated checkpoint needs no translation backend or model imports.
+            if pending_records and self.hybrid_translation_settings.get("local_first") and self.source_language and self.source_language != target_code:
+                try:
+                    manager = self._get_local_translation_manager()
+                    has_route = manager.has_local_route(self.source_language, target_code)
+                    if not has_route and self.hybrid_translation_settings.get("auto_install_argos_pairs"):
+                        self.log(
+                            f"   📦 Локальный пакет {self.source_language}→{target_code} не найден; "
+                            "пытаюсь установить Argos автоматически…"
+                        )
+                        has_route = manager.ensure_pair(
+                            self.source_language,
+                            target_code,
+                            progress_cb=lambda message: self.log(f"      {message}"),
+                        )
+                    self._local_translation_route_available = bool(has_route)
+                    backends = manager.available_backends(self.source_language, target_code) if has_route else []
+                    self._local_backends = tuple(backends)
+                    if target_code == "ru" and self.source_language == "en" and "marian" not in backends:
+                        self._problem("local_model_suggested", message="Есть локальная модель EN→RU.",
+                                      model_id="marian-en-ru")
+                    elif target_code == "ru" and not has_route:
+                        self._problem("local_model_suggested", message="Есть возможность проверить маршрут Argos.",
+                                      model_id="argos-route", language=self.source_language)
+                    if has_route:
+                        self.log(
+                            "   🧠 Hybrid AI: основной перевод локальный; Google будет вызван только "
+                            "для подозрительных фрагментов."
+                        )
+                        self._problem(
+                            "local_translation_route_ready",
+                            message="Локальный маршрут перевода готов.",
+                            source_language=self.source_language,
+                            target_language=target_code,
+                            backends=backends,
+                        )
+                    else:
+                        self.log("   ⚠️ Локального маршрута нет; для этого видео используется Google Translate.")
+                except Exception as exc:
+                    self._local_translation_route_available = False
+                    self.log(f"   ⚠️ Подготовка локального перевода не удалась: {compact_exception(exc)}")
+                    self._problem(
+                        "local_translation_setup_failed",
+                        level="warning",
+                        message="Локальный перевод недоступен; сохранён online fallback.",
+                        source_language=self.source_language,
+                        target_language=target_code,
+                        exception={
+                            "type": type(exc).__name__,
+                            "category": classify_exception(exc),
+                            "message": compact_exception(exc, max_len=1000),
+                            "chain": exception_chain(exc),
+                        },
+                    )
 
 # CODEX-PHASE VT3B BATCH_TRANSLATE — execute bounded translation batches and periodic checkpoints
             processed = cache_hits
@@ -898,10 +973,23 @@ class ProcessMixin:
             self._close_translation_client()
             self._check_cancel()
 
+            # Cached rows may have been manually approved in earlier versions.
+            # Never silently change those, including a resumed voice master.
+            polished = 0
+            for row in translated:
+                if translation_segment_key(row["start"], row["end"], row["source"]) not in checkpoint_cache:
+                    corrected = polish_course(row["source"], row["translated"], self.course_topic)
+                    if corrected != row["translated"]:
+                        row["translated"] = corrected
+                        polished += 1
+            if polished:
+                self._save_checkpoint(checkpoint_path, input_path, lang, translated)
             glossary_replacements = 0
             glossary_segments = 0
             if glossary.items:
                 for segment in translated:
+                    if segment.get("manual"):
+                        continue
                     source_text = str(segment.get("source") or "")
                     translated_text = str(segment.get("translated") or "")
                     cleaned_text, replacement_count = glossary.apply(
@@ -924,6 +1012,12 @@ class ProcessMixin:
                         segments=glossary_segments,
                     )
 
+            warnings = [i for i, row in enumerate(translated, 1)
+                        if review_flags(row["source"], row["translated"], self.source_language, target_code)]
+            if warnings:
+                self.log(f"   Проверить перевод — {len(warnings)} фраз. Номера первых: {warnings[:12]}")
+                self._problem("translation_review_suggested", message="Есть фразы для проверки",
+                              count=len(warnings), indices=warnings[:30])
 # CODEX-PHASE VT4 MANUAL_REVIEW — optional user correction before TTS
             if review_before_tts and self.review_callback:
                 self.current_stage = "manual_review"
@@ -936,11 +1030,12 @@ class ProcessMixin:
                     message="Обработка штатно приостановлена и ждёт действия пользователя в окне проверки.",
                     segments=len(translated),
                 )
-                reviewed = self.review_callback(translated, input_path, lang, self.target_info)
+                reviewed = self.review_callback(translated, input_path, lang, self.target_info)  # explicit review
                 self._check_cancel()
                 if reviewed is None:
                     raise CancelledError()
                 translated = reviewed
+                checkpoint_segments = translated
                 self.log("   ✅ Правки перевода применены.")
                 self._save_checkpoint(checkpoint_path, input_path, lang, translated)
                 self._problem(
@@ -1018,7 +1113,35 @@ class ProcessMixin:
             self._problem("stage_started", message="Озвучка и синхронизация сегментов.", stage_number=4)
             self.set_progress(53, "Генерация озвучки...")
             self.log("\n🗣️ Шаг 4/5: Озвучка и синхронизация...")
-            tts_wav, pause_plan, final_dur = self.build_timeline(translated, video_dur, voice)
+            audio_recovery_settings = {
+                "voice": voice, "target": self.target_info, "audio_settings": self.audio_settings,
+                "video_duration": video_dur, "translated": translated,
+            }
+            cached_audio = None
+            if stage_recovery is not None:
+                try:
+                    cached_audio = stage_recovery.load_audio(audio_recovery_settings)
+                except CancelledError:
+                    raise
+                except Exception as exc:
+                    self.log(f"   ⚠️ Контрольная точка озвучки недоступна: {exc}")
+            if cached_audio is not None:
+                tts_wav, pause_plan, final_dur, saved_stats = cached_audio
+                with self.tts_stats_lock:
+                    self.tts_stats = saved_stats
+                self.set_progress(87, "Озвучка восстановлена")
+                self.log("   💾 Готовая озвучка и Pause Sync восстановлены.")
+                self._problem("voice_checkpoint_restored", message="Готовая озвучка восстановлена.")
+            else:
+                tts_wav, pause_plan, final_dur = self.build_timeline(translated, video_dur, voice)
+                if stage_recovery is not None:
+                    try:
+                        stage_recovery.save_audio(audio_recovery_settings, tts_wav, pause_plan,
+                                                  final_dur, dict(self.tts_stats))
+                    except CancelledError:
+                        raise
+                    except Exception as exc:
+                        self.log(f"   ⚠️ Не удалось сохранить готовую озвучку: {exc}")
             self._problem(
                 "stage_finished",
                 message="Озвучка и синхронизация завершены.",
@@ -1038,6 +1161,59 @@ class ProcessMixin:
             self.set_progress(88, "Сборка видео...")
             self.log(f"\n🎬 Шаг 5/5: Запись MP4 с видеорядом и озвучкой ({self.target_info.get('name', 'перевод')})...")
 
+            fragment_attempt = False
+            fragment_total = fragment_reused = 0
+            attempt_seconds = 0.0
+            attempt_percent = 88
+
+            def final_diagnostic(event, **details):
+                nonlocal fragment_attempt, fragment_total, fragment_reused, attempt_seconds, attempt_percent
+                if event == "fragment_path_selected":
+                    fragment_attempt = True
+                    fragment_total = int(details.get("fragments") or 0)
+                    fragment_reused = 0
+                    attempt_seconds = 0.0
+                    attempt_percent = 88
+                    self.set_progress(88, f"Сборка MP4: проверка фрагментов (0/{fragment_total})")
+                elif event == "fragment_probe_started":
+                    self.set_progress(88, "Проверка кадров для сборки по частям. У длинных видео это займёт несколько минут.")
+                elif event == "fragment_reused":
+                    fragment_reused += 1
+                elif event == "fragment_finalizing":
+                    attempt_percent = 99
+                    phase = "подготовка аудио" if details.get("phase") == "audio" else "финальная запись"
+                    self.set_progress(99, f"Сборка MP4: {phase} | восстановлено {fragment_reused}/{fragment_total}")
+                elif event == "fragment_fallback":
+                    fragment_attempt = False
+                    attempt_seconds = 0.0
+                    attempt_percent = 88
+                    self.set_progress(88, "Сборка MP4: обычный режим")
+                elif event == "fragment_timeout":
+                    self.set_progress(attempt_percent, "Сборка MP4: превышен лимит времени")
+                if event == "video_encode_progress":
+                    try:
+                        seconds = float(details.get("encoded_seconds", 0))
+                    except (ValueError, TypeError):
+                        seconds = 0.0
+                    seconds = max(0.0, seconds) if math.isfinite(seconds) else 0.0
+                    attempt_seconds = max(attempt_seconds, seconds)
+                    fraction = min(1.0, attempt_seconds / max(0.001, final_dur))
+                    speed = details.get("speed") or "?"
+                    try:
+                        rate = float(str(speed).rstrip("x"))
+                    except (ValueError, TypeError):
+                        rate = 0
+                    # Reuse makes the amount of remaining work unknown; a cached
+                    # interval is not a measured encode speed.
+                    remaining = max(0, final_dur - attempt_seconds) / rate if not fragment_attempt and math.isfinite(rate) and rate > 0 else None
+                    eta = fmt_time(remaining) if remaining is not None and math.isfinite(remaining) else "—"
+                    attempt_percent = max(attempt_percent, 88 + min(11, int(fraction * 12)))
+                    status = f"Сборка MP4: {fraction:.1%} | {speed} | осталось {eta}"
+                    if fragment_attempt:
+                        status += f" | восстановлено {fragment_reused}/{fragment_total}"
+                    self.set_progress(attempt_percent, status)
+                self._problem(event, **details)
+
             final_path = assemble_final_video(
                 self.ffmpeg,
                 self.ffprobe,
@@ -1052,7 +1228,7 @@ class ProcessMixin:
                 pause_plan=pause_plan,
                 final_dur=final_dur,
                 cancel_event=self.cancel,
-                diagnostic=self._problem,
+                diagnostic=final_diagnostic,
                 audio_stream_index=audio_stream_index,
             )
 
@@ -1070,7 +1246,7 @@ class ProcessMixin:
             )
             subtitle_paths = write_subtitle_files(
                 final_path,
-                translated,
+                subtitle_segments(translated, subtitle_groups) if subtitle_groups else translated,
                 pause_plan,
                 source_lang=lang,
                 target_info=self.target_info,
@@ -1184,6 +1360,17 @@ class ProcessMixin:
                 self.temp_dir = ""
             else:
                 self.cleanup_temp()
+            # Pipeline success is not a durable queue commit. Register exact
+            # owned paths for the queue owner; isolated direct calls may clean.
+            if pipeline_succeeded and stage_recovery is not None:
+                try:
+                    if stage_recovery._current():
+                        paths = [stage_recovery.root / "asr.json"]
+                        if audio_recovery_settings is not None:
+                            paths.extend(stage_recovery._audio_paths(audio_recovery_settings))
+                        register_checkpoint_cleanup(stage_recovery.root, paths, direct=True)
+                except Exception as exc:
+                    self.log(f"   ⚠️ Не удалось удалить завершённую контрольную точку: {exc}")
             if not pipeline_succeeded:
                 try:
                     prepared_release = self.tts_cache.release_used_entries(suffixes={".wav"})

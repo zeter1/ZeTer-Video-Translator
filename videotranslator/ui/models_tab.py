@@ -2,15 +2,67 @@
 from __future__ import annotations
 
 import threading
+import re
+from videotranslator.ui.notifications import show_topmost_notification
 import sys
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import ttk
+from videotranslator.ui import dialogs as messagebox
 
 from videotranslator.models.catalog import get_catalog
 from videotranslator.models.manager_v8 import RuntimeModelManager
 
 
 class UIModelsMixin:
+    def _suggest_model(self, model_id, language=""):
+        """Only catalog entries or a detected language code may be installed."""
+        if self._closing:
+            return
+        key = (model_id, language)
+        offered = self.__dict__.setdefault("_model_offers", set())
+        if key in offered:
+            return
+        catalog = {row["id"]: row for row in get_catalog()}
+        if model_id == "argos-route" and re.fullmatch("[a-z]{2,3}", language) and language != "ru":
+            title = f"Локальный перевод {language.upper()} → RU"
+            note = ("Argos проверит доступный языковой пакет, при необходимости через английский. "
+                    "Размер заранее неизвестен. Возможна загрузка нескольких пакетов и зависимостей.")
+        elif model_id in catalog and not language:
+            row = catalog[model_id]
+            title = row["name"]
+            if row["type"] in ("voice", "voice_engine"):
+                reason = "Локальный голос пригодится при недоступности сетевой озвучки."
+            elif row.get("engine") == "argos":
+                reason = "Резервный переводчик сможет проверить сомнительные места без сети."
+            else:
+                reason = "Дополнительная модель для перевода английской речи на русский на компьютере."
+            note = reason + " " + (row.get("size_note") or f"Загрузка около {row['size_download_mb']:g} МБ.")
+        else:
+            return
+        offered.add(key)
+        def accept():
+            if self._closing:
+                return
+            pending = self.__dict__.setdefault("_requested_model_installs", [])
+            if key not in pending:
+                pending.append(key)
+            self.lbl_model_action.config(text="Установка запланирована на ближайший перерыв между заданиями.")
+            self._log(f"   После текущего задания будет установлен компонент — {title}")
+            if not self._processing:
+                self._schedule_task_dispatch(10)
+
+        show_topmost_notification(self.root, title, note + "\nТекущий перевод продолжится. "
+            "Установка начнётся, когда переводчик освободится.",
+            action=("Установить после задания", accept))
+
+    def _start_requested_install(self):
+        pending = getattr(self, "_requested_model_installs", [])
+        if not pending or self._closing or self._processing or getattr(self, "_model_action_running", False):
+            return False
+        model_id, language = pending.pop(0)
+        self._model_action("install", approved=(model_id, language))
+        return True
+
     def _build_ai_models_panel(self, parent):
         self.runtime_model_manager = RuntimeModelManager()
 
@@ -86,6 +138,9 @@ class UIModelsMixin:
             self.combo_local_voice.set(voice_rows[0]["name"])
         self.combo_local_voice.pack(side="left", padx=8)
         self.combo_local_voice.bind("<<ComboboxSelected>>", lambda _event: self.save_settings())
+        from videotranslator.ui.voice_preview import voice_dialog
+        ttk.Button(voice_row, text="Голос и произношение…",
+                   command=lambda: voice_dialog(self)).pack(side="left")
 
         table_frame = ttk.LabelFrame(parent, text="Каталог — размер показывается до установки", padding=8)
         table_frame.pack(fill="both", expand=True, padx=10, pady=5)
@@ -128,19 +183,20 @@ class UIModelsMixin:
         self.lbl_model_action.pack(fill="x", padx=12, pady=(0, 10))
         self.refresh_ai_models()
 
-    def schedule_model_maintenance(self):
+    def schedule_model_maintenance(self, manual=False):
         """At startup inspect installed AI components, then ask before any download."""
         if not hasattr(self, "runtime_model_manager") or not hasattr(self, "var_auto_update_local_ai"):
             return
-        if not bool(self.var_auto_update_local_ai.get()):
+        if not manual and not bool(self.var_auto_update_local_ai.get()):
             return
-        if getattr(self, "_startup_model_check_started", False):
+        if not manual and getattr(self, "_startup_model_check_started", False):
             return
         if getattr(self, "_processing", False) or getattr(self, "_model_action_running", False):
             self._safe_after(5_000, self.schedule_model_maintenance)
             return
 
         self._startup_model_check_started = True
+        self._startup_scan_busy = True
         self._set_model_buttons_busy(True)
         self.lbl_model_action.config(text="При запуске проверяю установленные модели и голоса. Ничего не скачиваю…")
 
@@ -160,6 +216,7 @@ class UIModelsMixin:
             worker.start()
         except Exception as exc:
             self._startup_model_check_started = False
+            self._startup_scan_busy = False
             self._set_model_buttons_busy(False)
             message = f"Не удалось запустить фоновую проверку моделей: {type(exc).__name__}: {exc}"
             self.lbl_model_action.config(text=message)
@@ -170,6 +227,7 @@ class UIModelsMixin:
             )
 
     def _finish_startup_model_scan(self, result: dict):
+        self._startup_scan_busy = False
         items = list(result.get("items") or [])
         errors = list(result.get("errors") or [])
         scan_mode = str(result.get("scan_mode") or "full")
@@ -229,6 +287,11 @@ class UIModelsMixin:
             + f"\n\nМаксимальная повторная загрузка: примерно {total_mb:g} МБ."
             + "\nУстановленные модели и голоса сохраняются между запусками.\n\nОбновить сейчас?"
         )
+        if hasattr(self, "var_auto_ru") and self.var_auto_ru.get():
+            self.lbl_model_action.config(text=f"Доступно обновлений: {len(actionable)}. Их можно установить после перевода.")
+            self.refresh_ai_models()
+            self._set_model_buttons_busy(False)
+            return
         if not messagebox.askyesno("Обновления локального AI", prompt):
             self.lbl_model_action.config(text="Обновление отложено. Можно начинать перевод; компоненты не переустанавливались.")
             self.refresh_ai_models()
@@ -306,6 +369,9 @@ class UIModelsMixin:
                 return
 
     def refresh_ai_models(self):
+        desktop = getattr(self, "desktop", None)
+        if desktop and not desktop.closed:
+            desktop.models_dirty = True
         if not hasattr(self, "ai_models_tree"):
             return
         selected = self.ai_models_tree.selection()
@@ -350,7 +416,8 @@ class UIModelsMixin:
             except Exception:
                 pass
         try:
-            start_disabled = bool(getattr(self, "_model_action_running", False))
+            start_disabled = bool(getattr(self, "_model_action_running", False)
+                                  and not getattr(self, "_startup_scan_busy", False))
             if getattr(self, "_processing", False) and not hasattr(self, "_task_queue_state"):
                 start_disabled = True
             self.btn_start.config(state="disabled" if start_disabled else "normal")
@@ -361,7 +428,7 @@ class UIModelsMixin:
         self._model_action_running = bool(busy)
         self._refresh_model_button_state()
 
-    def _model_action(self, action: str):
+    def _model_action(self, action: str, *, approved=None):
         if getattr(self, "_model_action_running", False):
             return
         if getattr(self, "_processing", False):
@@ -370,13 +437,15 @@ class UIModelsMixin:
                 "Дождитесь завершения обработки видео. Установка, обновление и удаление моделей во время работы отключены.",
             )
             return
-        model_id = self._selected_model_id()
+        model_id, language = approved or (self._selected_model_id(), "")
         if not model_id:
             messagebox.showinfo("Выберите модель", "Сначала выберите переводчик, движок или голос в таблице.")
             return
         catalog = {row["id"]: row for row in get_catalog()}
         item = catalog.get(model_id) or {}
-        if action in {"install", "update"}:
+        if model_id == "argos-route" and approved:
+            item = {"name": f"Argos {language.upper()} → RU"}
+        if action in {"install", "update"} and not approved:
             size = item.get("size_download_mb", 0)
             verb = "обновить" if action == "update" else "установить"
             if not messagebox.askyesno(
@@ -396,9 +465,26 @@ class UIModelsMixin:
         def progress(message: str):
             self._safe_after(0, lambda m=str(message): self.lbl_model_action.config(text=m))
 
+        def finish(message, success):
+            if getattr(self, "_closing", False):
+                return
+            self.lbl_model_action.config(text=message)
+            self._set_model_buttons_busy(False)
+            if approved:
+                self._schedule_task_dispatch(100)
+                show_topmost_notification(self.root, "Компонент готов" if success else "Установка не удалась",
+                                          message)
+            elif not success:
+                messagebox.showerror("Менеджер моделей", message)
+            self.refresh_ai_models()
+
         def run():
             try:
-                if action == "install":
+                if model_id == "argos-route" and approved:
+                    if not self.runtime_model_manager.ensure_argos_pair(language, "ru", progress_cb=progress):
+                        raise RuntimeError("Маршрут Argos недоступен")
+                    message = f"Готов локальный перевод {language.upper()} → RU."
+                elif action == "install":
                     status = self.runtime_model_manager.install(model_id, progress_cb=progress)
                     message = f"Установлено и проверено: {item.get('name', model_id)} ({status.get('size_mb', 0):g} МБ локально)."
                 elif action == "update":
@@ -413,22 +499,18 @@ class UIModelsMixin:
                 else:
                     status = self.runtime_model_manager.verify(model_id)
                     message = f"Проверка: {item.get('name', model_id)} — {status.get('integrity')} ({status.get('size_mb', 0):g} МБ)."
-                self._safe_after(0, lambda m=message: self.lbl_model_action.config(text=m))
+                self._safe_after(0, finish, message, True)
             except Exception as exc:
-                message = f"Ошибка {action}: {type(exc).__name__}: {exc}"
-                self._safe_after(0, lambda m=message: self.lbl_model_action.config(text=m))
-                self._safe_after(0, messagebox.showerror, "Менеджер моделей", message)
-            finally:
-                self._safe_after(0, self.refresh_ai_models)
-                self._safe_after(0, self._set_model_buttons_busy, False)
+                message = (f"Не удалось установить {item.get('name', model_id)} ({type(exc).__name__}). "
+                           "Проверьте сеть и свободное место во вкладке «Переводчики и голоса»."
+                           if approved else f"Ошибка {action}: {type(exc).__name__}: {exc}")
+                self._safe_after(0, finish, message, False)
 
-        worker = threading.Thread(target=run, daemon=True, name=f"local-ai-{action}")
         try:
+            worker = threading.Thread(target=run, daemon=True, name=f"local-ai-{action}")
             worker.start()
         except Exception as exc:
-            self._set_model_buttons_busy(False)
             message = f"Не удалось запустить операцию {action}: {type(exc).__name__}: {exc}"
-            self.lbl_model_action.config(text=message)
             self._problem(
                 "local_ai_action_thread_failed",
                 level="error",
@@ -436,4 +518,4 @@ class UIModelsMixin:
                 action=action,
                 model_id=model_id,
             )
-            messagebox.showerror("Менеджер моделей", message)
+            finish(message, False)

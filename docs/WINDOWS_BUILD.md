@@ -1,10 +1,16 @@
 # Windows build / EXE
 
+## Интерфейс ZeTer Video Translator
+
+В Windows для нового окна нужны Microsoft Edge WebView2 Runtime, `pywebview` и `pythonnet`. Скрипт `Установить_зависимости.bat` устанавливает зависимости Python из `requirements.txt`. Для запуска из исходников используйте `Запустить.bat`. Команда `py -3 video_translator.py --classic` сразу открывает классический интерфейс. При недоступном WebView2 программа переключается на него автоматически.
+
+В сборку входят ресурсы `videotranslator/ui/desktop/assets` и библиотеки WebView2 из `webview/lib`. На целевом компьютере проверьте оба режима запуска, локальное видео, показ уведомлений и закрытие окна. Профиль WebView2 хранится в `%LOCALAPPDATA%\ZeTer Video Translator\WebView2`. Для совместимости сохранены прежние пути данных программы; новое имя сборки — ZeTer-Video-Translator.exe.
+
 ## Recommended path
 
 1. Установить Python и FFmpeg/ffprobe.
 2. Запустить `build_exe.bat`.
-3. Сначала проверить `dist\VideoTranslatorPRO\VideoTranslatorPRO.exe` (ONEDIR).
+3. Сначала проверить `dist\ZeTer-Video-Translator\ZeTer-Video-Translator.exe` (ONEDIR).
 4. Проверить: Explorer double-click, другой cwd, локальные модели, Whisper, Edge/Piper, финальный FFmpeg.
 5. Только после рабочего ONEDIR при необходимости запускать `build_exe.bat --onefile`.
 

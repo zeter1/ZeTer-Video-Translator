@@ -30,7 +30,7 @@ def translation_checkpoint_path(input_path: str, target_code: str) -> Path:
     return get_translation_checkpoints_dir() / f"{base}_{target}_{digest}.json"
 
 
-def load_translation_checkpoint(path: Path) -> dict[str, str]:
+def load_translation_checkpoint(path: Path, *, annotations=None) -> dict[str, str]:
     if not path.exists():
         return {}
     with open(path, "r", encoding="utf-8-sig") as file:
@@ -43,6 +43,9 @@ def load_translation_checkpoint(path: Path) -> dict[str, str]:
         translated = str(item.get("translated") or "").strip()
         if key and translated:
             result[key] = translated
+            if annotations is not None:
+                annotations[key] = {flag: True for flag in ("manual", "skip_tts")
+                                    if item.get(flag) is True}
     return result
 
 
@@ -71,6 +74,7 @@ def save_translation_checkpoint(path: Path, input_path: str, source_lang: str,
             "end": end,
             "source": source,
             "translated": (seg.get("translated") or "").strip(),
+            **{flag: True for flag in ("manual", "skip_tts") if seg.get(flag) is True},
         })
 
     data = {

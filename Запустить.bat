@@ -5,7 +5,7 @@ cd /d "%~dp0"
 set PYTHONUTF8=1
 
 echo ================================================
-echo   Видео Переводчик PRO
+echo   ZeTer Video Translator
 echo ================================================
 
 py -3 --version >nul 2>&1

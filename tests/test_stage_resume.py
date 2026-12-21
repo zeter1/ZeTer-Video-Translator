@@ -1,0 +1,237 @@
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+from unittest.mock import patch
+
+from videotranslator.recovery.stages import StageRecovery
+from videotranslator.media.process import read_encode_progress
+
+
+class StageResumeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source = self.root / "source.mp4"
+        self.source.write_bytes(b"source")
+        self.store = StageRecovery(self.root / "recovery", self.source, {"model": "small"})
+        self.result = {"text": "hello", "language": "en", "segments": [
+            {"start": 0.0, "end": 1.0, "text": "hello"}]}
+        self.wav = self.root / "voice.wav"
+        with wave.open(str(self.wav), "wb") as w:
+            w.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            w.writeframes(b"\x00\x01" * 8000)
+
+    def test_asr_round_trip_and_source_invalidation(self):
+        self.store.save_asr(self.result, {"precision": "float32"})
+        fresh = StageRecovery(self.root / "recovery", self.source, {"model": "small"})
+        self.assertEqual(fresh.load_asr()[0], self.result)
+        self.assertIsNone(StageRecovery(self.root / "recovery", self.source, {"model": "medium"}).load_asr())
+        self.source.write_bytes(b"changed source")
+        self.assertIsNone(fresh.load_asr())
+
+    def test_audio_round_trip_and_corruption(self):
+        settings = {"voice": "one", "translated": ["hello"]}
+        self.store.save_audio(settings, self.wav, [], 1.0, {"created": 1})
+        loaded = self.store.load_audio(settings)
+        self.assertEqual(loaded[1:], ([], 1.0, {"created": 1}))
+        self.assertEqual(Path(loaded[0]).read_bytes(), self.wav.read_bytes())
+        self.assertIsNone(self.store.load_audio({"voice": "two"}))
+        with open(loaded[0], "r+b") as f:
+            f.seek(-1, 2)
+            f.write(b"\x99")
+        self.assertIsNone(self.store.load_audio(settings))
+
+    def test_partial_audio_not_published(self):
+        self.wav.write_bytes(b"truncated")
+        with self.assertRaises((ValueError, EOFError, wave.Error)):
+            self.store.save_audio({"voice": "one"}, self.wav, [], 1.0, {})
+        self.assertIsNone(self.store.load_audio({"voice": "one"}))
+
+    def test_cancelled_checkpoint_is_not_used_or_published(self):
+        import threading
+        from videotranslator.core.cancel import CancelledError
+        event = threading.Event()
+        settings = {"voice": "one"}
+        self.store.save_asr(self.result, {})
+        self.store.save_audio(settings, self.wav, [], 1.0, {})
+        fresh = StageRecovery(self.root / "recovery", self.source, {"model": "small"}, event)
+        event.set()
+        for action in (fresh.load_asr, lambda: fresh.load_audio(settings),
+                       lambda: fresh.save_audio({"voice": "two"}, self.wav, [], 1.0, {})):
+            with self.assertRaises(CancelledError):
+                action()
+        event.clear()
+        self.assertIsNotNone(fresh.load_asr())
+        self.assertIsNotNone(fresh.load_audio(settings))
+        self.assertIsNone(fresh.load_audio({"voice": "two"}))
+
+    def test_incomplete_asr_and_missing_audio_manifest_not_reused(self):
+        self.store.save_asr(self.result, {"early_language_stop": True})
+        self.assertIsNone(self.store.load_asr())
+        settings = {"voice": "one"}
+        self.store.save_audio(settings, self.wav, [], 1.0, {})
+        audio, manifest = self.store._audio_paths(settings)
+        manifest.unlink()
+        self.assertTrue(audio.is_file())
+        self.assertIsNone(self.store.load_audio(settings))
+
+    def test_capacity_refuses_new_writes_without_eviction(self):
+        settings = {"voice": "one"}
+        self.store.save_asr(self.result, {})
+        self.store.save_audio(settings, self.wav, [], 1.0, {})
+        before = {p.name: p.read_bytes() for p in self.store.root.iterdir()}
+        with patch("videotranslator.recovery.stages.MAX_STAGE_RECOVERY_BYTES", 1):
+            with self.assertRaises(OSError):
+                self.store.save_audio({"voice": "two"}, self.wav, [], 1.0, {})
+            with self.assertRaises(OSError):
+                self.store.save_asr(self.result, {})
+        with patch("videotranslator.recovery.stages.MIN_STAGE_RECOVERY_FREE_BYTES", 10 ** 18):
+            with self.assertRaises(OSError):
+                self.store.save_audio({"voice": "two"}, self.wav, [], 1.0, {})
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.store.root.iterdir()})
+        self.assertIsNotNone(self.store.load_audio(settings))
+
+    def test_progress_complete_records_only(self):
+        p = self.root / "progress.txt"
+        p.write_text("frame=12\nout_time_us=2000000\ntotal_size=100\nspeed=1.5x\nprogress=continue\nframe=13\nout_time_us=3000000\n", encoding="ascii")
+        self.assertEqual(read_encode_progress(p)["out_time_us"], "2000000")
+        with p.open("a") as f:
+            f.write("progress=end\n")
+        self.assertEqual(read_encode_progress(p)["out_time_us"], "3000000")
+
+
+class PipelineResumeTests(unittest.TestCase):
+    def test_interrupted_final_then_resume_skips_expensive_stages(self):
+        import threading
+        import types
+        from contextlib import ExitStack
+        import video_translator as vt
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            source = root / "source.mp4"
+            source.write_bytes(b"synthetic source")
+            checkpoint = root / "translations.json"
+            target = root / "out.mp4"
+            stack.enter_context(patch("videotranslator.tts.cache.get_tts_cache_dir", return_value=root / "cache"))
+            stack.enter_context(patch("videotranslator.pipeline.process.get_translation_checkpoints_dir", return_value=root / "stages"))
+            stack.enter_context(patch("videotranslator.pipeline.process.is_cuda_available", return_value=False))
+            stack.enter_context(patch("videotranslator.pipeline.process.select_audio_stream", return_value=1))
+            stack.enter_context(patch("videotranslator.pipeline.process.write_subtitle_files", return_value={}))
+            stack.enter_context(patch("videotranslator.pipeline.process.write_translation_report"))
+            stack.enter_context(patch("videotranslator.pipeline.process.write_translated_text_file"))
+            model = types.SimpleNamespace(transcribe=lambda *a, **k: {
+                "language": "en", "text": "hello world",
+                "segments": [{"start": 0.0, "end": 2.0, "text": "hello world"}],
+            })
+            mocks = {}
+            for name, value in {
+                "find_ffmpeg": "ffmpeg", "find_ffprobe": "ffprobe",
+                "get_media_duration": 2.0, "extract_audio_for_whisper": True,
+                "get_whisper_model": model, "translation_checkpoint_path": checkpoint,
+            }.items():
+                mocks[name] = stack.enter_context(patch.object(vt, name, return_value=value))
+            vt.save_translation_checkpoint(checkpoint, str(source), "en", "ru", [
+                {"start": 0.0, "end": 2.0, "source": "hello world",
+                 "translated": "Привет мир"},
+            ])
+            events, ui_progress = [], []
+            def make_translator():
+                return vt.VideoTranslator(lambda _: None,
+                    progress_cb=lambda value, text="": ui_progress.append((value, text)),
+                    cancel_event=threading.Event(),
+                    problem_cb=lambda event, **details: events.append(event))
+            first = make_translator()
+            def build(*args):
+                voice = Path(first.temp_dir) / "voice.wav"
+                with wave.open(str(voice), "wb") as w:
+                    w.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                    w.writeframes(b"\x00\x01" * 16000)
+                return str(voice), [], 2.0
+            first.build_timeline = __import__("unittest").mock.Mock(side_effect=build)
+            args = (str(source), str(target), "ru-RU-DmitryNeural", "small", False, 0)
+            settings = {"hybrid_local_first": True, "auto_install_argos_pairs": False}
+            first._get_local_translation_manager = __import__("unittest").mock.Mock(side_effect=AssertionError("unnecessary route probe"))
+            with patch.object(vt, "assemble_final_video", side_effect=vt.CancelledError()):
+                self.assertFalse(first.process(*args, audio_settings=settings))
+            first.build_timeline.assert_called_once()
+            first._get_local_translation_manager.assert_not_called()
+            self.assertEqual(mocks["get_whisper_model"].call_count, 1)
+            second = make_translator()
+            second._get_local_translation_manager = __import__("unittest").mock.Mock(side_effect=AssertionError("unnecessary route probe"))
+            second.build_timeline = __import__("unittest").mock.Mock(side_effect=AssertionError("repeated TTS"))
+            def assemble(*args, **kwargs):
+                self.assertTrue(Path(args[3]).is_file())
+                kwargs["diagnostic"]("video_encode_progress", encoded_seconds=1.0, speed="1x")
+                start = len(ui_progress)
+                diagnostic = kwargs["diagnostic"]
+                diagnostic("fragment_path_selected", fragments=2)
+                diagnostic("fragment_reused", index=0)
+                diagnostic("video_encode_progress", encoded_seconds=1.0, speed="2x")
+                diagnostic("video_encode_progress", encoded_seconds=.5, speed="2x")
+                diagnostic("fragment_finalizing", phase="audio")
+                diagnostic("fragment_finalizing", phase="mux")
+                values = [value for value, _ in ui_progress[start:]]
+                self.assertEqual(values, sorted(values))
+                self.assertEqual(values[-1], 99)
+                self.assertIn((94, "Сборка MP4: 50.0% | 2x | осталось — | восстановлено 1/2"), ui_progress)
+                self.assertIn((99, "Сборка MP4: финальная запись | восстановлено 1/2"), ui_progress)
+                target.write_bytes(b"fixture published by mocked assembler")
+                return str(target)
+            with patch.object(vt, "assemble_final_video", side_effect=assemble):
+                self.assertTrue(second.process(*args, audio_settings=settings))
+            second.build_timeline.assert_not_called()
+            second._get_local_translation_manager.assert_not_called()
+            self.assertEqual(mocks["get_whisper_model"].call_count, 1)
+            self.assertEqual(mocks["extract_audio_for_whisper"].call_count, 1)
+            self.assertIn("asr_checkpoint_restored", events)
+            self.assertIn("voice_checkpoint_restored", events)
+            self.assertIn((94, "Сборка MP4: 50.0% | 1x | осталось 00:01"), ui_progress)
+            self.assertFalse(list((root / "stages").rglob("*.wav")))
+
+
+class ProgressWatchdogTests(unittest.TestCase):
+    def test_stalled_process_is_terminated(self):
+        import subprocess
+        from unittest.mock import Mock
+        from videotranslator.media.process import run_subprocess
+        proc = Mock()
+        proc.communicate.side_effect = [subprocess.TimeoutExpired("ffmpeg", 1), ("", "")]
+        for duration in ("100", "1"):
+            with self.subTest(duration=duration):
+                proc.reset_mock()
+                proc.communicate.side_effect = [subprocess.TimeoutExpired("ffmpeg", 1), ("", "")]
+                with patch("videotranslator.media.process.subprocess.Popen", return_value=proc), \
+                     patch("videotranslator.media.process.time.monotonic", side_effect=[0, 0, 1, 601, 602]), \
+                     patch("videotranslator.media.process.read_encode_progress", return_value={}), \
+                     patch("videotranslator.media.process.os.path.getsize", return_value=0):
+                    with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                        run_subprocess(["ffmpeg", "-progress", "progress.txt", "-t", duration, "out.mp4"], 1000)
+                self.assertEqual(caught.exception.timeout, 600)
+                proc.kill.assert_called_once()
+
+
+    @unittest.skipUnless(__import__("os").environ.get("VT_RUN_MEDIA_TESTS") == "1", "Opt-in FFmpeg")
+    def test_real_ffmpeg_progress(self):
+        import shutil
+        from videotranslator.media.process import run_subprocess
+        ffmpeg = shutil.which("ffmpeg")
+        self.assertTrue(ffmpeg)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "progress.txt"
+            output = root / "test.mp4"
+            observed = []
+            result = run_subprocess([ffmpeg, "-y", "-nostats", "-progress", str(path),
+                "-re", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10:d=7",
+                "-c:v", "libx264", "-threads", "1", "-t", "7", str(output)],
+                timeout=20, heartbeat_cb=lambda event, **details: observed.append((event, details)))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(output.is_file())
+            self.assertEqual(read_encode_progress(path)["progress"], "end")
+            seconds = [d["encoded_seconds"] for event, d in observed
+                       if event == "video_encode_progress"]
+            self.assertTrue(any(0 < value < 6 for value in seconds), seconds)
+            self.assertGreater(max(seconds), 6, seconds)
+            self.assertEqual(seconds, sorted(seconds), seconds)

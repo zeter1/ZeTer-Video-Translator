@@ -4,3 +4,5 @@ gTTS>=2.5
 deep-translator
 moviepy<2
 numpy
+pywebview==6.2.1; sys_platform == "win32"
+pythonnet>=3.0.5,<4; sys_platform == "win32"

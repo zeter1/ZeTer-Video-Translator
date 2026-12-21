@@ -49,3 +49,6 @@ class UIQueueMixin:
 
     def _update_count(self):
         self.lbl_count.config(text=f"Файлов: {len(self.video_files)}")
+        desktop = getattr(self, "desktop", None)
+        if desktop and not desktop.closed:
+            desktop.files_dirty = True

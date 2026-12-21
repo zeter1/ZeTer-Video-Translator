@@ -48,6 +48,10 @@ class TTSPrepareMixin:
         if self._tts_allow_gtts_fallback and rate_pct == 0:
             cache_candidates.append(("gtts", {}))
 
+        mode = getattr(self, "_voice_mode", "auto")
+        if mode in {"edge", "piper"}:
+            cache_candidates = [(provider, identity) for provider, identity in cache_candidates
+                                if provider == ("edge_tts" if mode == "edge" else "piper")]
         for source_provider, provider_identity in cache_candidates:
             cache_key = self.tts_cache.make_key(
                 text,
@@ -65,6 +69,10 @@ class TTSPrepareMixin:
                         self._increment_tts_stat("gtts_prepared_cache_hits")
                     elif source_provider == "piper":
                         self._increment_tts_stat("piper_prepared_cache_hits")
+                        self._last_piper_provider_identity = {
+                            "resolved_voice_id": provider_identity["piper_voice_id"],
+                            "voice_revision": provider_identity["piper_voice_revision"],
+                        }
                     return prepared_path, source_provider
 
         raw_path = os.path.join(self.temp_dir, f"seg_{index:05d}_{tag}.mp3")
@@ -121,7 +129,7 @@ class TTSPrepareMixin:
                         "requested_voice": voice,
                         "voice_selection_supported": source_provider == "edge_tts",
                         "rate_pct": rate_pct,
-                        "audio_settings": self.audio_settings,
+                        "audio_settings": {k:v for k,v in self.audio_settings.items() if k != "pronunciation"},
                         "sample_rate": SAMPLE_RATE,
                         "text_length": len(text),
                         "text_sha256": hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest(),
@@ -174,7 +182,7 @@ class TTSPrepareMixin:
             min(speed_needed_total, self.speech_speed_limit),
             speed_limit=self.speech_speed_limit,
         )
-        if native_rate > 0:
+        if native_rate > 0 and current_provider in {"edge_tts", "gtts"}:
             self._check_cancel()
             candidate_result = self._get_prepared_tts_audio(
                 text, voice, index, native_rate, f"edge_{native_rate}"
@@ -185,7 +193,8 @@ class TTSPrepareMixin:
                 candidate, candidate_provider = candidate_result, "edge_tts" if candidate_result else ""
             if candidate:
                 candidate_dur = get_audio_duration(self.ffprobe, candidate, segment_log)
-                if 0 < candidate_dur < current_dur * 0.995:
+                if (candidate_provider == "edge_tts" and 0 < candidate_dur < current_dur * 0.995
+                        and base_dur / candidate_dur <= self.speech_speed_limit):
                     current_path = candidate
                     current_provider = candidate_provider
                     current_dur = candidate_dur
@@ -206,7 +215,17 @@ class TTSPrepareMixin:
                 )
                 if ok:
                     stretched_dur = get_audio_duration(self.ffprobe, stretched, segment_log)
-                    if math.isfinite(stretched_dur) and stretched_dur > 0:
+                    if (math.isfinite(stretched_dur) and 0 < stretched_dur < current_dur
+                            and base_dur / stretched_dur > self.speech_speed_limit):
+                        # One measured correction. Do not chain two stretch operations.
+                        tempo *= stretched_dur * self.speech_speed_limit / base_dur * 0.99
+                        if tempo > 1.025:
+                            self._check_cancel()
+                            ok, method = time_stretch_audio(
+                                self.ffmpeg, current_path, stretched, tempo, log=segment_log, cancel_event=self.cancel)
+                            stretched_dur = get_audio_duration(self.ffprobe, stretched, segment_log) if ok else 0
+                    if (math.isfinite(stretched_dur) and 0 < stretched_dur < current_dur
+                            and base_dur / stretched_dur <= self.speech_speed_limit):
                         current_path = stretched
                         current_dur = stretched_dur
                         stats["tempo"] = tempo
@@ -216,6 +235,11 @@ class TTSPrepareMixin:
 
         stats["total_speed"] = max(1.0, base_dur / current_dur) if current_dur > 0 else 1.0
         stats["source_provider"] = current_provider
+        if current_provider == "piper":
+            identity = getattr(self, "_last_piper_provider_identity", None) or {}
+            stats["actual_voice"] = identity.get("resolved_voice_id") or "piper"
+        else:
+            stats["actual_voice"] = voice if current_provider == "edge_tts" else current_provider
         self._set_final_tts_provider(index, current_provider)
         if current_dur > hard_slot + MIN_INSERTED_PAUSE:
             stats["video_pause_needed"] = True

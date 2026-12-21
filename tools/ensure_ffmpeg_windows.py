@@ -136,7 +136,7 @@ def install_portable() -> tuple[Path, Path]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Check/install FFmpeg + ffprobe for Video Translator PRO on Windows")
+    parser = argparse.ArgumentParser(description="Check/install FFmpeg + ffprobe for ZeTer Video Translator on Windows")
     parser.add_argument("--install", action="store_true", help="download verified portable essentials build when no pair is available")
     args = parser.parse_args()
     pair = install_portable() if args.install else find_pair()

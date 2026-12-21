@@ -1,4 +1,4 @@
-"""Видео Переводчик PRO — compatibility launcher."""
+"""ZeTer Video Translator — compatibility launcher."""
 
 import importlib
 import json

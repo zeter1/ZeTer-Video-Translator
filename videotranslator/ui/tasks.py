@@ -5,7 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime
 import os
-from tkinter import messagebox, ttk
+from tkinter import ttk
+from videotranslator.ui import dialogs as messagebox
 
 from videotranslator.recovery.batch import batch_recovery_pending_entries, load_batch_recovery_state
 from videotranslator.recovery.tasks import (
@@ -174,16 +175,18 @@ class UITasksMixin:
         # checkpoints of a newer task.
         task_id = str((batch_state or {}).get("batch_id") or "")
         if not task_id:
-            return
+            return False
         try:
             with self._task_queue_lock:
                 task = find_task(self._task_queue_state, task_id)
                 if not task:
-                    return
+                    return False
                 task["batch_state"] = deepcopy(batch_state)
                 task["updated_at"] = _now_iso()
                 save_task_queue_state(self._task_queue_state)
                 self._task_queue_dirty = False
+                return (str(getattr(self, "_active_task_id", "") or "") == task_id
+                        and task.get("status") == "running")
         except (OSError, TypeError, ValueError) as exc:
             self._task_queue_dirty = True
             self._problem(
@@ -193,6 +196,45 @@ class UITasksMixin:
                 task_id=task_id,
                 exception={"type": type(exc).__name__, "message": str(exc)[:1000]},
             )
+            return False
+
+    def _release_completed_checkpoints(self, task_id, index, receipt, callbacks):
+        """Clean only an acknowledged, current completion with no other consumer."""
+        with self._task_queue_lock:
+            if (self._task_queue_dirty
+                    or str(getattr(self, "_active_task_id", "") or "") != task_id):
+                return False
+            owner = find_task(self._task_queue_state, task_id)
+            if not owner or owner.get("status") != "running":
+                return False
+            entries = (owner.get("batch_state") or {}).get("files") or []
+            rows = [row for row in entries if isinstance(row, dict) and row.get("file_index") == index]
+            if (len(rows) != 1 or rows[0].get("status") != "succeeded"
+                    or rows[0].get("completion_receipt") != receipt):
+                return False
+            identity = receipt["source_identity"]
+            source = receipt["input"]["path"]
+            for task in self._task_queue_state.get("tasks") or []:
+                for row in (task.get("batch_state") or {}).get("files") or []:
+                    if not isinstance(row, dict):
+                        return False
+                    if row.get("status") == "succeeded":
+                        continue
+                    path = (row.get("input") or {}).get("path")
+                    if not isinstance(path, str) or not path:
+                        return False
+                    if os.path.normcase(os.path.realpath(path)) in (
+                            identity[0], os.path.normcase(os.path.realpath(source))):
+                        return False
+                    try:
+                        info = os.stat(path)
+                    except OSError:
+                        continue
+                    if [info.st_dev, info.st_ino] == identity[3:]:
+                        return False
+            for cleanup in callbacks:
+                cleanup()
+            return True
 
     def _task_queue_has_work(self) -> bool:
         with self._task_queue_lock:
@@ -306,6 +348,9 @@ class UITasksMixin:
                     pass
                 return
 
+        # No worker owns a video and durable queue state has been flushed.
+        if getattr(self, "_requested_model_installs", None) and self._start_requested_install():
+            return
         with self._task_queue_lock:
             task = next_runnable_task(self._task_queue_state)
             if not task:
@@ -641,13 +686,14 @@ class UITasksMixin:
             return
         self._refresh_tasks_view()
 
-    def _clear_finished_tasks(self):
+    def _clear_finished_tasks(self, only_completed=False):
+        statuses = {"completed"} if only_completed else TERMINAL_TASK_STATUSES
         with self._task_queue_lock:
             previous_state = deepcopy(self._task_queue_state)
             previous_dirty = bool(getattr(self, "_task_queue_dirty", False))
             self._task_queue_state["tasks"] = [
                 task for task in self._task_queue_state.get("tasks") or []
-                if str(task.get("status") or "") not in TERMINAL_TASK_STATUSES
+                if str(task.get("status") or "") not in statuses
             ]
             persisted = self._persist_task_queue_safely()
             if not persisted:
@@ -660,6 +706,9 @@ class UITasksMixin:
         self._refresh_tasks_view()
 
     def _refresh_tasks_view(self, select_task_id: str = ""):
+        desktop = getattr(self, "desktop", None)
+        if desktop and not desktop.closed:
+            desktop.queue_dirty = True
         if not hasattr(self, "tasks_tree"):
             return
         with self._task_queue_lock:

@@ -9,6 +9,10 @@ The architecture is optimized for **owner locality**, not maximum file count.
 
 ## Primary feature boundaries
 
+On Windows, `ui/desktop/host.py` embeds WebView2 in the Tk window. `ui/desktop/assets/` supplies the local document without a listening server. The renderer sends commands to a bounded queue. `ui/desktop/__init__.py` dispatches them on the Tk thread to the existing task, settings, model and translation owners. `ui/desktop/preview.py` serves selected media by temporary identifiers. Startup falls back to the classic UI if the runtime is unavailable. Use `--classic` to request it explicitly.
+
+`ui/desktop/review.py` and `ui/review_window.py` share the review text helpers in `ui/review_text.py`. `ui/dialogs.py` presents confirmations, warnings and errors. `ui/surfaces.py` shares theme and window styling with the task monitor and notifications. The notification panel keeps the last 60 entries in memory, even with popups disabled.
+
 UI: `ui/tasks.py` owns the persistent Tasks tab/FIFO dispatcher; `batch_start.py` snapshots and launches jobs; `batch_worker.py` processes one active batch. `batch_recovery.py`, `review_flow.py`, `review_window.py`, layout/controls/settings keep their focused UI roles.
 
 `ui/notifications.py` owns persistent completion cards in one nonmodal, topmost Tk window at the primary desktop's bottom-right work area (above the taskbar). The task finalizer passes its own output folder on the GUI thread. Each card remains until its cross is clicked; opening Explorer does not dismiss it. Cards accumulate with scrolling, have no timeout or worker thread, and are destroyed with the app root.
@@ -22,6 +26,18 @@ Media: `media/process.py` owns subprocess lifecycle; `probe.py` owns probe/extra
 Diagnostics: logger lifecycle, analysis, report rendering and summary updates are separate owners.
 
 Recovery: `recovery/tasks.py` owns the durable multi-task FIFO queue, `recovery/batch.py` owns one task's per-file batch state, and `recovery/translation.py` owns per-segment translation checkpoints.
+
+## Automatic Russian translation
+
+`ui/batch_start.py` snapshots auto mode only for new jobs. Restored tasks use their original settings. The default automatic path in `pipeline/process.py` selects speech recognition, prefers local translation and can use online text services. It skips the interactive review. Explicit provider locks and the pronunciation dictionary are retained. The speech-only substitutions in `tts/pronunciation.py` must not rewrite translation checkpoints or subtitle text.
+
+`ui/voice_preview.py` owns listening samples. Model recommendations use the existing cards in `ui/notifications.py`. `ui/models_tab.py` handles consent and defers the installation until the current batch finishes. Test the transitions between worker completion, deferred installation and the next job in `tests/test_course_improvements.py`.
+
+`pipeline/timeline_mix.py` can stream compatible ordered PCM segments. Other formats and overlaps retain the FFmpeg path. `media/fragment_render.py` and `media/fragment_assembly.py` validate long CFR timelines with bounded probe output. Keep the cumulative pause rounding in `sync/pause.py` consistent with `recovery/fragment_plan.py`.
+
+## Application version
+
+`videotranslator/config.py` owns `APP_DIAGNOSTIC_VERSION`. For each delivered update set the local date and increment the last revision once using `YYYY.MM.DD.N`. Rechecks of the same update keep the same number. Record it with a local timestamp and numeric UTC offset in `CHANGELOG.md`. Verify the package `__version__`, the legacy public API and the diagnostics session and report version fields. Queue and recovery schema numbers change only for actual format changes.
 
 ## Facades
 

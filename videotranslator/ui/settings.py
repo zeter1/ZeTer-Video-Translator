@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tkinter import messagebox
+from videotranslator.ui import dialogs as messagebox
 import time
 from videotranslator.config import DEFAULT_TARGET_LANGUAGE, MODELS_MAP, SETTINGS_LANGUAGE_VERSION, SPEECH_SPEED_LIMITS, TARGET_LANGUAGES, TOTAL_MAX_SPEECH_SPEED, get_target_language, get_target_language_by_code, get_voice_options
 from videotranslator.core.diagnostics import classify_exception, compact_exception
@@ -52,9 +52,14 @@ class UISettingsMixin:
             voices = get_voice_options(language_label)
             data = {
                 "language_default_version": SETTINGS_LANGUAGE_VERSION,
+                "light_theme": getattr(self, "light_theme", False),
+                "show_notifications": getattr(self, "show_notifications", True),
                 "language_code": target_info.get("code", "en"),
                 "language_label": language_label,
                 "voice_code": voices.get(self.combo_voice.get(), ""),
+                "auto_ru": self.var_auto_ru.get() if hasattr(self, "var_auto_ru") else True,
+                "voice_mode": getattr(self, "voice_mode", "auto"),
+                "pronunciation": getattr(self, "pronunciation", ""),
                 "model_idx": max(0, self.combo_model.current()),
                 "review": bool(self.var_review.get()),
                 "keep": bool(self.var_keep.get()),
@@ -73,7 +78,9 @@ class UISettingsMixin:
                 "output_dir": str(self.var_output_dir.get() or "") if hasattr(self, "var_output_dir") else "",
             }
             atomic_write_json(self.config_file, data)
+            self._settings_failed = False
         except Exception as exc:
+            self._settings_failed = True
             self._problem(
                 "settings_save_failed",
                 level="warning",
@@ -102,6 +109,23 @@ class UISettingsMixin:
                 language_label = DEFAULT_TARGET_LANGUAGE
             self.combo_language.set(language_label)
             self._refresh_voice_list(language_label, preferred_voice_code=data.get("voice_code"))
+            if hasattr(self, "var_auto_ru"):
+                self.var_auto_ru.set(data.get("auto_ru") is not False)
+            self.light_theme = data.get("light_theme") is True
+            self.show_notifications = data.get("show_notifications") is not False
+            mode = data.get("voice_mode")
+            self.voice_mode = mode if mode in ("edge", "piper") else "auto"
+            from videotranslator.tts.pronunciation import parse_pronunciation
+            words = data.get("pronunciation", "")
+            try:
+                if not isinstance(words, str):
+                    raise ValueError("Неверный формат словаря")
+                parse_pronunciation(words)
+                self.pronunciation = words
+            except ValueError:
+                self.pronunciation = ""
+                self._problem("pronunciation_invalid", level="warning",
+                              message="Проверьте словарь произношения. Используются встроенные правила.")
 
             model_idx = max(0, min(int(data.get("model_idx", 1)), len(MODELS_MAP) - 1))
             volume = max(0, min(100, int(data.get("volume", 15))))
@@ -179,6 +203,12 @@ class UISettingsMixin:
                 self.root.after_cancel(callback_id)
             except Exception:
                 pass
+        if getattr(self, "_ui_pump", None):
+            self.root.after_cancel(self._ui_pump)
+            self._ui_pump = None
+        desktop = getattr(self, "desktop", None)
+        if desktop:
+            desktop.close()
         self._close_vpn_notice()
         try:
             if self.file_logger:
@@ -198,7 +228,8 @@ class UISettingsMixin:
     def _wait_for_worker_before_close(self):
         thread = getattr(self, "_worker_thread", None)
         worker_alive = bool(thread is not None and thread.is_alive())
-        if not worker_alive:
+        desktop = getattr(self, "desktop", None)
+        if not worker_alive and not (desktop and desktop.preview_running()):
             self._finalize_close()
             return
 
@@ -292,7 +323,10 @@ class UISettingsMixin:
         self.save_settings()
         self._closing = True
 
-        if processing or worker_alive:
+        desktop = getattr(self, "desktop", None)
+        if desktop:
+            desktop.stop_previews()
+        if processing or worker_alive or (desktop and desktop.preview_running()):
             # FFmpeg cancellation is polled every ~250 ms. Give the batch worker a
             # bounded chance to kill/collect the child process and persist its final
             # cancellation state before GUI-owned loggers disappear. A daemon worker
@@ -300,7 +334,7 @@ class UISettingsMixin:
             # third-party/network calls that Python cannot safely interrupt.
             # Whisper is processed in bounded chunks; allow the current chunk to
             # finish and observe cancellation instead of tearing down Tk/loggers below it.
-            self._close_deadline_monotonic = time.monotonic() + 30.0
+            self._close_deadline_monotonic = time.monotonic() + (30.0 if processing or worker_alive else 3.0)
             self._wait_for_worker_before_close()
             return
 

@@ -6,6 +6,9 @@ from videotranslator.core.compat_bridge import call_legacy_override
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from collections import Counter
+from videotranslator.tts.pronunciation import russian_speech
+from videotranslator.translation.context import concise_speech
 import os
 from videotranslator.config import MIN_INSERTED_PAUSE, PAUSE_FINISH_MARGIN, TTS_CACHE_SCHEMA_VERSION, TTS_FINAL_VOICE_REPAIR_MAX_SEGMENTS, TTS_PREPARED_CACHE_SCHEMA_VERSION, TTS_PREPARE_WORKERS
 from videotranslator.core.cancel import CancelledError
@@ -35,6 +38,14 @@ class TimelineBuildMixin:
         segments = sorted((dict(seg) for seg in segments), key=lambda seg: float(seg.get("start", 0.0)))
 
         self.log(f"   ⚙️ PAUSE SYNC Quality: обработка {total} сегментов...")
+        automatic = self.audio_settings.get("auto_ru") is True and self.target_info.get("code") == "ru"
+        if automatic:
+            density = [len(str(seg.get("translated") or ""))/max(.5, seg["end"]-seg["start"])
+                       for seg in segments if not seg.get("skip_tts")]
+            dense = sum(value > 17 for value in density)
+            self.speech_speed_limit = 1.20 if density and dense * 3 >= len(density) else 1.15
+            self.log(f"   Плотных реплик {dense} из {len(density)}. "
+                     f"Автоматический предел темпа ×{self.speech_speed_limit:.2f}")
         self.log(
             f"   🎧 Лимит ускорения голоса: максимум x{self.speech_speed_limit:.2f}; "
             "выше — стоп-кадр видео, без обрезки слов"
@@ -65,19 +76,35 @@ class TimelineBuildMixin:
             }
 
 # CODEX-PHASE TL1 PLAN_JOBS — derive per-segment timing slots
+        is_russian = self.target_info.get("code") == "ru"
+        self._voice_mode = self.audio_settings.get("voice_mode", "auto") if is_russian else "auto"
+        self._locked_piper = ""
+        if self._voice_mode == "piper":
+            self._locked_piper = self.audio_settings.get("preferred_piper_voice") or "piper-dmitri-ru"
+            self.hybrid_translation_settings["local_piper_fallback"] = True
         jobs = []
         for zero_index, seg in enumerate(segments):
             i = zero_index + 1
+            if seg.get("skip_tts") is True:
+                self._increment_tts_stat("skipped")
+                continue
             start = float(seg.get("start", 0.0))
             end = float(seg.get("end", 0.0))
             spoken_slot, target_slot, hard_slot = calc_quality_slot(segments, zero_index, video_dur)
-            text = normalize_tts_text(seg.get("translated") or "")
+            raw = seg.get("translated") or ""
+            if is_russian:
+                if getattr(self, "course_topic", "") and not seg.get("manual"):
+                    raw = concise_speech(raw, hard_slot)
+                raw = russian_speech(raw, self.audio_settings.get("pronunciation", ""))
+            text = normalize_tts_text(raw)
             if not text:
                 self.log(f"      ⏭️ [{i}] пропуск: пустой перевод")
                 self._increment_tts_stat("skipped")
                 continue
             jobs.append((zero_index, i, seg, text, start, end, spoken_slot, target_slot, hard_slot))
 
+        if not jobs:
+            raise RuntimeError("Нужна хотя бы одна фраза для озвучки.")
         jobs_by_index = {job[1]: job for job in jobs}
 
         self._problem(
@@ -92,15 +119,50 @@ class TimelineBuildMixin:
 # CODEX-PHASE TL2 PARALLEL_TTS — bounded parallel preparation
         prepared = {}
         preparation_failures = []
+        # Establish the fallback before starting thousands of concurrent requests.
+        if (is_russian and jobs and voice.startswith("ru-") and self._voice_mode in {"auto", "piper", "edge"}):
+            _, i, _, text, _, _, _, slot, hard = jobs[0]
+            # For unattended jobs prefer an installed Russian voice. A failing
+            # local preflight must not prevent the normal online fallback path.
+            prefer_local = (automatic and self._voice_mode == "auto"
+                            and self.hybrid_translation_settings.get("local_piper_fallback", True))
+            try:
+                if prefer_local:
+                    self._voice_mode = "piper"
+                first = self._prepare_tts_segment(text, voice, i, slot, hard)
+                if prefer_local and not first[0]:
+                    self._voice_mode = "auto"
+                    first = self._prepare_tts_segment(text, voice, i, slot, hard)
+            except CancelledError:
+                raise
+            except Exception as exc:
+                self.log(f"      Не удалось подготовить первую фразу ({type(exc).__name__})")
+                if prefer_local:
+                    self._voice_mode = "auto"
+                first = (None, 0.0, {})
+            prepared[i] = first
+            if first[0]:
+                provider = first[2].get("source_provider")
+                if provider == "piper":
+                    self._voice_mode = "piper"
+                    self._locked_piper = first[2].get("actual_voice", "")
+                    self.log(f"   Диктор для всего видео — Piper, {self._locked_piper}")
+                    self.set_progress(55, f"Озвучка всего видео через Piper — {self._locked_piper}")
+            elif self._voice_mode != "auto":
+                raise RuntimeError("Закреплённый голос недоступен. Проверьте голос во вкладке «Переводчики и голоса».")
+            else:
+                preparation_failures.append(i)
         with ThreadPoolExecutor(max_workers=TTS_PREPARE_WORKERS, thread_name_prefix="tts-prepare") as executor:
             future_by_index = {
                 i: executor.submit(self._prepare_tts_segment, text, voice, i, target_slot, hard_slot)
-                for _zero_index, i, _seg, text, _start, _end, _spoken_slot, target_slot, hard_slot in jobs
+                for _zero_index, i, _seg, text, _start, _end, _spoken_slot, target_slot, hard_slot in jobs if i not in prepared
             }
             for completed, job in enumerate(jobs, 1):
                 self._check_cancel()
                 zero_index, i, seg, text, start, end, spoken_slot, target_slot, hard_slot = job
                 self.set_progress(55 + int(completed / max(1, len(jobs)) * 28), f"Озвучка {completed}/{len(jobs)}...")
+                if i in prepared:
+                    continue
                 try:
                     final_path, tts_dur, stats = future_by_index[i].result()
                     prepared[i] = (final_path, tts_dur, stats)
@@ -130,6 +192,9 @@ class TimelineBuildMixin:
 
 # CODEX-PHASE TL3 RECOVERY — sequential retry and controlled gTTS fallback
 # CODEX-PHASE TL3A EDGE_RECOVERY — sequential selected-voice recovery for first-pass failures
+        if preparation_failures and self._voice_mode in {"edge", "piper"}:
+            raise RuntimeError(f"Голос {self._locked_piper or voice} недоступен для фразы {preparation_failures[0]}. "
+                               "Готовые реплики сохранены, другой голос не подставлен.")
         if preparation_failures:
             first_pass_failures = list(dict.fromkeys(preparation_failures))
             first_failed_job = jobs_by_index[first_pass_failures[0]]
@@ -399,6 +464,8 @@ class TimelineBuildMixin:
             )
 
 # CODEX-PHASE TL3D READY_TIMELINE — place prepared speech on timeline and derive pause deficits
+        previous_end = 0.0
+        voice_counts = Counter()
         for job in jobs:
             zero_index, i, seg, _text, start, end, spoken_slot, _target_slot, hard_slot = job
             final_path, tts_dur, stats = prepared.get(i, (None, 0.0, {}))
@@ -407,7 +474,19 @@ class TimelineBuildMixin:
                 continue
 
             self._increment_tts_stat("created")
+            provider = stats.get("source_provider") or "unknown"
+            voice_counts[(provider, stats.get("actual_voice") or provider)] += 1
             shifted_start = start + accumulated_pause
+            if is_russian and zero_index and previous_end and getattr(self, "course_topic", ""):
+                # A continuous explanation can borrow a small amount of free time
+                # from the previous sentence. Never move a word over earlier speech.
+                previous = segments[zero_index-1]
+                if start - previous["end"] <= 0.35:
+                    available = max(0.0, shifted_start - previous_end - .09)
+                    advance = min(.24, available, max(0., tts_dur + PAUSE_FINISH_MARGIN - hard_slot))
+                    shifted_start -= advance
+                    hard_slot += advance
+            previous_end = shifted_start + tts_dur
             delay_ms = int(max(0.0, shifted_start) * 1000)
             ready_segments.append((delay_ms, final_path))
 
@@ -415,7 +494,7 @@ class TimelineBuildMixin:
             # Только оставшийся дефицит превращается в стоп-кадр у конца этого промежутка.
             pause_extra = max(0.0, (tts_dur + PAUSE_FINISH_MARGIN) - hard_slot)
             if pause_extra >= MIN_INSERTED_PAUSE:
-                freeze_at_original = min(float(video_dur), start + hard_slot)
+                freeze_at_original = min(float(video_dur), shifted_start - accumulated_pause + hard_slot)
                 pause_plan.append({
                     "at": freeze_at_original,
                     "duration": pause_extra,
@@ -424,7 +503,7 @@ class TimelineBuildMixin:
                 })
                 accumulated_pause += pause_extra
 
-            details = []
+            details = [f"{provider} · {stats.get('actual_voice') or provider}"]
             natural_gap_used = max(0.0, hard_slot - spoken_slot)
             if natural_gap_used > 0.08:
                 details.append(f"естественная пауза +{natural_gap_used:.2f}с")
@@ -447,10 +526,14 @@ class TimelineBuildMixin:
         with self.tts_stats_lock:
             self.tts_stats["selected_voice"] = voice
             self.tts_stats["gtts_fallback_reason"] = self._tts_fallback_reason
+            piper_total = sum(n for (p, _), n in voice_counts.items() if p == "piper")
+            self.tts_stats["piper_segments"] = piper_total
+            self.tts_stats["actual_voices"] = [{"provider": p, "voice": model, "count": n}
+                                               for (p, model), n in voice_counts.items()]
             self.tts_stats["voice_consistency"] = (
-                "mixed_gtts_fallback"
-                if self.tts_stats.get("gtts_fallback", 0)
-                else "selected_voice_only"
+                "mixed_gtts_fallback" if self.tts_stats.get("gtts_fallback", 0)
+                else "mixed_piper_fallback" if piper_total and len(voice_counts)>1
+                else "piper_only" if piper_total else "selected_voice_only"
             )
             self.tts_stats["cache_schema_version"] = TTS_CACHE_SCHEMA_VERSION
             self.tts_stats["prepared_cache_schema_version"] = TTS_PREPARED_CACHE_SCHEMA_VERSION
@@ -464,6 +547,9 @@ class TimelineBuildMixin:
             f"из постоянного кэша {tts_summary.get('cache_hits', 0)} / "
             f"восстановлено вторым проходом {tts_summary.get('recovered_on_second_pass', 0)}"
         )
+        if piper_total:
+            self.log("   Фактические голоса — " + ", ".join(
+                f"{model} ({n})" for (_, model), n in voice_counts.items()))
         if tts_summary.get("gtts_fallback", 0):
             self.log(
                 "   ⚠️ Часть оставшихся фраз создана резервным gTTS после ожидания Edge; "

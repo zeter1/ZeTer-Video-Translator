@@ -1,0 +1,80 @@
+const phases=['Распознавание','Перевод','Озвучка','Сборка'],statuses={run:['В работе','violet','AudioLines'],wait:['В очереди','muted','Clock3'],review:['Нужна проверка','warn','PencilLine'],done:['Готово','good','CircleCheck'],error:['Ошибка','bad','CircleAlert'],stop:['Отменено','muted','CircleStop'],resume:['Прервано','warn','History']}
+function status(t){return tag(...statuses[t.state])}
+function meter(t){return `<div class="meter ${t.state}" role="progressbar" data-progress="${esc(t.id)}" aria-label="Прогресс этапа" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${t.pct}"><i style="width:${t.pct}%"></i></div>`}
+
+function makeJob(t,i){
+ const row=t.rows.find(r=>r.is_current)||t.rows[Math.max(0,t.file_index-1)]||t.rows[0]
+ const mode={running:'run',queued:'wait',interrupted:'resume',completed:'done',failed:'error',cancelled:'stop'}
+ return {...t,id:t.task_id,num:i+1,row,state:review&&review.task===t.task_id?'review':mode[t.status]||'error',
+  err:t.rows.find(r=>r.last_error)?.last_error||t.status_text,pct:t.progress,
+  stage:t.progress>=88?3:t.progress>=53?2:t.progress>=30?1:0}
+}
+const titleOf=t=>esc(t.row?.input_name||t.current_file)
+function railJob(t){return `<button class="railjob stack-sm" ${act('go','queue')}><span class="between small"><b class="violet">${t.state==='review'?'Проверить текст':phases[t.stage]}</b>${ic('ChevronRight',15,'dim')}</span><span class="small ellipsis muted">${titleOf(t)}</span>${meter(t)}</button>`}
+function steps(t){return `<div class="steps">${phases.map((p,i)=>{let c=i<t.stage||t.state==='done'?'done':i===t.stage?'now '+t.state:'';return `<div class="step ${c}"><span class="stepnum">${c==='done'?ic('Check',16):i+1}</span>${p}</div>`}).join('')}</div>`}
+
+function currentJob(t){
+ const check=t.state==='review'
+ return `<article class="panel pad stack gap20 activeJob"><div class="subhead"><div class="flex wrap"><h2>Задача №${t.num}</h2>${status(t)}</div>${link('details','Подробности','ListChecks',t.id)}</div>
+ <div class="activeline">${art(t.row?.id||'')}<div class="stack"><div class="stack-sm gap4"><span class="small dim">Видео ${t.file_index||1} из ${t.files_total} · ${esc(t.language)} · ${esc(t.voice)}</span><h2>${titleOf(t)}</h2></div>
+ ${check?hint('PencilLine','Озвучка начнётся после проверки реплик. Следующие задачи подождут.','warn'):`<div class="stack-sm"><div class="between"><strong class="violet">${phases[t.stage]}</strong><b class="tabnums">${t.pct}%</b></div>${meter(t)}</div><span class="dim small">${esc(t.status_text)}</span>`}</div></div>
+ ${steps(t)}
+ <div class="subhead bottomline">${btn('cancel',state.cancel?'Отмена…':'Отменить','CircleStop',t.id,'flat smallbtn',state.cancel)}
+ ${check?btn('reviewJob','Открыть редактор','PencilLine',t.id,'primary'):link('jobLogs','Журнал задачи','ScrollText',t.id)}</div></article>`
+}
+function jobButton(t){
+ let id=t.id
+ return t.state==='done'?btn('openFolder','Открыть папку','FolderOpen',id,'smallbtn'):t.state==='review'?btn('reviewJob','К тексту','PencilLine',id,'primary smallbtn'):t.state==='error'||t.state==='stop'?btn('retry','Повторить','RotateCcw',id,'smallbtn'):t.state==='resume'?btn('resume','Продолжить','Play',id,'primary smallbtn'):''
+}
+function jobRow(t){return `<div class="jobrow">${art(t.row?.id||'','thumb')}<button class="nameblock stack-sm gap4" ${act('details',t.id)}><strong class="jobname">${titleOf(t)}</strong><span class="desc">№${t.num} · ${t.files_total} видео · ${esc(t.language)} · ${esc(t.created_at)}</span>${t.state==='error'?`<small class="bad">${esc(t.err)}</small>`:t.state==='resume'?`<small class="warn">${phases[t.stage]} · ${t.pct}% · прогресс сохранён</small>`:''}</button>${status(t)}<div class="actions">${jobButton(t)}${ib('details','Подробности задачи №'+t.num,'ChevronRight',t.id)}</div></div>`}
+function queue(){
+ const t=active(),rest=s.jobs.filter(x=>x!==t).sort((a,b)=>{let ap=['wait','resume'].includes(a.state),bp=['wait','resume'].includes(b.state);return ap&&bp?a.num-b.num:bp-ap}),items=rest.filter(x=>s.jobFilter==='all'||(s.jobFilter==='attention'?['error','stop','resume'].includes(x.state):x.state===s.jobFilter))
+ return `<div class="stack-lg"><div class="subhead"><span class="muted small inline">${ic('ListOrdered',17)}Задачи выполняются по одной, в порядке добавления.</span>${btn('go','Новый перевод','Languages','home',t?'':'primary')}</div>
+ ${t?currentJob(t):''}<div class="between small muted"><span>${esc(state.message)}</span>${!t&&s.jobs.some(x=>x.state==="wait")?link("resume","Запустить очередь","Play"):""}</div>
+ <section class="stack"><div class="toolbar">${chips('filterJobs',[['all','Все'],['wait','В очереди'],['attention','Требуют внимания'],['done','Готовые']],s.jobFilter)}${s.jobs.some(x=>["error","stop","done"].includes(x.state))?link("clearDone","Очистить историю","Archive","","muted"):""}</div>
+ <div class="panel">${items.map(jobRow).join('')||empty('Inbox',s.jobs.length?'Здесь пока нет задач':'Очередь пуста',s.jobFilter==='all'?'Добавьте видео на экране перевода.':'Попробуйте другой фильтр.',s.jobFilter==='all'?btn('go','К переводу','Languages','home'):btn('filterJobs','Все задачи','','all'))}</div></section></div>`
+}
+
+let detailId=''
+function details(id){
+ const t=job(id);if(!t)return
+ detailId=id
+ const body=`<div class="stack">
+ <div class="subhead">${status(t)}<span class="muted small">${esc(t.created_at)} · Готово ${t.succeeded} из ${t.files_total}</span></div>
+ <div class="stack-sm"><div class="between"><b>${esc(t.status_text)}</b><span>${t.pct}%</span></div>${meter(t)}</div>
+ <dl class="infoGrid">${[['Язык',t.language],['Голос',t.voice],['Распознавание',t.model],['Сохранение',t.output_dir],['Начало',t.started_at],['Завершение',t.finished_at],['Файл журнала',t.log_path]].map(([k,v])=>`<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+ <div class="hr"></div><h3>Видео в задаче</h3><div>${t.rows.map(r=>`<div class="line"><div class="stretch stack-sm gap4"><b class="small" title="${esc(r.input_path)}">${esc(r.input_name)}</b><span class="dim small">${esc(r.elapsed)} · ${esc(r.status_label)}</span>${r.last_error?`<span class="bad small">${esc(r.last_error)}</span>`:''}${r.out?link('expand',esc(r.output_name),'Play',r.out):''}</div>${ib('expand','Смотреть оригинал','Video',r.id)}</div>`).join('')}</div>
+ <div class="between wrap">${link('jobLogs','Журнал задачи','ScrollText',id)}${t.succeeded?link('subtitles','Папка субтитров','Captions'):''}${link('nativeDetails','Отдельное окно','Maximize',id)}</div></div>`
+ const foot=t.status==='running'?btn('cancel','Отменить задачу','CircleStop',id,'flat',state.cancel):btn('removeJob','Убрать запись','Trash2',id,'flat')
+ box('details','Задача №'+t.num,body,foot+jobButton(t),'wide')
+}
+function task(op,id){
+ const t=job(id);if(!t)return
+ closeBox()
+ send('task',[op,id,t.status])
+}
+function updateJobs(rows){
+ s.jobs=rows.map(makeJob)
+ updateNav()
+ if(view==='queue')render()
+ if(view==='home'){
+   const b=$('.launch');if(b)b.outerHTML=new DOMParser().parseFromString(options(),'text/html').querySelector('.launch').outerHTML
+ }
+ if(opened==='details'){
+   const scroll=$('.dc',$dlg).scrollTop,focus=ident(document.activeElement)
+   if(!job(detailId))return closeBox()
+   details(detailId);$('.dc',$dlg).scrollTop=scroll
+   if(focus)$(focus,$dlg)?.focus({preventScroll:true})
+ }
+}
+Object.assign(actions,{
+ details,subtitles:()=>send('subtitles'),filterJobs:v=>{s.jobFilter=v;render()},reviewJob:()=>go('editor'),
+ jobLogs:v=>{s.logTask=v;s.level='all';s.term='';go('logs')},
+ cancel:v=>confirmBox('Отменить задание?','Обработка текущего задания остановится. Уже готовые видео останутся в папке результата.','stopJob',v,'Отменить задачу','danger'),
+ stopJob:v=>{if(job(v)?.status==='running')task('cancel',v);else closeBox()},
+ removeJob:v=>confirmBox('Убрать задание из очереди?','Исходные видео и результаты останутся на диске.','removeConfirmed',v,'Убрать','danger'),
+ removeConfirmed:v=>task('remove',v),retry:v=>task('retry',v),
+ resume:v=>v?task('retry',v):send('resume'),openFolder:v=>task('folder',v),nativeDetails:v=>task('details',v),
+ clearDone:()=>box('clearDone','Очистить историю','<p>Какие записи убрать из очереди? Видео и файлы журнала останутся на диске.</p><div class="stack sp">'+btn('history','Только готовые','CircleCheck','completed','',!s.jobs.some(t=>t.state==='done'))+btn('history','Готовые, отменённые и с ошибками','Trash2','all','danger')+'</div>',btn('close','Отмена')),
+ history:v=>{closeBox();send('history',v)}
+})

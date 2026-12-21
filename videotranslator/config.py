@@ -197,7 +197,7 @@ TTS_FINAL_VOICE_REPAIR_MAX_SEGMENTS = 200
 TTS_CACHE_SCHEMA_VERSION = 1
 
 
-TTS_PREPARED_CACHE_SCHEMA_VERSION = 3
+TTS_PREPARED_CACHE_SCHEMA_VERSION = 4
 
 
 TTS_CACHE_RECOVERY_RETENTION_DAYS = 7
@@ -226,7 +226,7 @@ WHISPER_WORD_TIMESTAMPS = True
 WHISPER_HALLUCINATION_SILENCE_THRESHOLD_SEC = 2.0
 
 
-APP_DIAGNOSTIC_VERSION = "2026.10.14.18"
+APP_DIAGNOSTIC_VERSION = "2026.12.21.21"
 
 
 BATCH_RECOVERY_SCHEMA_VERSION = 1
@@ -245,6 +245,13 @@ def normalize_audio_settings(settings: dict | None = None) -> dict:
             value = default
         return max(minimum, min(maximum, value))
 
+    if data.get("voice_mode") not in ("piper", "edge"):
+        data.pop("voice_mode", None)
+    if not isinstance(data.get("pronunciation"), str) or not data["pronunciation"].strip():
+        data.pop("pronunciation", None)
+    elif data.get("pronunciation"):
+        from videotranslator.tts.pronunciation import parse_pronunciation
+        parse_pronunciation(data["pronunciation"])
     data["voice_volume_pct"] = bounded_int("voice_volume_pct", 100, 50, 150)
     data["highpass_hz"] = bounded_int("highpass_hz", 55, 0, 220)
     data["lowpass_hz"] = bounded_int("lowpass_hz", 0, 0, 16000)

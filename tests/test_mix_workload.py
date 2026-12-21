@@ -37,7 +37,7 @@ class MixWorkloadTests(unittest.TestCase):
             mixer._amix_batch=mock.Mock(side_effect=lambda segments,duration,tag:tag+'.wav')
             mixer._amix_wavs=mock.Mock(return_value='final.wav')
             with mock.patch.object(timeline_mix,'BATCH_SIZE',2):
-                mixer._mix_in_batches([(0,str(phrase)),(2000,str(phrase)),(50000,str(phrase))],60.)
+                mixer._mix_in_batches([(0,str(phrase)),(900,str(phrase)),(50000,str(phrase))],60.)
             self.assertLess(mixer._amix_batch.call_args_list[0].args[1],4.)
             self.assertEqual(mixer._amix_batch.call_args_list[1].args[1],60.)
 

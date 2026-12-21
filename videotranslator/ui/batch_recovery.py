@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from videotranslator.core.compat_bridge import call_legacy_override
 
-from tkinter import messagebox
+from videotranslator.ui import dialogs as messagebox
 import os
 import tkinter as tk
 from videotranslator.config import MODELS_MAP, TARGET_LANGUAGES, get_target_language_by_code, normalize_audio_settings
@@ -56,6 +56,13 @@ class UIBatchRecoveryMixin:
         self.var_volume.set(max(0, min(100, original_volume)))
         self.var_review.set(bool(settings.get("review_before_tts")))
         audio = normalize_audio_settings(settings.get("audio") or {})
+        if hasattr(self, "var_auto_ru"):
+            self.var_auto_ru.set(audio.get("auto_ru") is True)
+            self._show_translation_mode()
+        self.voice_mode = audio.get("voice_mode", "auto")
+        self.pronunciation = audio.get("pronunciation", "")
+        if hasattr(self, "_set_preferred_piper_voice_id"):
+            self._set_preferred_piper_voice_id(audio.get("preferred_piper_voice", "piper-dmitri-ru"))
         self.var_voice_volume.set(audio["voice_volume_pct"])
         self.var_highpass.set(audio["highpass_hz"])
         self.var_lowpass.set(audio["lowpass_hz"])

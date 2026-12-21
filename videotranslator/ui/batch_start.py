@@ -5,7 +5,8 @@ from __future__ import annotations
 from videotranslator.core.compat_bridge import call_legacy_override
 
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
+from videotranslator.ui import dialogs as messagebox
 import os
 import threading
 from videotranslator.config import (
@@ -53,7 +54,8 @@ class UIBatchStartMixin:
     """Prepare immutable job snapshots and launch one active worker at a time."""
 
     def _snapshot_batch_settings(self) -> tuple[dict, dict]:
-        language_label = self.combo_language.get() or DEFAULT_TARGET_LANGUAGE
+        automatic = hasattr(self, "var_auto_ru") and self.var_auto_ru.get()
+        language_label = "Русский" if automatic else (self.combo_language.get() or DEFAULT_TARGET_LANGUAGE)
         target_info = get_target_language(language_label)
         voices = get_voice_options(language_label)
         voice = voices.get(self.combo_voice.get()) or next(iter(voices.values()))
@@ -62,6 +64,16 @@ class UIBatchStartMixin:
         volume = int(self.var_volume.get())
         review = bool(self.var_review.get())
         audio_settings = self._get_audio_settings()
+        if automatic:
+            # Snapshot only new jobs. Historical queues keep their own model and settings.
+            review = False
+            keep, volume = False, 15
+            model = "auto"
+            audio_settings = normalize_audio_settings({
+                **{k: audio_settings[k] for k in ("preferred_piper_voice", "local_piper_fallback",
+                    "voice_mode", "pronunciation") if k in audio_settings},
+                "auto_ru": True, "hybrid_local_first": True, "auto_install_argos_pairs": False,
+            })
         settings = {
             "language_label": language_label,
             "voice": voice,
@@ -89,7 +101,8 @@ class UIBatchStartMixin:
         # application uses queue mode, where a running worker must not block enqueue.
         if getattr(self, "_processing", False) and not queue_mode:
             return
-        if getattr(self, "_model_action_running", False):
+        if getattr(self, "_model_action_running", False) and not (
+                queue_mode and getattr(self, "_startup_scan_busy", False)):
             messagebox.showinfo(
                 "Обновление моделей",
                 "Сейчас проверяются или обновляются локальные модели/голоса. "
@@ -265,7 +278,9 @@ class UIBatchStartMixin:
             output_dir=os.path.abspath(str(batch_state.get("output_dir") or "")),
             normal_log=self.last_log_path,
             recovery_state_path=str(get_batch_recovery_state_path()),
-            settings=batch_state.get("settings") or {},
+            settings={**(batch_state.get("settings") or {}),
+                      "audio": {k: v for k, v in ((batch_state.get("settings") or {}).get("audio") or {}).items()
+                                if k != "pronunciation"}},
         )
 
     def _launch_queued_task(self, task: dict) -> bool:
@@ -294,7 +309,7 @@ class UIBatchStartMixin:
             target_info = (
                 get_target_language(language_label)
                 if language_label
-                else get_target_language_by_code(settings.get("target_language"))
+                else get_target_language(get_target_language_by_code(settings.get("target_language")))
             )
             voice = str(settings.get("voice") or "")
             model = str(settings.get("model") or "")

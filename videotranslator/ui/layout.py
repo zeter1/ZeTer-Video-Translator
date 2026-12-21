@@ -11,6 +11,18 @@ from videotranslator.config import DEFAULT_TARGET_LANGUAGE, MODELS_MAP, SPEECH_S
 class UILayoutMixin:
     """Behavior-preserving methods extracted from the legacy monolith."""
 
+    def _show_translation_mode(self, save=False):
+        automatic = self.var_auto_ru.get()
+        self.manual_options.pack_forget()
+        self.auto_summary.pack_forget()
+        self.files_frame.pack_configure(expand=automatic)
+        if automatic:
+            self.auto_summary.pack(fill="x", padx=12, pady=(0, 6), before=self.files_frame)
+        else:
+            self.manual_options.pack(fill="both", expand=True, padx=10, pady=4)
+        if save:
+            self.save_settings()
+
     def _build_ui(self):
         style = ttk.Style()
         style.theme_use("clam")
@@ -38,11 +50,11 @@ class UILayoutMixin:
         # Reserve the primary action bar before packing the long form. Pack's
         # geometry algorithm then keeps this bar visible at the bottom even when the
         # settings form is taller than the current window.
-        action_frame = ttk.LabelFrame(main_tab, text="Запуск", padding=8)
+        action_frame = ttk.Frame(main_tab, padding=(0, 4))
         action_frame.pack(side="bottom", fill="x", padx=10, pady=8)
         self.btn_start = ttk.Button(
             action_frame,
-            text="▶  НАЧАТЬ ОБРАБОТКУ",
+            text="Переводить",
             style="Start.TButton",
             command=self.start,
         )
@@ -56,27 +68,41 @@ class UILayoutMixin:
         )
         self.btn_cancel.pack(side="left", ipady=12, ipadx=18)
 
-        files_frame = ttk.LabelFrame(main_tab, text="1. Видеофайлы", padding=8)
-        files_frame.pack(fill="both", expand=False, **pad)
+        progress_frame = ttk.LabelFrame(main_tab, text="Прогресс", padding=7)
+        progress_frame.pack(side="bottom", fill="x", **pad)
+        self.var_auto_ru = tk.BooleanVar(self.root, value=True)
+        mode_bar = ttk.Frame(main_tab)
+        mode_bar.pack(fill="x", padx=12, pady=(12, 8))
+        style.configure("Mode.Toolbutton", padding=(14, 7), font=("Segoe UI", 10))
+        style.map("Mode.Toolbutton", background=[("selected", "#22536c")],
+                  foreground=[("selected", "white")])
+        for label, automatic in (("Автоматически на русский", True), ("Ручная настройка", False)):
+            ttk.Radiobutton(mode_bar, text=label, variable=self.var_auto_ru, value=automatic,
+                            style="Mode.Toolbutton", command=lambda: self._show_translation_mode(True)).pack(side="left")
+        self.auto_summary = ttk.Label(main_tab, foreground="#29546b", wraplength=630,
+            text="Программа определит язык речи, подберёт модель, голос и темп. "
+                 "Если локального перевода недостаточно, текст может обрабатываться онлайн.")
+        files_frame = self.files_frame = ttk.LabelFrame(main_tab, text="1. Видео для перевода", padding=10)
+        files_frame.pack(fill="both", expand=True, **pad)
 
         buttons_frame = ttk.Frame(files_frame)
         buttons_frame.pack(fill="x", pady=(0, 4))
-        self.btn_add = ttk.Button(buttons_frame, text="➕ Добавить", command=self.add_files)
+        self.btn_add = ttk.Button(buttons_frame, text="Выбрать видео…", command=self.add_files)
         self.btn_add.pack(side="left", padx=2)
-        self.btn_remove = ttk.Button(buttons_frame, text="➖ Удалить", command=self.remove_selected)
+        self.btn_remove = ttk.Button(buttons_frame, text="Убрать из списка", command=self.remove_selected)
         self.btn_remove.pack(side="left", padx=2)
-        self.btn_clear = ttk.Button(buttons_frame, text="🗑️ Очистить", command=self.clear_all)
+        self.btn_clear = ttk.Button(buttons_frame, text="Очистить список", command=self.clear_all)
         self.btn_clear.pack(side="left", padx=2)
         self.lbl_count = ttk.Label(buttons_frame, text="Файлов: 0", foreground="#666")
         self.lbl_count.pack(side="right")
 
         list_frame = ttk.Frame(files_frame)
-        list_frame.pack(fill="both")
+        list_frame.pack(fill="both", expand=True)
         scrollbar = ttk.Scrollbar(list_frame)
         scrollbar.pack(side="right", fill="y")
         self.listbox = tk.Listbox(
             list_frame,
-            height=5,
+            height=4,
             yscrollcommand=scrollbar.set,
             selectmode=tk.EXTENDED,
             font=("Consolas", 9),
@@ -86,21 +112,22 @@ class UILayoutMixin:
 
         output_frame = ttk.Frame(files_frame)
         output_frame.pack(fill="x", pady=(7, 0))
-        ttk.Label(output_frame, text="Папка для готовых видео:").pack(side="left")
+        ttk.Label(output_frame, text="2. Куда сохранить").pack(side="left")
         self.var_output_dir = tk.StringVar(value="")
         self.entry_output_dir = ttk.Entry(output_frame, textvariable=self.var_output_dir, state="readonly")
         self.entry_output_dir.pack(side="left", fill="x", expand=True, padx=(8, 6))
-        self.btn_output_dir = ttk.Button(output_frame, text="📁 Выбрать…", command=self._choose_output_folder)
+        self.btn_output_dir = ttk.Button(output_frame, text="Выбрать папку…", command=self._choose_output_folder)
         self.btn_output_dir.pack(side="left")
         ttk.Label(
             files_frame,
-            text="Готовые MP4 сохраняются в эту папку; исходные видео не перезаписываются.",
+            text="Готовые видео появятся в этой папке. Уже существующие файлы сохранятся.",
             foreground="#666",
             font=("Arial", 8),
         ).pack(fill="x", pady=(3, 0))
 
-        recog_frame = ttk.LabelFrame(main_tab, text="2. Язык, распознавание и голос", padding=8)
-        recog_frame.pack(fill="x", **pad)
+        self.manual_options = ttk.Notebook(main_tab)
+        recog_frame = ttk.Frame(self.manual_options, padding=8)
+        self.manual_options.add(recog_frame, text="Язык, точность и голос")
         recog_frame.columnconfigure(1, weight=1)
 
         ttk.Label(recog_frame, text="Перевести на:").grid(row=0, column=0, sticky="w", pady=2)
@@ -130,8 +157,8 @@ class UILayoutMixin:
         )
         self.chk_review.grid(row=3, column=0, columnspan=2, sticky="w", pady=(5, 0))
 
-        audio_frame = ttk.LabelFrame(main_tab, text="3. Настройки аудио", padding=8)
-        audio_frame.pack(fill="x", **pad)
+        audio_frame = ttk.Frame(self.manual_options, padding=8)
+        self.manual_options.add(audio_frame, text="Звук и темп речи")
         self.var_keep = tk.BooleanVar(value=False)
         self.chk_keep = ttk.Checkbutton(
             audio_frame,
@@ -241,18 +268,10 @@ class UILayoutMixin:
 
         self._build_ai_models_panel(models_tab)
 
-        ttk.Label(
-            main_tab,
-            text="ℹ️ Фразы переводятся, озвучиваются и вставляются по таймкодам оригинала",
-            foreground="#1565c0",
-            font=("Arial", 8),
-        ).pack(padx=10, anchor="w")
-
-        progress_frame = ttk.LabelFrame(main_tab, text="Прогресс", padding=6)
-        progress_frame.pack(fill="x", **pad)
+        self._show_translation_mode()
         self.var_prog = tk.IntVar(value=0)
         ttk.Progressbar(progress_frame, variable=self.var_prog, maximum=100).pack(fill="x", pady=(0, 3))
-        self.lbl_status = ttk.Label(progress_frame, text="Ожидание...", foreground="#555", font=("Arial", 9))
+        self.lbl_status = ttk.Label(progress_frame, text="Выберите видео и папку для результата", foreground="#555", font=("Arial", 9))
         self.lbl_status.pack(anchor="w")
 
         # The journal owns its own tab so it can grow freely without pushing the

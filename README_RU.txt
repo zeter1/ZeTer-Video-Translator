@@ -1,4 +1,4 @@
-Видео Переводчик PRO — модульная структура для Codex
+ZeTer Video Translator — модульная структура для Codex
 =====================================================
 
 В этой версии рабочая логика сохранена, но исходный монолит video_translator.py
@@ -34,7 +34,7 @@ Hybrid AI v9 Pass 9 — качество перевода и финальног�
 - Явно оборванный видеопоток теперь блокирует публикацию результата вместо создания
   формально успешного MP4 с длинным участком без нормальных кадров.
 
-Видео Переводчик PRO — Pause Sync Quality
+ZeTer Video Translator — Pause Sync Quality
 =========================================
 
 Состав архива:
@@ -58,7 +58,7 @@ Hybrid AI v9 Pass 9 — качество перевода и финальног�
 
 
 Сборка EXE:
-- `build_exe.bat` устанавливает build-зависимости, гарантирует наличие ffmpeg+ffprobe и собирает `dist\VideoTranslatorPRO\VideoTranslatorPRO.exe`.
+- `build_exe.bat` устанавливает build-зависимости, гарантирует наличие ffmpeg+ffprobe и собирает `dist\ZeTer-Video-Translator\ZeTer-Video-Translator.exe`.
 - Собранный artifact всегда получает собственную пару ffmpeg/ffprobe: локальную или найденную в PATH машины сборки.
 - По умолчанию используется ONEDIR: он надёжнее для Whisper/torch/локальных AI-библиотек и проще для диагностики.
 - `build_exe.bat --onefile` используйте только после успешной проверки ONEDIR на Windows.

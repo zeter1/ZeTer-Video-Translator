@@ -51,3 +51,7 @@ were program source.
 Normal `logs/video_translator*.txt` files are now maintained with bounded retention by the
 application. Cleanup is restricted to application-owned filenames; unrelated `.txt` files
 in the directory are not part of that policy.
+
+## Restart recovery (2026-12-18)
+
+Under the existing translation checkpoints directory, stage-recovery-v1 contains completed ASR JSON and validated master WAV/Pause Sync manifests. It is runtime data, not source. Preserve it across restarts. Completed jobs remove only their exact checkpoints; interrupted jobs retain them. The 32 GiB admission limit and 1 GiB free-space reserve do not evict existing data. Do not mix these checkpoints with source archives or delete them during ordinary TTS cache cleanup. MP4 fragment recovery is not implemented yet; see RESTART_RECOVERY.md.

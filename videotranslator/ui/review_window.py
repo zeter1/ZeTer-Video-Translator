@@ -16,6 +16,8 @@ from videotranslator.core.diagnostics import safe_log_filename
 from videotranslator.core.paths import get_translated_texts_dir
 from videotranslator.core.io import atomic_write_text
 from videotranslator.core.timefmt import fmt_time
+from videotranslator.translation.quality_checker import review_flags
+from videotranslator.ui.voice_preview import preview_bar
 
 class UIReviewWindowMixin:
     """Focused behavior-preserving mixin extracted for AI-local navigation."""
@@ -31,33 +33,43 @@ class UIReviewWindowMixin:
         target_name = target_info.get("name") or target_info.get("code") or "перевод"
         source_label = source_lang or "auto"
         current = {"idx": 0, "loading": False}
+        flags = [review_flags(s.get("source", ""), s.get("translated", ""),
+                              source_label, target_info.get("code")) for s in segments_copy]
+        issues = [i for i, reasons in enumerate(flags) if reasons]
 
+        desktop = getattr(self, "desktop", None)
+        if desktop and desktop.active:
+            desktop.begin_review(segments, input_path, source_label, target_info, done, result, flags)
+            return
         window = tk.Toplevel(self.root)
         window.title("Проверка перевода перед озвучкой")
-        window.geometry("880x650")
+        window.geometry("930x680")
         window.minsize(760, 560)
         window.transient(self.root)
         window.grab_set()
         window.columnconfigure(1, weight=1)
         window.rowconfigure(1, weight=1)
 
+        timers = {}
         def bring_to_front():
+            timers.pop("show", None)
             try:
                 window.deiconify()
                 window.lift()
                 window.attributes("-topmost", True)
                 window.focus_force()
                 def clear_topmost():
+                    timers.pop("top", None)
                     try:
                         if window.winfo_exists():
                             window.attributes("-topmost", False)
                     except Exception:
                         pass
-                window.after(900, clear_topmost)
+                timers["top"] = window.after(900, clear_topmost)
             except Exception:
                 pass
 
-        window.after_idle(bring_to_front)
+        timers["show"] = window.after_idle(bring_to_front)
 
         ttk.Label(
             window,
@@ -67,12 +79,14 @@ class UIReviewWindowMixin:
 
         left_frame = ttk.Frame(window)
         left_frame.grid(row=1, column=0, sticky="ns", padx=(10, 6), pady=6)
-        ttk.Label(left_frame, text="Сегменты").pack(anchor="w")
+        ttk.Label(left_frame, text=f"Сегменты · замечаний {len(issues)}").pack(anchor="w")
+        ttk.Button(left_frame, text="К замечанию →", command=lambda: next_issue(),
+                   state="normal" if issues else "disabled").pack(fill="x", pady=4)
         segment_scroll = ttk.Scrollbar(left_frame)
         segment_scroll.pack(side="right", fill="y")
         segment_list = tk.Listbox(
             left_frame,
-            width=24,
+            width=26,
             height=24,
             yscrollcommand=segment_scroll.set,
             exportselection=False,
@@ -84,6 +98,7 @@ class UIReviewWindowMixin:
         for idx, seg in enumerate(segments_copy, 1):
             segment_list.insert(
                 tk.END,
+                ("! " if flags[idx-1] else "  ") +
                 f"{idx:03d}  {fmt_time(seg.get('start', 0.0))} → {fmt_time(seg.get('end', 0.0))}",
             )
 
@@ -93,7 +108,7 @@ class UIReviewWindowMixin:
         edit_frame.rowconfigure(2, weight=1)
         edit_frame.rowconfigure(4, weight=2)
 
-        lbl_segment = ttk.Label(edit_frame, text="")
+        lbl_segment = ttk.Label(edit_frame, text="", wraplength=510)
         lbl_segment.grid(row=0, column=0, sticky="w", pady=(0, 4))
 
         ttk.Label(edit_frame, text="Исходный текст").grid(row=1, column=0, sticky="w")
@@ -104,6 +119,15 @@ class UIReviewWindowMixin:
         ttk.Label(edit_frame, text=f"Перевод ({target_name})").grid(row=3, column=0, sticky="w")
         translated_text = scrolledtext.ScrolledText(edit_frame, height=10, wrap="word", font=("Arial", 10))
         translated_text.grid(row=4, column=0, sticky="nsew", pady=(2, 0))
+
+        skip = tk.BooleanVar(window)
+        ttk.Checkbutton(edit_frame, text="Оставить в субтитрах без озвучки", variable=skip).grid(
+            row=5, column=0, sticky="w", pady=4)
+        translator = getattr(self, "_active_translator", None)
+        if target_info.get("code") == "ru" and translator is not None:
+            settings = dict(translator.audio_settings)
+            preview_bar(edit_frame, lambda: translated_text.get("1.0", "end-1c"),
+                        translator.selected_voice, lambda: settings).grid(row=6, column=0, sticky="w")
 
         buttons = ttk.Frame(window)
         buttons.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
@@ -119,44 +143,23 @@ class UIReviewWindowMixin:
         def save_current():
             idx = current["idx"]
             if 0 <= idx < len(segments_copy):
-                segments_copy[idx]["translated"] = translated_text.get("1.0", tk.END).strip()
+                row = segments_copy[idx]
+                row["translated"] = translated_text.get("1.0", tk.END).strip()
+                if skip.get():
+                    row["skip_tts"] = True
+                else:
+                    row.pop("skip_tts", None)
 
-        def make_source_review_text() -> str:
-            lines = []
-            for idx, seg in enumerate(segments_copy, 1):
-                lines.append(f"### {idx:03d} | {fmt_time(seg.get('start', 0.0))} -> {fmt_time(seg.get('end', 0.0))}")
-                lines.append((seg.get("source") or "").strip())
-                lines.append("")
-            return "\n".join(lines).strip() + "\n"
+        from videotranslator.ui import review_text
 
-        def make_translation_review_text() -> str:
-            lines = [
-                "# Файл правки перевода.",
-                "# Можно менять только текст после строки ПЕРЕВОД:",
-                "# Строки вида ### 001 | 00:00 -> 00:05 и ### END лучше не менять.",
-                "",
-            ]
-            for idx, seg in enumerate(segments_copy, 1):
-                lines.append(f"### {idx:03d} | {fmt_time(seg.get('start', 0.0))} -> {fmt_time(seg.get('end', 0.0))}")
-                lines.append("ИСХОДНЫЙ:")
-                lines.append((seg.get("source") or "").strip())
-                lines.append("ПЕРЕВОД:")
-                lines.append((seg.get("translated") or "").strip())
-                lines.append("### END")
-                lines.append("")
-            return "\n".join(lines).rstrip() + "\n"
+        def make_source_review_text():
+            return review_text.format_source(segments_copy)
 
-        def parse_translation_review_text(text: str) -> dict[int, str]:
-            normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-            pattern = re.compile(
-                r"(?ms)^###\s+(\d+)\s+\|[^\n]*\nИСХОДНЫЙ:\n.*?\nПЕРЕВОД:\n(.*?)^### END\s*$"
-            )
-            updates = {}
-            for match in pattern.finditer(normalized):
-                idx = int(match.group(1)) - 1
-                if 0 <= idx < len(segments_copy):
-                    updates[idx] = match.group(2).strip()
-            return updates
+        def make_translation_review_text():
+            return review_text.format_translation(segments_copy)
+
+        def parse_translation_review_text(text):
+            return review_text.parse_translation(text, segments_copy)
 
         def apply_translation_review_text(text: str, parent_window) -> bool:
             updates = parse_translation_review_text(text)
@@ -188,22 +191,8 @@ class UIReviewWindowMixin:
             )
             return True
 
-        def save_review_text_to_file(text: str, parent_window) -> str:
-            default_name = safe_log_filename(Path(input_path).stem or "translation")
-            target_code = str(target_info.get("code") or "target").replace("-", "_")
-            path = filedialog.asksaveasfilename(
-                parent=parent_window,
-                title="Сохранить текст перевода",
-                initialdir=str(get_translated_texts_dir()),
-                initialfile=f"{default_name}_{target_code}_edit.txt",
-                defaultextension=".txt",
-                filetypes=[("Текстовый файл", "*.txt"), ("Все файлы", "*.*")],
-            )
-            if not path:
-                return ""
-            atomic_write_text(Path(path), text)
-            messagebox.showinfo("TXT сохранён", path, parent=parent_window)
-            return path
+        def save_review_text_to_file(text, parent_window):
+            return review_text.save_text(text, parent_window, input_path, target_info)
 
         def export_translation_txt():
             save_current()
@@ -286,11 +275,19 @@ class UIReviewWindowMixin:
             segment_list.selection_set(idx)
             segment_list.see(idx)
             seg = segments_copy[idx]
+            skip.set(bool(seg.get("skip_tts")))
+            note = " · Проверьте " + ", ".join(flags[idx]) if flags[idx] else ""
             lbl_segment.config(
                 text=f"Сегмент {idx + 1}/{len(segments_copy)}   "
-                     f"{fmt_time(seg.get('start', 0.0))} → {fmt_time(seg.get('end', 0.0))}"
+                     f"{fmt_time(seg.get('start', 0.0))} → {fmt_time(seg.get('end', 0.0))}{note}"
             )
-            set_text(source_text, (seg.get("source") or "").strip(), readonly=True)
+            context = [(seg.get("source") or "").strip()]
+            if idx:
+                context.insert(0, "← " + (segments_copy[idx-1].get("source") or "").strip())
+            if idx + 1 < len(segments_copy):
+                context.append("→ " + (segments_copy[idx+1].get("source") or "").strip())
+            set_text(source_text, "\n\n".join(context), readonly=True)
+            source_text.see("3.0" if idx else "1.0")
             set_text(translated_text, (seg.get("translated") or "").strip(), readonly=False)
             translated_text.focus_set()
             current["loading"] = False
@@ -308,17 +305,24 @@ class UIReviewWindowMixin:
             save_current()
             load_segment(current["idx"] + delta)
 
+        def next_issue():
+            save_current()
+            load_segment(next((i for i in issues if i > current["idx"]), issues[0]))
+
         def finish():
             save_current()
             empty = [str(i + 1) for i, seg in enumerate(segments_copy) if not (seg.get("translated") or "").strip()]
             if empty:
-                preview = ", ".join(empty[:12]) + ("..." if len(empty) > 12 else "")
-                if not messagebox.askyesno(
-                    "Есть пустые сегменты",
-                    f"Пустые сегменты не будут озвучены: {preview}\nПродолжить?",
-                    parent=window,
-                ):
-                    return
+                load_segment(int(empty[0])-1)
+                messagebox.showwarning("Пустой перевод", f"Введите текст в строке {empty[0]}. "
+                    "Чтобы пропустить голос, оставьте текст и отметьте «Без озвучки».", parent=window)
+                return
+            if all(row.get("skip_tts") for row in segments_copy):
+                messagebox.showwarning("Нет озвучки", "Оставьте голос хотя бы у одной фразы.", parent=window)
+                return
+            for original, row in zip(segments, segments_copy):
+                if row["translated"] != original.get("translated") or row.get("skip_tts"):
+                    row["manual"] = True
             result["segments"] = segments_copy
             close_window(cancelled=False)
 
@@ -337,6 +341,9 @@ class UIReviewWindowMixin:
                 return
             if cancelled:
                 result["segments"] = None
+            for timer in timers.values():
+                window.after_cancel(timer)
+            timers.clear()
             try:
                 window.grab_release()
             except Exception:
@@ -348,12 +355,13 @@ class UIReviewWindowMixin:
             done.set()
 
         def poll_cancel():
+            timers.pop("cancel", None)
             if done.is_set():
                 return
             if self._cancel_event.is_set() or self._closing:
                 close_window(cancelled=True)
                 return
-            window.after(300, poll_cancel)
+            timers["cancel"] = window.after(300, poll_cancel)
 
         ttk.Button(buttons, text="← Назад", command=lambda: move(-1)).grid(row=0, column=0, sticky="w", padx=(0, 6))
         ttk.Button(buttons, text="Дальше →", command=lambda: move(1)).grid(row=0, column=1, sticky="w", padx=(0, 6))
@@ -365,5 +373,5 @@ class UIReviewWindowMixin:
 
         segment_list.bind("<<ListboxSelect>>", on_select)
         window.protocol("WM_DELETE_WINDOW", cancel_editor)
-        load_segment(0)
+        load_segment(issues[0] if issues else 0)
         poll_cancel()
