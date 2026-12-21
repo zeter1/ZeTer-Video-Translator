@@ -4,6 +4,15 @@ Goal: **route first, then read ~50–150 source lines**. Do not inspect the repo
 
 Project overview: `README_RU.txt` and `docs/ARCHITECTURE.md`; runtime state: `docs/RUNTIME_DATA.md`. Before executing tests/import/startup, follow `docs/VERIFICATION.md` for state isolation and Windows UTF-8.
 
+## Owner-controlled README (mandatory)
+
+- `README.md`, `README_EN.md`, `README_RU.txt` and their published screenshots in `docs/screenshots/` are owner-controlled documentation. Treat them as read-only by default, including during feature work, bug fixes, refactoring, version bumps, release preparation and automatic documentation updates.
+- Codex, ChatGPT and other automation must not edit, rewrite, regenerate, translate, rename, delete, replace or revert these files or screenshots without a separate explicit request from the project owner authorizing that specific README change. A general instruction to update documentation, publish or upload the project is not permission to change README.
+- Keep technical implementation notes in the appropriate `docs/` files, version history in `CHANGELOG.md` and release notes in `RELEASE_NOTES_RU.md`. If a README correction is needed, report it and obtain explicit owner approval first.
+- The current published `main` README is the canonical public copy. For a requested synchronization from GitHub, copy the approved README and its assets exactly; do not rewrite them. Never overwrite newer GitHub README files with stale local copies or generated text during source uploads.
+- Before committing or publishing, inspect the diff for these protected paths. Exclude unauthorized README changes from the commit/upload without reverting other people's work. Preserve this rule in future agent-instruction updates; do not weaken it without explicit owner approval.
+- This section takes precedence over general documentation-update instructions within this project. It is an agent policy, not a filesystem permission or GitHub access-control mechanism.
+
 ## Required fast path
 
 ```bash
