@@ -220,6 +220,8 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
                 "version": sys.version,
                 "executable": sys.executable,
                 "frozen": bool(getattr(sys, "frozen", False)),
+                "original_stdout_missing": sys.__stdout__ is None,
+                "original_stderr_missing": sys.__stderr__ is None,
             },
             system={
                 "platform": platform.platform(),
@@ -335,6 +337,9 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
                      "tts_voice_preservation_recovered", "tts_gtts_fallback_enabled",
                      "tts_cache_maintenance_finished", "tts_cache_released_after_success",
                      "tts_prepared_cache_released_after_stop",
+                     "whisper_model_preparation_started", "whisper_model_download_started",
+                     "whisper_model_download_verified", "whisper_model_cache_hit", "whisper_model_initializing",
+                     "whisper_model_ready", "whisper_model_cancelled",
                  }
             )
             try:

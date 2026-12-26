@@ -65,6 +65,9 @@ def classify_exception(exc: Exception | None) -> str:
     """Короткая категория ошибки для фильтрации JSONL без разбора длинного текста."""
     if exc is None:
         return "unknown"
+    code = getattr(exc, "diagnostic_code", None)
+    if code:
+        return str(code)
     name = type(exc).__name__.lower()
     text = f"{name} {exc}".lower()
     if "timeout" in text or "timed out" in text:

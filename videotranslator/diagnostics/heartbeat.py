@@ -30,11 +30,12 @@ class ActivityHeartbeat:
         while not self.stop_event.wait(self.interval):
             elapsed = int(time.monotonic() - self.started_at)
             try:
-                self.log(f"   ⏳ {self.label}: работа продолжается, прошло {fmt_time(elapsed)}...")
+                self.log(f"   ⏳ {self.label}: ожидание завершения, прошло {fmt_time(elapsed)} (прогресс не подтверждён)...")
                 if self.event_cb:
                     self.event_cb(
                         "activity_heartbeat",
-                        message="Долгая операция продолжает выполняться.",
+                        message="Операция ещё не вернула результат; это не подтверждение прогресса.",
+                        progress_verified=False,
                         operation=self.label,
                         elapsed_sec=elapsed,
                         **self.event_details,

@@ -22,6 +22,8 @@ class ProblemAnalysisMixin:
         if isinstance(command, dict):
             command = command.get("items") or []
         command_text = " ".join(str(item) for item in command) if isinstance(command, list) else str(command or "")
+        if event_lower.startswith("whisper_"):
+            return str(details.get("failure_kind") or "whisper_model")
         if any(word in event_lower for word in ("network", "timeout", "connection", "http")):
             return "network"
         if "validation" in event_lower and any(word in event_lower for word in ("video", "media", "output")):
@@ -107,6 +109,10 @@ class ProblemAnalysisMixin:
                 "service", "operation", "provider", "provider_from", "provider_to", "primary_backend", "fallback_backend", "endpoint", "returncode", "return_code", "file_index", "files_total",
                 "segment_index", "tts_segment_index", "attempt", "attempts_total", "max_attempts",
                 "failure_kind", "impact", "recovery_action", "checkpoint_path",
+                "model", "device", "host", "bytes_received", "bytes_total", "bytes_per_sec", "integrity",
+                "http_status", "errno", "exception_type", "root_exception_type", "retry_delay_sec",
+                "will_retry", "worker_still_running", "socket_timeout_sec", "error", "expected_sha256",
+                "observed_sha256", "progress_verified", "action",
                 "source_length", "source_sha256", "source_preview",
                 "invalid_count", "rejected_checkpoint_entries",
                 "elapsed_sec", "timeout_sec", "ffmpeg_completed_ok",
@@ -150,6 +156,18 @@ class ProblemAnalysisMixin:
     @staticmethod
     def _remediation_playbooks() -> dict:
         return {
+            "whisper_model": {
+                "likely_cause": "Сопоставить этап (кэш / сеть / инициализация), failure_kind, байты, HTTP/errno и цепочку исключений; heartbeat не доказывает прогресс.",
+                "code_search": ["speech/whisper.py", "_ensure_model_checkpoint", "get_whisper_model", "pipeline/process.py"],
+                "recommended_fix": "Проверить официальный SHA-256, доступ к кэшу, сетевые тайм-ауты и состояние единственного рабочего потока; не отключать TLS и проверку целостности.",
+                "verification": "Чистый кэш без консоли; прерванная загрузка; неверная контрольная сумма; отмена ожидания и повторный запуск.",
+            },
+            "whisper_no_speech": {
+                "likely_cause": "Распознавание вернуло пустой текст/сегменты. Это не доказывает отсутствие речи.",
+                "code_search": ["transcribe_video", "whisper_no_speech_detected"],
+                "recommended_fix": "Проверить выбранный аудиопоток, наличие речи и параметры модели; сохранить исходник.",
+                "verification": "Сравнить ролик с речью и без речи на одинаковых настройках.",
+            },
             "network_retry": {
                 "likely_cause": "Нестабильный сетевой маршрут/VPN, тайм-аут или ограничение внешнего сервиса.",
                 "code_search": ["NetworkStormGuard", "VideoTranslator.translate_segment", "VideoTranslator.generate_tts"],
@@ -239,7 +257,8 @@ class ProblemAnalysisMixin:
         family = str(problem.get("category") or problem.get("family") or "runtime")
         level = str(problem.get("level") or "warning")
         occurrences = int(problem.get("occurrences_total") or problem.get("count") or 1)
-        is_terminal = level == "error" or event.endswith(("_failed", "_crashed"))
+        context = problem.get("last_context") or problem.get("context") or {}
+        is_terminal = level == "error" or (event.endswith(("_failed", "_crashed")) and not context.get("will_retry"))
         priority = "critical" if event in {"worker_thread_crashed", "application_startup_failed"} else (
             "high" if is_terminal else ("medium" if occurrences >= 3 else "low")
         )
@@ -265,7 +284,13 @@ class ProblemAnalysisMixin:
             "cause_status": "likely_not_proven",
             "do_not_assume": "Предположение становится подтверждённой причиной только после проверки evidence и соседних событий.",
         }
-        if event in {"translation_provider_response_rejected", "translation_checkpoint_entry_rejected", "translation_integrity_invalid_provider_response"} or family == "translation_provider_response":
+        if event.startswith("whisper_model_") or family.startswith("whisper_model"):
+            card["playbook"] = "whisper_model"
+            card["cause_status"] = "confirmed_model_preparation_event"
+        elif event == "whisper_no_speech_detected":
+            card["playbook"] = "whisper_no_speech"
+            card["cause_status"] = "confirmed_empty_asr_output_not_proof_of_silence"
+        elif event in {"translation_provider_response_rejected", "translation_checkpoint_entry_rejected", "translation_integrity_invalid_provider_response"} or family == "translation_provider_response":
             card["playbook"] = "translation_provider_response"
             card["cause_status"] = "confirmed_invalid_provider_payload"
         elif event in {

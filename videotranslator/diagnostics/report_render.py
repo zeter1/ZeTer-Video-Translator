@@ -105,6 +105,15 @@ class ProblemReportRenderMixin:
             f"- Файл: статус `{current.get('status') or 'idle'}`, этап `{current.get('stage') or 'не указан'}`, результат `{current.get('output_path') or 'не создан'}`.",
         ])
 
+        model = summary.get("whisper_model") or {}
+        if model:
+            lines.extend(["", "## Whisper: подготовка модели", "",
+                          f"- Последнее событие: {self._markdown_cell(model.get('last_event'))}; модель: {self._markdown_cell(model.get('model'))}; устройство: {self._markdown_cell(model.get('device'))}.",
+                          f"- Получено: {model.get('bytes_received')} / {model.get('bytes_total')} байт; скорость: {model.get('bytes_per_sec')} байт/с; попытка: {model.get('attempt')}.",
+                          f"- Проверка: {self._markdown_cell(model.get('integrity'))}; код ошибки: {self._markdown_cell(model.get('failure_kind'))}; поток ещё активен: {model.get('worker_still_running')}.",
+                          f"- Последнее обновление: {model.get('updated_at')}; sequence: {model.get('sequence')}."])
+        if (summary.get("whisper_asr") or {}).get("status") == "no_recognized_speech":
+            lines.extend(["", "- Whisper не вернул распознанную речь; это не доказательство отсутствия звука."])
         pause_sync = summary.get("pause_sync") or {}
         if pause_sync:
             pause_count = int(pause_sync.get("pause_count") or 0)

@@ -33,6 +33,25 @@ class ProblemSummaryMixin:
             self._summary["current_input_path"] = details.get("input_path")
             self._summary["current_file"]["input_path"] = details.get("input_path")
 
+        if event == "whisper_model_preparation_started":
+            self._summary["whisper_model"] = {}
+        if event.startswith("whisper_model_"):
+            model = self._summary.setdefault("whisper_model", {})
+            model.update({k: v for k, v in details.items() if k not in {"input_path", "stage"}})
+            model.update({"last_event": event, "updated_at": timestamp, "sequence": record.get("sequence"),
+                          "level": level})
+            if event == "whisper_model_download_started":
+                model.update({"bytes_received": 0, "bytes_total": None, "bytes_per_sec": None})
+                for key in ("failure_kind", "error", "http_status", "errno", "will_retry", "retry_delay_sec"):
+                    model.pop(key, None)
+            if event in {"whisper_model_ready", "whisper_model_cancelled", "whisper_model_preparation_failed"}:
+                model["terminal"] = True
+                if event == "whisper_model_ready":
+                    for key in ("failure_kind", "error", "http_status", "errno", "will_retry", "retry_delay_sec"):
+                        model.pop(key, None)
+        if event == "whisper_no_speech_detected":
+            self._summary["whisper_asr"] = {"status": "no_recognized_speech", "sequence": record.get("sequence"),
+                                             "raw_segments": details.get("raw_segments"), "action": details.get("action")}
         if event == "batch_started":
             raw_files = details.get("files") or []
             if isinstance(raw_files, dict):
@@ -107,6 +126,8 @@ class ProblemSummaryMixin:
             })
 
         if event == "file_pipeline_started":
+            self._summary["whisper_model"] = {}
+            self._summary["whisper_asr"] = {}
             settings = details.get("settings") or {}
             self._summary["current_file"] = {
                 "status": "running",

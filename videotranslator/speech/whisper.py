@@ -6,6 +6,16 @@ import os
 from pathlib import Path
 import re
 import threading
+import hashlib
+import queue
+import tempfile
+import time
+import urllib.request
+import urllib.error
+import ssl
+import socket
+import errno
+from urllib.parse import urlsplit
 
 from videotranslator.core.cancel import CancelledError
 
@@ -53,15 +63,238 @@ def automatic_whisper_model(cuda: bool) -> str:
     return "base"
 
 
-def get_whisper_model(size: str):
-    """Load and cache a Whisper model; CUDA is selected automatically when available."""
-    device = "cuda" if is_cuda_available() else "cpu"
-    key = (size, device)
-    with _whisper_lock:
-        if key not in _whisper_cache:
-            import whisper
-            _whisper_cache[key] = whisper.load_model(size, device=device)
-        return _whisper_cache[key]
+WHISPER_DOWNLOAD_ATTEMPTS = 3
+WHISPER_IO_TIMEOUT = 15
+WHISPER_LOAD_TIMEOUT = 1200
+
+
+class WhisperModelError(RuntimeError):
+    """Model preparation failed before recognition."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.diagnostic_code = code
+
+
+def _check_model_wait(cancel, deadline):
+    if cancel.is_set():
+        raise CancelledError()
+    if time.monotonic() >= deadline:
+        raise WhisperModelError("whisper_model_timeout", "Whisper: exceeded model preparation time limit")
+
+
+def _ensure_model_checkpoint(url, cache, cancel, emit, deadline):
+    """Download only the official checkpoint; validate before atomic publication."""
+    parts = urlsplit(url)
+    expected, filename = parts.path.rsplit("/", 2)[-2:]
+    if parts.scheme != "https" or not re.fullmatch(r"[a-f0-9]{64}", expected) or not re.fullmatch(r"[A-Za-z0-9._-]+[.]pt", filename):
+        raise WhisperModelError("whisper_model_metadata", "Invalid Whisper checkpoint metadata")
+    cache.mkdir(parents=True, exist_ok=True)
+    target = cache / filename
+    if target.is_file():
+        emit("whisper_model_cache_check", bytes_on_disk=target.stat().st_size)
+        digest = hashlib.sha256()
+        with target.open("rb") as source:
+            while True:
+                _check_model_wait(cancel, deadline)
+                block = source.read(1024 * 1024)
+                if not block:
+                    break
+                digest.update(block)
+        if digest.hexdigest() == expected:
+            emit("whisper_model_cache_hit", bytes_on_disk=target.stat().st_size, integrity="sha256_verified")
+            return target
+        emit("whisper_model_cache_invalid", level="warning", bytes_on_disk=target.stat().st_size, expected_sha256=expected, observed_sha256=digest.hexdigest())
+    for attempt in range(1, WHISPER_DOWNLOAD_ATTEMPTS + 1):
+        _check_model_wait(cancel, deadline)
+        started = time.monotonic()
+        received = 0
+        total = None
+        temp = None
+        emit("whisper_model_download_started", attempt=attempt, host=parts.hostname,
+             socket_timeout_sec=WHISPER_IO_TIMEOUT, max_attempts=WHISPER_DOWNLOAD_ATTEMPTS)
+        try:
+            with urllib.request.urlopen(url, timeout=WHISPER_IO_TIMEOUT) as source:
+                try:
+                    total = int(source.headers.get("Content-Length") or 0) or None
+                except (TypeError, ValueError):
+                    total = None
+                digest = hashlib.sha256()
+                last_report = 0.0
+                with tempfile.NamedTemporaryFile(dir=cache, prefix=filename+".", suffix=".part", delete=False) as output:
+                    temp = Path(output.name)
+                    read = getattr(source, "read1", source.read)
+                    while True:
+                        _check_model_wait(cancel, deadline)
+                        block = read(128 * 1024)
+                        _check_model_wait(cancel, deadline)
+                        if not block:
+                            break
+                        received += len(block)
+                        if total and received > total:
+                            raise WhisperModelError("whisper_model_length", "Whisper checkpoint exceeds Content-Length")
+                        output.write(block)
+                        digest.update(block)
+                        now = time.monotonic()
+                        if now - last_report >= 1 or received == total:
+                            elapsed = max(now-started, 0.001)
+                            emit("whisper_model_download_progress", attempt=attempt, bytes_received=received,
+                                 bytes_total=total, bytes_per_sec=round(received/elapsed), elapsed_sec=round(elapsed, 2))
+                            last_report = now
+                    output.flush()
+                    os.fsync(output.fileno())
+                if total and received != total:
+                    raise WhisperModelError("whisper_model_length", "Incomplete Whisper checkpoint download")
+                if digest.hexdigest() != expected:
+                    raise WhisperModelError("whisper_model_checksum", "Whisper checkpoint checksum mismatch")
+                _check_model_wait(cancel, deadline)
+                os.replace(temp, target)
+                emit("whisper_model_download_verified", attempt=attempt, bytes_received=received,
+                     bytes_total=total, integrity="sha256_verified", elapsed_sec=round(time.monotonic()-started, 2))
+                return target
+        except CancelledError:
+            raise
+        except Exception as exc:
+            cause = getattr(exc, "reason", exc)
+            code = getattr(exc, "diagnostic_code", None)
+            if not code:
+                if isinstance(exc, urllib.error.HTTPError):
+                    code = "whisper_model_http_error"
+                elif isinstance(cause, (TimeoutError, socket.timeout)):
+                    code = "whisper_model_io_timeout"
+                elif isinstance(cause, socket.gaierror):
+                    code = "whisper_model_dns"
+                elif isinstance(cause, ssl.SSLError):
+                    code = "whisper_model_tls"
+                elif isinstance(exc, PermissionError):
+                    code = "whisper_model_permission"
+                elif getattr(exc, "errno", None) == errno.ENOSPC:
+                    code = "whisper_model_disk_full"
+                else:
+                    code = "whisper_model_download_failed"
+            retry = attempt < WHISPER_DOWNLOAD_ATTEMPTS and code not in {"whisper_model_permission", "whisper_model_disk_full"}
+            delay = min(2**attempt, max(0, deadline-time.monotonic())) if retry else 0
+            emit("whisper_model_download_failed", level="warning", attempt=attempt, bytes_received=received,
+                 bytes_total=total, failure_kind=code, exception_type=type(exc).__name__, error=str(exc),
+                 elapsed_sec=round(time.monotonic()-started, 2), will_retry=retry,
+                 http_status=getattr(exc, "code", None), errno=getattr(cause, "errno", None),
+                 retry_delay_sec=delay, root_exception_type=type(cause).__name__)
+            _check_model_wait(cancel, deadline)
+            if not retry:
+                raise WhisperModelError(code, f"Whisper download failed: {exc}") from exc
+            if cancel.wait(delay):
+                raise CancelledError()
+        finally:
+            if temp is not None:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def _load_model_worker(size, device, cancel, emit, deadline):
+    import whisper
+    if size not in whisper._MODELS:
+        raise WhisperModelError("whisper_model_unknown", f"Unsupported Whisper model: {size}")
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home()/".cache")/"whisper"
+    checkpoint = _ensure_model_checkpoint(whisper._MODELS[size], cache, cancel, emit, deadline)
+    _check_model_wait(cancel, deadline)
+    emit("whisper_model_initializing", checkpoint_bytes=checkpoint.stat().st_size, device=device)
+    # Loading a verified path bypasses Whisper's console-only downloader.
+    model = whisper.load_model(str(checkpoint), device=device)
+    # Preserve official alignment heads used by word timestamps.
+    heads = whisper._ALIGNMENT_HEADS.get(size)
+    if heads is not None:
+        model.set_alignment_heads(heads)
+    _check_model_wait(cancel, deadline)
+    return model
+
+
+def get_whisper_model(size: str, *, cancel_event=None, event_cb=None):
+    """Cancellable caller; at most one model worker, even after timeout/cancel."""
+    deadline = time.monotonic() + WHISPER_LOAD_TIMEOUT
+    stop = threading.Event()
+    updates = queue.SimpleQueue()
+    result = []
+    done = threading.Event()
+
+    def notify(event, **details):
+        if event_cb:
+            event_cb(event, model=size, **details)
+
+    def check():
+        if cancel_event is not None and cancel_event.is_set():
+            stop.set()
+            raise CancelledError()
+        _check_model_wait(stop, deadline)
+
+    acquired = False
+    started = False
+    device = "unknown"
+    try:
+        # Lock acquisition must also respect cancellation. CUDA detection and
+        # native model initialization are both inside the isolated worker.
+        notify("whisper_model_preparation_started", timeout_sec=WHISPER_LOAD_TIMEOUT)
+        while not acquired:
+            check()
+            acquired = _whisper_lock.acquire(timeout=0.1)
+
+        def run():
+            try:
+                selected = "cuda" if is_cuda_available() else "cpu"
+                key = (size, selected)
+                _check_model_wait(stop, deadline)
+                if key in _whisper_cache:
+                    updates.put(("whisper_model_memory_hit", {"device": selected}))
+                    model = _whisper_cache[key]
+                else:
+                    model = _load_model_worker(size, selected, stop,
+                        lambda e, **d: updates.put((e, d)), deadline)
+                    _check_model_wait(stop, deadline)
+                    _whisper_cache[key] = model
+                result.append((model, None, selected))
+            except BaseException as exc:
+                result.append((None, exc, "unknown"))
+            finally:
+                _whisper_lock.release()
+                done.set()
+
+        thread = threading.Thread(target=run, daemon=True, name="whisper-model-preparation")
+        thread.start()
+        started = True
+        while True:
+            check()
+            while True:
+                try:
+                    event, details = updates.get_nowait()
+                except queue.Empty:
+                    break
+                notify(event, **details)
+            if done.wait(0.1):
+                # Drain events emitted just before the worker completed.
+                while not updates.empty():
+                    event, details = updates.get_nowait()
+                    notify(event, **details)
+                check()
+                model, error, device = result[0]
+                if error is not None:
+                    raise error
+                notify("whisper_model_ready", device=device)
+                return model
+    except CancelledError:
+        stop.set()
+        notify("whisper_model_cancelled", level="warning", worker_still_running=started and not done.is_set())
+        raise
+    except Exception as exc:
+        stop.set()
+        notify("whisper_model_preparation_failed", level="error",
+               failure_kind=getattr(exc, "diagnostic_code", "whisper_model_initialization"),
+               exception_type=type(exc).__name__, error=str(exc), worker_still_running=started and not done.is_set())
+        raise
+    finally:
+        if acquired and not started:
+            _whisper_lock.release()
+
 
 
 WHISPER_SAMPLE_RATE = 16_000

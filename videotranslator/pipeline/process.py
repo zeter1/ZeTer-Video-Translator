@@ -424,7 +424,24 @@ class ProcessMixin:
                     event_cb=self._problem,
                     stage_number=2,
                 ):
-                    model = get_whisper_model(model_size)
+                    def model_event(event, **details):
+                        level = details.pop("level", "info")
+                        self._problem(event, level=level, message=event, stage_number=2, **details)
+                        if event == "whisper_model_download_progress":
+                            received = details.get("bytes_received", 0)
+                            total = details.get("bytes_total")
+                            speed = details.get("bytes_per_sec", 0)
+                            status = f"Whisper: {received/1048576:.1f} MB"
+                            if total:
+                                status += f" / {total/1048576:.1f} MB ({received/total:.0%})"
+                            status += f", {speed/1048576:.2f} MB/s"
+                            self.log("   " + status)
+                            self.set_progress(12 + (min(5, int(5*received/total)) if total else 0), status)
+                        elif event == "whisper_model_initializing":
+                            self.set_progress(17, "Инициализация Whisper…")
+                        elif level != "info":
+                            self.log(f"   {event}: {details.get('error', '')}")
+                    model = get_whisper_model(model_size, cancel_event=self.cancel, event_cb=model_event)
                 self._check_cancel()
 
                 self.set_progress(18, "Распознавание речи...")
@@ -489,7 +506,11 @@ class ProcessMixin:
             self.source_language = str(lang or "").lower().split("-")[0]
 
             if not full_text or not segs_raw:
-                raise RuntimeError("Whisper не смог распознать речь.")
+                self._problem("whisper_no_speech_detected", level="warning",
+                              message="Whisper не вернул распознанную речь; исходник сохранён.",
+                              stage_number=2, raw_segments=len(segs_raw), text_length=len(full_text),
+                              action="check_selected_audio_or_use_video_with_speech")
+                raise RuntimeError("Whisper не обнаружил распознаваемую речь. Проверьте звуковую дорожку; исходное видео не изменено.")
 
             self.log(f"   🌐 Язык: {lang} | Сегментов: {len(segs_raw)}")
             if (
