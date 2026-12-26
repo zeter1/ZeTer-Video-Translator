@@ -1,7 +1,7 @@
 # CONTEXT BENCHMARK
 
 Representative Codex tasks routed through `tools/codex_context.py --code`.
-Python package size used as comparison baseline: **21816 source lines**.
+Python package size used as comparison baseline: **21974 source lines**.
 
 | Task | Card | Primary | Source lines | Budget | Reduction vs package |
 |---|---|---|---:|---:|---:|
@@ -11,9 +11,9 @@ Python package size used as comparison baseline: **21816 source lines**.
 | google translator retry failed segment | `translation_requests` | `videotranslator/pipeline/translation.py` | 130 | 130 | 99.4% |
 | edge tts vpn fallback selected voice | `edge_tts_network` | `videotranslator/pipeline/tts_generate.py` | 119 | 130 | 99.5% |
 | pause sync speech boundary timeline | `pause_sync` | `videotranslator/pipeline/timeline_build.py` | 43 | 120 | 99.8% |
-| final mp4 nvenc timeout | `final_mp4` | `videotranslator/media/final_video.py` | 120 | 120 | 99.4% |
-| ffmpeg subprocess timeout cancel | `ffmpeg_process` | `videotranslator/media/process.py` | 120 | 120 | 99.4% |
-| tts cache cleanup size recovery | `tts_cache` | `videotranslator/tts/cache.py` | 120 | 120 | 99.4% |
+| final mp4 nvenc timeout | `final_mp4` | `videotranslator/media/final_video.py` | 120 | 120 | 99.5% |
+| ffmpeg subprocess timeout cancel | `ffmpeg_process` | `videotranslator/media/process.py` | 120 | 120 | 99.5% |
+| tts cache cleanup size recovery | `tts_cache` | `videotranslator/tts/cache.py` | 120 | 120 | 99.5% |
 | diagnostic report manifest markdown | `diagnostics_report` | `videotranslator/diagnostics/report_render.py` | 110 | 110 | 99.5% |
 | batch worker multiple files progress | `batch_worker` | `videotranslator/ui/batch_worker.py` | 104 | 120 | 99.5% |
 | whisper gpu cuda model | `whisper` | `videotranslator/speech/whisper.py` | 90 | 90 | 99.6% |

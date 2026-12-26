@@ -27,6 +27,20 @@ from videotranslator.core.process_flags import no_console_creationflags
 from videotranslator.models.catalog import MARIAN_MODEL_FILES, get_catalog, get_model
 
 
+class ModelRuntimeImportError(RuntimeError):
+    diagnostic_code = "local_runtime_import_failed"
+
+    def __init__(self, module, exc):
+        self.evidence = {
+            "requested_module": module, "missing_module": getattr(exc, "name", None),
+            "exception_type": type(exc).__name__, "winerror": getattr(exc, "winerror", None),
+            "frozen": bool(getattr(sys, "frozen", False)),
+        }
+        super().__init__(f"Не удалось загрузить локальный движок {module}: {type(exc).__name__}: {exc}. "
+                         "В EXE зависимости должны быть встроены; отправьте журнал разработчику."
+                         if self.evidence["frozen"] else f"Не удалось загрузить {module}: {exc}")
+
+
 class ModelChecksumError(RuntimeError):
     diagnostic_code = "local_model_checksum_mismatch"
 
@@ -741,12 +755,23 @@ class RuntimeModelManager:
         except Exception:
             return False
 
-    def _install_argos_pair(self, source: str, target: str, item: dict | None = None, progress_cb=None, force: bool = False):
+    def _require_argos_package(self, progress_cb=None):
+        module = "argostranslate.package"
         try:
-            import argostranslate.package
-        except ImportError:
+            return importlib.import_module(module)
+        except (ImportError, OSError) as exc:
+            if getattr(sys, "frozen", False) or not (
+                isinstance(exc, ModuleNotFoundError) and exc.name == "argostranslate"
+            ):
+                raise ModelRuntimeImportError(module, exc) from exc
             self._pip_install("argostranslate", progress_cb=progress_cb)
-            import argostranslate.package
+            try:
+                return importlib.import_module(module)
+            except (ImportError, OSError) as retry_exc:
+                raise ModelRuntimeImportError(module, retry_exc) from retry_exc
+
+    def _install_argos_pair(self, source: str, target: str, item: dict | None = None, progress_cb=None, force: bool = False):
+        package_module = self._require_argos_package(progress_cb)
 
         already_installed = (
             self._argos_direct_pair_installed(source, target)
@@ -762,7 +787,7 @@ class RuntimeModelManager:
             self._download(item["url"], package_file, progress_cb=progress_cb)
             if progress_cb:
                 progress_cb("Установка языкового пакета Argos…")
-            argostranslate.package.install_from_path(package_file)
+            package_module.install_from_path(package_file)
             # The installed package is extracted into Argos' package directory;
             # keeping the source .argosmodel would nearly duplicate disk usage.
             package_file.unlink(missing_ok=True)
@@ -770,14 +795,14 @@ class RuntimeModelManager:
 
         if progress_cb:
             progress_cb(f"Поиск пакета Argos {source}→{target}…")
-        argostranslate.package.update_package_index()
-        packages = argostranslate.package.get_available_packages()
+        package_module.update_package_index()
+        packages = package_module.get_available_packages()
         candidates = [p for p in packages if p.from_code == source and p.to_code == target]
         if not candidates:
             raise RuntimeError(f"В каталоге Argos нет прямого пакета {source}→{target}.")
         package = candidates[-1]
         downloaded = package.download()
-        argostranslate.package.install_from_path(downloaded)
+        package_module.install_from_path(downloaded)
 
     @staticmethod
     def _argos_install_plan(source: str, target: str, packages) -> list[tuple[str, str]]:
@@ -798,12 +823,12 @@ class RuntimeModelManager:
         return []
 
     def _install_argos_route(self, source: str, target: str, *, progress_cb=None) -> None:
-        import argostranslate.package
+        package_module = self._require_argos_package(progress_cb)
 
         if progress_cb:
             progress_cb(f"Поиск локального маршрута Argos {source}→{target}…")
-        argostranslate.package.update_package_index()
-        packages = list(argostranslate.package.get_available_packages())
+        package_module.update_package_index()
+        packages = list(package_module.get_available_packages())
         plan = self._argos_install_plan(source, target, packages)
         if not plan:
             raise RuntimeError(
@@ -827,7 +852,7 @@ class RuntimeModelManager:
                 progress_cb(f"Argos {pair[0]}→{pair[1]}: пакет {pos}/{len(plan)}{size_text}…")
             downloaded = Path(package.download())
             try:
-                argostranslate.package.install_from_path(downloaded)
+                package_module.install_from_path(downloaded)
             finally:
                 # AvailablePackage.download() caches the archive; after a
                 # successful/extracted install it is no longer needed.
@@ -841,10 +866,7 @@ class RuntimeModelManager:
         with self._exclusive_model_operation():
             if self._argos_pair_installed(source, target):
                 return True
-            try:
-                import argostranslate.package  # noqa: F401
-            except ImportError:
-                self._pip_install("argostranslate", progress_cb=progress_cb)
+            self._require_argos_package(progress_cb)
             self._install_argos_route(source, target, progress_cb=progress_cb)
             return self._argos_pair_installed(source, target)
 

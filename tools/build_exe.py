@@ -27,6 +27,10 @@ COLLECT_ALL = (
     "deep_translator",
     "moviepy",
     "argostranslate",
+    "ctranslate2",
+    "stanza",
+    "minisbd",
+    "sacremoses",
     "piper",
     "transformers",
     "sentencepiece",
@@ -36,7 +40,49 @@ COLLECT_ALL = (
 # Runtime model maintenance compares the installed piper-tts distribution
 # version with the compatibility pin. --collect-all does not guarantee that
 # importlib.metadata can see distribution metadata in a frozen application.
-COPY_METADATA = ("piper-tts",)
+COPY_METADATA = ("piper-tts", "argostranslate", "ctranslate2", "stanza", "minisbd",
+                 "sacremoses", "sentencepiece", "spacy")
+
+
+def add_wheel_libraries(cmd):
+    # Preserve delvewheel sibling directories explicitly. The runtime also
+    # registers known bundled DLL directories if PyInstaller deduplicates them.
+    from importlib.util import find_spec
+    for package in ("sentencepiece", "numpy", "llvmlite", "ctranslate2"):
+        spec = find_spec(package)
+        if spec and spec.origin:
+            libs = Path(spec.origin).parent.parent / (package + ".libs")
+            if libs.is_dir():
+                cmd.extend(["--add-data", f"{libs}{os.pathsep}{libs.name}"])
+
+
+def verify_wheel_libraries(executable):
+    """Check original wheel DLLs against exact bytes in the built onefile EXE."""
+    import hashlib
+    import importlib.metadata
+    from PyInstaller.archive.readers import CArchiveReader
+    archive = CArchiveReader(str(executable))
+    allowed = {"sentencepiece.libs", "numpy.libs", "llvmlite.libs", "ctranslate2", "ctranslate2.libs", ""}
+    entries = {}
+    for key in archive.toc:
+        parts = key.replace(chr(92), "/").rsplit("/", 1)
+        directory, filename = (parts if len(parts) == 2 else ("", parts[0]))
+        if directory.casefold() in allowed and filename.lower().endswith(".dll"):
+            entries.setdefault(filename.casefold(), []).append(key)
+    checked = 0
+    for dist_name in ("sentencepiece", "ctranslate2"):
+        dist = importlib.metadata.distribution(dist_name)
+        for file in dist.files or []:
+            relative = str(file).replace(chr(92), "/")
+            if not relative.lower().endswith(".dll"):
+                continue
+            original = Path(dist.locate_file(file))
+            expected = hashlib.sha256(original.read_bytes()).digest()
+            candidates = entries.get(original.name.casefold(), [])
+            if not any(hashlib.sha256(archive.extract(key)).digest() == expected for key in candidates):
+                raise RuntimeError(f"Missing or mismatched native wheel DLL: {dist_name}/{relative}")
+            checked += 1
+    print(f"PASS: {checked} original wheel DLLs checked in packaged EXE")
 
 
 def run(argv: list[str]) -> None:
@@ -80,6 +126,8 @@ def main() -> None:
         cmd.extend(["--hidden-import", "clr", "--collect-all", "pythonnet", "--collect-all", "clr_loader"])
     for package in COLLECT_ALL:
         cmd.extend(["--collect-all", package])
+    if sys.platform == "win32":
+        add_wheel_libraries(cmd)
     for distribution in COPY_METADATA:
         cmd.extend(["--copy-metadata", distribution])
 
@@ -109,6 +157,8 @@ def main() -> None:
 
     cmd.append(str(ROOT / "video_translator.py"))
     run(cmd)
+    if sys.platform == "win32" and args.onefile:
+        verify_wheel_libraries(ROOT / "dist" / (APP_NAME + ".exe"))
 
     dist_root = ROOT / "dist"
     output_dir = dist_root if args.onefile else dist_root / APP_NAME

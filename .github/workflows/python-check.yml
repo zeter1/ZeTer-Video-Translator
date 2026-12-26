@@ -112,15 +112,50 @@ jobs:
 
       - name: Smoke-test packaged EXE and create checksum
         shell: pwsh
+        timeout-minutes: 10
         run: |
           $exe = 'dist\ZeTer-Video-Translator.exe'
           if (-not (Test-Path $exe)) { throw 'ZeTer-Video-Translator.exe was not created' }
+          $env:ZETER_SELF_TEST_REPORT = Join-Path $env:RUNNER_TEMP 'zeter-packaged-self-test.json'
           $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -PassThru -Wait
+          if (Test-Path $env:ZETER_SELF_TEST_REPORT) { Get-Content $env:ZETER_SELF_TEST_REPORT -Encoding UTF8 }
           if ($process.ExitCode -ne 0) { throw "Packaged self-test failed with exit code $($process.ExitCode)" }
+          $report = Get-Content $env:ZETER_SELF_TEST_REPORT -Raw -Encoding UTF8 | ConvertFrom-Json
+          if (-not $report.frozen -or $report.modules.'argostranslate.package' -ne $true -or $report.modules.'argostranslate.translate' -ne $true -or $report.model_download -ne $true) {
+            throw 'Packaged self-test report lacks functional import evidence'
+          }
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  ZeTer-Video-Translator.exe" | Set-Content 'dist\ZeTer-Video-Translator.sha256.txt' -Encoding ascii
           Get-Item $exe | Format-List Name,Length,LastWriteTime
           Get-Content 'dist\ZeTer-Video-Translator.sha256.txt'
+
+      - name: Install and exercise local models in the actual EXE
+        shell: pwsh
+        timeout-minutes: 35
+        run: |
+          $exe = 'dist\ZeTer-Video-Translator.exe'
+          $env:ZETER_MODEL_SELF_TEST_ROOT = Join-Path $env:RUNNER_TEMP 'zeter-model-probe'
+          if (Test-Path $env:ZETER_MODEL_SELF_TEST_ROOT) { throw 'Model test profile must not already exist' }
+          $process = Start-Process -FilePath $exe -ArgumentList '--model-self-test' -PassThru -Wait
+          $reportPath = Join-Path $env:ZETER_MODEL_SELF_TEST_ROOT 'model-self-test.json'
+          if (Test-Path $reportPath) { Get-Content $reportPath -Encoding UTF8 }
+          if ($process.ExitCode -ne 0) { throw "Packaged model installation/inference failed with exit code $($process.ExitCode)" }
+          $report = Get-Content $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          if (-not $report.frozen) { throw 'Model test must run inside frozen EXE' }
+          foreach ($name in @('argos-en-ru','marian-en-ru','piper-dmitri-ru','piper-denis-ru','piper-irina-ru','piper-ruslan-ru')) {
+            if ($report.checks.$name.status -ne 'PASS') { throw "Missing or failed model check: $name" }
+          }
+
+      - name: Preserve packaged self-test evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zeter-packaged-test-evidence
+          path: |
+            ${{ runner.temp }}/zeter-packaged-self-test.json
+            ${{ runner.temp }}/zeter-model-probe/model-self-test.json
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Upload verified Windows binary
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -173,6 +208,7 @@ jobs:
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$title" --notes-file RELEASE_NOTES_RU.md
             gh release upload "$tag" release/ZeTer-Video-Translator.exe release/ZeTer-Video-Translator.sha256.txt --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
           else
-            gh release create "$tag" release/ZeTer-Video-Translator.exe release/ZeTer-Video-Translator.sha256.txt               --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$title"               --notes-file RELEASE_NOTES_RU.md --prerelease
+            gh release create "$tag" release/ZeTer-Video-Translator.exe release/ZeTer-Video-Translator.sha256.txt               --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$title"               --notes-file RELEASE_NOTES_RU.md --latest
           fi

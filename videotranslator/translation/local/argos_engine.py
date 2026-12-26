@@ -1,6 +1,8 @@
 """Argos Translate adapter. The engine and language packages are optional."""
 from __future__ import annotations
 
+from videotranslator.translation.local.sentencepiece_compat import enable_sentencepiece_unicode_paths
+
 
 class ArgosEngine:
     name = "argos"
@@ -28,6 +30,7 @@ class ArgosEngine:
             return False
 
     def translate(self, text: str, source_lang: str, target_lang: str) -> str:
+        enable_sentencepiece_unicode_paths()
         import argostranslate.translate
         source = str(source_lang or "").lower().split("-")[0]
         target = str(target_lang or "").lower().split("-")[0]

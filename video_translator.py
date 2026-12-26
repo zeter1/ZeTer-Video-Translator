@@ -5,6 +5,18 @@ import json
 import subprocess
 import sys
 import os
+from pathlib import Path
+
+# Keep DLL-directory handles for the entire process. PyInstaller can deduplicate
+# identical wheel DLLs into a different sibling .libs directory. In particular,
+# SentencePiece's hashed MSVC DLL may be packaged only in numpy.libs.
+_frozen_dll_handles = []
+if getattr(sys, "frozen", False) and sys.platform == "win32":
+    _bundle = Path(sys._MEIPASS)
+    for _name in ("sentencepiece.libs", "numpy.libs", "ctranslate2", "ctranslate2.libs", "llvmlite.libs"):
+        _directory = _bundle / _name
+        if _directory.is_dir():
+            _frozen_dll_handles.append(os.add_dll_directory(str(_directory)))
 
 # PyInstaller --windowed can set both console streams to None. Several
 # dependencies (including tqdm) assume these are writable.
@@ -12,6 +24,10 @@ if getattr(sys, "frozen", False):
     for _stream in ("stdout", "stderr"):
         if getattr(sys, _stream) is None:
             setattr(sys, _stream, open(os.devnull, "w", encoding="utf-8"))
+
+if __name__ == "__main__" and "--model-self-test" in sys.argv[1:]:
+    from videotranslator.models.packaged_probe import configure_probe_environment
+    _model_probe_root = configure_probe_environment()
 
 from videotranslator.core.paths import get_bundled_resource_dir
 from videotranslator.public_api import *  # noqa: F401,F403
@@ -22,8 +38,10 @@ def _run_packaged_self_test() -> int:
     """Check bundled imports and media tools without starting the GUI or a model."""
     module_names = (
         "numpy", "torch", "whisper", "edge_tts", "gtts", "deep_translator",
-        "moviepy", "argostranslate", "transformers", "sentencepiece",
-        "huggingface_hub", "piper",
+        "moviepy", "argostranslate", "argostranslate.package", "argostranslate.translate",
+        "argostranslate.tokenizer", "ctranslate2", "stanza", "minisbd", "spacy",
+        "sacremoses", "transformers", "sentencepiece", "sentencepiece._sentencepiece",
+        "huggingface_hub", "piper", "onnxruntime",
     )
     modules = {}
     for name in module_names:
@@ -96,9 +114,12 @@ def _run_packaged_self_test() -> int:
     except Exception as exc:
         model_download = f"{type(exc).__name__}: {exc}"
 
-    print(json.dumps({"model_download": model_download, "frozen": bool(getattr(sys, "frozen", False)),
-                      "modules": modules, "tools": media_tools},
-                     ensure_ascii=False, sort_keys=True))
+    report = {"model_download": model_download, "frozen": bool(getattr(sys, "frozen", False)),
+              "modules": modules, "tools": media_tools}
+    output = json.dumps(report, ensure_ascii=False, sort_keys=True)
+    if os.environ.get("ZETER_SELF_TEST_REPORT"):
+        Path(os.environ["ZETER_SELF_TEST_REPORT"]).write_text(output, encoding="utf-8")
+    print(output)
     return 0 if (model_download is True and all(value is True for value in modules.values())
                  and all(item["exists"] and item["returncode"] == 0
                          for item in media_tools.values())) else 1
@@ -107,4 +128,7 @@ def _run_packaged_self_test() -> int:
 if __name__ == "__main__":
     if "--self-test" in sys.argv[1:]:
         raise SystemExit(_run_packaged_self_test())
+    if "--model-self-test" in sys.argv[1:]:
+        from videotranslator.models.packaged_probe import run_model_probe
+        raise SystemExit(run_model_probe(_model_probe_root))
     main()

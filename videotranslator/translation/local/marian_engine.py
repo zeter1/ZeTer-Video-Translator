@@ -5,6 +5,7 @@ from pathlib import Path
 import json
 
 from videotranslator.models.catalog import MARIAN_MODEL_FILES
+from videotranslator.translation.local.sentencepiece_compat import enable_sentencepiece_unicode_paths
 
 
 class MarianEngine:
@@ -47,6 +48,7 @@ class MarianEngine:
             return
         if not self.available("en", "ru"):
             raise RuntimeError("MarianMT EN→RU не установлен")
+        enable_sentencepiece_unicode_paths()
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
         self._tokenizer = AutoTokenizer.from_pretrained(str(self.model_path), local_files_only=True)
         self._model = AutoModelForSeq2SeqLM.from_pretrained(str(self.model_path), local_files_only=True)
