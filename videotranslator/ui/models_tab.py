@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import threading
+import traceback
+import time
+from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain, redact_diagnostic_text
 import re
 from videotranslator.ui.notifications import show_topmost_notification
 import sys
@@ -479,6 +482,12 @@ class UIModelsMixin:
             self.refresh_ai_models()
 
         def run():
+            started_at = time.monotonic()
+            context = {"action": action, "model_id": model_id, "engine": item.get("engine"),
+                       "source_revision": item.get("source_revision"), "expected_sha256": item.get("sha256"),
+                       "config_sha256": item.get("config_sha256"),
+                       "models_root_has_unicode": any(ord(ch) > 127 for ch in str(getattr(self.runtime_model_manager, "root", "")))}
+            self._problem("local_ai_action_started", message="Начата операция с локальной моделью.", **context)
             try:
                 if model_id == "argos-route" and approved:
                     if not self.runtime_model_manager.ensure_argos_pair(language, "ru", progress_cb=progress):
@@ -499,8 +508,16 @@ class UIModelsMixin:
                 else:
                     status = self.runtime_model_manager.verify(model_id)
                     message = f"Проверка: {item.get('name', model_id)} — {status.get('integrity')} ({status.get('size_mb', 0):g} МБ)."
+                self._problem("local_ai_action_finished", message=message, elapsed_sec=round(time.monotonic()-started_at, 3), **context)
                 self._safe_after(0, finish, message, True)
             except Exception as exc:
+                self._problem("local_ai_action_failed", level="error", message="Операция с локальной моделью не завершена.",
+                              elapsed_sec=round(time.monotonic()-started_at, 3),
+                              failure_kind=classify_exception(exc), evidence=getattr(exc, "evidence", {}),
+                              exception={"type": type(exc).__name__, "category": classify_exception(exc),
+                                         "message": compact_exception(exc, max_len=2000),
+                                         "chain": exception_chain(exc), "traceback": redact_diagnostic_text(traceback.format_exc())},
+                              **context)
                 message = (f"Не удалось установить {item.get('name', model_id)} ({type(exc).__name__}). "
                            "Проверьте сеть и свободное место во вкладке «Переводчики и голоса»."
                            if approved else f"Ошибка {action}: {type(exc).__name__}: {exc}")

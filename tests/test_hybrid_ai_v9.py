@@ -291,7 +291,7 @@ class ModelManagerReliabilityTests(unittest.TestCase):
             path.mkdir(parents=True, exist_ok=True)
             (path / item["filename"]).write_bytes(b"fake-model")
             (path / item["config_filename"]).write_text("{}", encoding="utf-8")
-            with mock.patch.object(manager, "_sha256", return_value=item["sha256"]) as sha:
+            with mock.patch.object(manager, "_config_sha256", return_value=item["config_sha256"]), mock.patch.object(manager, "_sha256", return_value=item["sha256"]) as sha:
                 status = manager.verify(item["id"])
             self.assertEqual(status["integrity"], "ok")
             sha.assert_called_once()
@@ -304,7 +304,7 @@ class ModelManagerReliabilityTests(unittest.TestCase):
             path.mkdir(parents=True, exist_ok=True)
             (path / item["filename"]).write_bytes(b"fake-model")
             (path / item["config_filename"]).write_text("{broken", encoding="utf-8")
-            with mock.patch.object(manager, "_sha256", return_value=item["sha256"]):
+            with mock.patch.object(manager, "_config_sha256", return_value=item["config_sha256"]), mock.patch.object(manager, "_sha256", return_value=item["sha256"]):
                 status = manager.verify(item["id"])
             self.assertEqual(status["integrity"], "config_invalid")
 
@@ -323,7 +323,7 @@ class ModelManagerReliabilityTests(unittest.TestCase):
             path.mkdir(parents=True, exist_ok=True)
             (path / item["filename"]).write_bytes(b"already-installed")
             (path / item["config_filename"]).write_text("{}", encoding="utf-8")
-            with mock.patch.object(manager, "_sha256", return_value=item["sha256"]), \
+            with mock.patch.object(manager, "_config_sha256", return_value=item["config_sha256"]), mock.patch.object(manager, "_sha256", return_value=item["sha256"]), \
                  mock.patch.object(manager, "_install_piper_voice", side_effect=AssertionError("must not redownload")):
                 status = manager.install(item["id"])
             self.assertEqual(status["integrity"], "ok")
@@ -343,7 +343,7 @@ class ModelManagerReliabilityTests(unittest.TestCase):
             def fake_reinstall(_item, progress_cb=None):
                 model.write_bytes(b"repaired")
 
-            with mock.patch.object(manager, "_sha256", side_effect=["bad", item["sha256"]]), \
+            with mock.patch.object(manager, "_config_sha256", return_value=item["config_sha256"]), mock.patch.object(manager, "_sha256", side_effect=["bad", item["sha256"]]), \
                  mock.patch.object(manager, "_install_piper_voice", side_effect=fake_reinstall) as reinstall:
                 status = manager.install(item["id"])
 
@@ -374,7 +374,7 @@ class ModelManagerReliabilityTests(unittest.TestCase):
             with mock.patch("importlib.util.find_spec", return_value=object()), \
                  mock.patch.object(manager, "_installed_distribution_version", return_value="1.8.0"), \
                  mock.patch.object(manager, "_download", side_effect=interrupted_download), \
-                 mock.patch.object(manager, "_sha256", return_value=item["sha256"]):
+                 mock.patch.object(manager, "_config_sha256", return_value=item["config_sha256"]), mock.patch.object(manager, "_sha256", return_value=item["sha256"]):
                 with self.assertRaisesRegex(OSError, "network interrupted"):
                     manager.update(item["id"])
 
@@ -394,7 +394,7 @@ class ModelManagerReliabilityTests(unittest.TestCase):
             with mock.patch("importlib.util.find_spec", return_value=object()), \
                  mock.patch.object(manager, "_installed_distribution_version", return_value="1.8.0"), \
                  mock.patch.object(manager, "_download", side_effect=resume_download), \
-                 mock.patch.object(manager, "_sha256", return_value=item["sha256"]):
+                 mock.patch.object(manager, "_config_sha256", return_value=item["config_sha256"]), mock.patch.object(manager, "_sha256", return_value=item["sha256"]):
                 status = manager.update(item["id"])
 
             self.assertEqual(status["integrity"], "ok")
@@ -423,7 +423,7 @@ class ModelManagerReliabilityTests(unittest.TestCase):
             with mock.patch("importlib.util.find_spec", return_value=object()), \
                  mock.patch.object(manager, "_installed_distribution_version", return_value="1.8.0"), \
                  mock.patch.object(manager, "_download", side_effect=fake_download), \
-                 mock.patch.object(manager, "_sha256", return_value=item["sha256"]):
+                 mock.patch.object(manager, "_config_sha256", return_value=item["config_sha256"]), mock.patch.object(manager, "_sha256", return_value=item["sha256"]):
                 status = manager.update(item["id"])
 
             self.assertEqual(status["integrity"], "ok")
@@ -441,7 +441,7 @@ class ModelManagerReliabilityTests(unittest.TestCase):
             (path / item["filename"]).write_bytes(b"already-installed")
             (path / item["config_filename"]).write_text("{}", encoding="utf-8")
 
-            with mock.patch.object(manager, "_sha256", return_value=item["sha256"]), \
+            with mock.patch.object(manager, "_config_sha256", return_value=item["config_sha256"]), mock.patch.object(manager, "_sha256", return_value=item["sha256"]), \
                  mock.patch.object(manager, "install", side_effect=AssertionError("must not redownload")):
                 result = manager.update_if_needed(item["id"])
 
@@ -566,7 +566,7 @@ class ModelManagerReliabilityTests(unittest.TestCase):
             atomic_write_json(path / "install_manifest.json", {
                 "schema": 1, "model_id": item["id"], "catalog_fingerprint": "old-catalog",
             })
-            with mock.patch.object(manager, "_sha256", return_value=item["sha256"]), \
+            with mock.patch.object(manager, "_config_sha256", return_value=item["config_sha256"]), mock.patch.object(manager, "_sha256", return_value=item["sha256"]), \
                  mock.patch.object(manager, "install", side_effect=AssertionError("scan must not install")):
                 result = manager.scan_installed_updates()
 

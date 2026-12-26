@@ -20,10 +20,24 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 from videotranslator.core.settings_io import atomic_write_json, read_json
 from videotranslator.core.process_flags import no_console_creationflags
 from videotranslator.models.catalog import MARIAN_MODEL_FILES, get_catalog, get_model
+
+
+class ModelChecksumError(RuntimeError):
+    diagnostic_code = "local_model_checksum_mismatch"
+
+    def __init__(self, path, expected, actual, *, url="", http_status=None):
+        self.evidence = {
+            "filename": path.name, "expected_sha256": expected,
+            "observed_sha256": actual, "bytes_received": path.stat().st_size,
+            "host": urlsplit(url).hostname if url else None,
+            "http_status": http_status,
+        }
+        super().__init__(f"SHA256 {path.name} не совпадает с каталогом: expected={expected}; actual={actual}; bytes={self.evidence['bytes_received']}")
 
 
 @dataclass
@@ -173,7 +187,7 @@ class RuntimeModelManager:
         """Stable fingerprint of fields that materially define installed data."""
         keys = (
             "id", "engine", "type", "source_lang", "target_lang", "model_repo",
-            "url", "config_url", "filename", "config_filename", "sha256", "pip",
+            "url", "config_url", "filename", "config_filename", "sha256", "config_sha256", "source_revision", "pip",
         )
         payload = {key: item.get(key) for key in keys if item.get(key) is not None}
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -297,6 +311,16 @@ class RuntimeModelManager:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
         return digest.hexdigest()
+
+    @staticmethod
+    def _config_sha256(path: Path) -> str:
+        # Keep the config check separate from the large-model streaming hash.
+        return RuntimeModelManager._sha256(path)
+
+    def _piper_config_matches(self, item, path):
+        return self._valid_json_file(path) and (
+            not item.get("config_sha256") or self._config_sha256(path) == item["config_sha256"]
+        )
 
     @staticmethod
     def _valid_json_file(path: Path) -> bool:
@@ -427,10 +451,16 @@ class RuntimeModelManager:
         if not model_path.is_file() or model_path.stat().st_size <= 0:
             raise RuntimeError("Piper: файл голосовой модели не скачан.")
         expected = str(item.get("sha256") or "")
-        if expected and self._sha256(model_path) != expected:
-            raise RuntimeError("Piper: SHA256 голосовой модели не совпадает с каталогом.")
+        if expected:
+            actual = self._sha256(model_path)
+            if actual != expected:
+                raise ModelChecksumError(model_path, expected, actual, url=item.get("url", ""))
         if not self._valid_json_file(config_path):
             raise RuntimeError("Piper: конфигурация голоса повреждена или не является JSON-объектом.")
+        if item.get("config_sha256"):
+            actual = self._config_sha256(config_path)
+            if actual != item["config_sha256"]:
+                raise ModelChecksumError(config_path, item["config_sha256"], actual, url=item.get("config_url", ""))
 
     def _item_path(self, item: dict) -> Path:
         if item.get("type") == "voice":
@@ -493,6 +523,8 @@ class RuntimeModelManager:
                     integrity = "checksum_failed"
                 elif not self._valid_json_file(config_path):
                     integrity = "config_invalid"
+                elif item.get("config_sha256") and self._config_sha256(config_path) != item["config_sha256"]:
+                    integrity = "config_checksum_failed"
                 else:
                     integrity = "ok"
             else:
@@ -584,6 +616,7 @@ class RuntimeModelManager:
         target.parent.mkdir(parents=True, exist_ok=True)
         temp = target.with_suffix(target.suffix + ".part")
         resume_from = temp.stat().st_size if temp.is_file() else 0
+        http_status = None
 
         def request_for(offset: int):
             headers = {"User-Agent": "VideoTranslatorPRO/HybridAIv9"}
@@ -592,6 +625,8 @@ class RuntimeModelManager:
             return urllib.request.Request(url, headers=headers)
 
         def transfer(response, offset: int, append: bool):
+            nonlocal http_status
+            http_status = getattr(response, "status", None) or getattr(response, "getcode", lambda: None)()
             content_length = int(response.headers.get("Content-Length") or 0)
             total = (offset + content_length) if content_length else 0
             done = offset
@@ -640,9 +675,12 @@ class RuntimeModelManager:
             with urllib.request.urlopen(request_for(0), timeout=45) as response:
                 transfer(response, 0, False)
 
-        if expected_sha256 and self._sha256(temp) != expected_sha256:
-            temp.unlink(missing_ok=True)
-            raise RuntimeError("SHA256 скачанной модели не совпадает с каталогом.")
+        if expected_sha256:
+            actual = self._sha256(temp)
+            if actual != expected_sha256:
+                error = ModelChecksumError(temp, expected_sha256, actual, url=url, http_status=http_status)
+                temp.unlink(missing_ok=True)
+                raise error
         os.replace(temp, target)
         return target
 
@@ -878,8 +916,8 @@ class RuntimeModelManager:
                 self._download(item["url"], model_path, item.get("sha256"), progress_cb)
             elif progress_cb:
                 progress_cb("Piper: модель уже скачана, продолжаю с конфигурации…")
-            if not self._valid_json_file(config_path):
-                self._download(item["config_url"], config_path, progress_cb=progress_cb)
+            if not self._piper_config_matches(item, config_path):
+                self._download(item["config_url"], config_path, item.get("config_sha256"), progress_cb)
 
         self._transactional_directory_install(
             item, build, lambda path: self._validate_piper_voice_directory(item, path)

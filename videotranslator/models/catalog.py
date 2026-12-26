@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from typing import Iterable
 
-PIPER_VOICE_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
+# Immutable upstream revision; hashes independently checked against LFS metadata
+# and config bytes against Git blob IDs on 2026-12-26.
+PIPER_VOICE_REVISION = "6992629d6fdfcf57cbf19cae34e747a532a390f6"
+PIPER_VOICE_BASE = f"https://huggingface.co/rhasspy/piper-voices/resolve/{PIPER_VOICE_REVISION}"
 
 # Single source of truth for the managed Marian EN→RU directory. Both the
 # installer/integrity manager and runtime adapter import this tuple so their
@@ -70,13 +73,13 @@ MODELS = [
 # The four maintained Russian medium Piper voices are all ~63.3 MB including
 # their tiny JSON config.  SHA256 values are for the ONNX model files.
 _PIPER_RU = [
-    ("dmitri", "Дмитрий", "f073356ebc4bd0f80c5af58df2953a5988bd5bdab1eb38635ce960b071fbefcb"),
-    ("denis", "Денис", "15fab56e11a097858ee115545d0f697fc2a316c41a291a5362349fb870411b0a"),
-    ("irina", "Ирина", "8ff38212d23da300bbe3705c645e6e5b9475f0bfde01558eb17813e22acaaaaa"),
-    ("ruslan", "Руслан", "72a5f88e0b20928064eb45d88e1daa21f8af62d18613580d32cbb4aed48dcf7f"),
+    ("dmitri", "Дмитрий", "9ed9941bac7373f2ec1be36627e0e71a349a59ca5522d4363fd50701db05193a", "c3741c9c1558fc38e902fd80d39155c32a7d019d7d17e3a43eac66b7bd3fbe09"),
+    ("denis", "Денис", "879bc365cb14d1380e3f5ed6044162ccf54c99f6161871569b7f830aec3ce841", "5891b94580ae739a8cdc5d17591db6800333f85164d13599aca893883d99b9eb"),
+    ("irina", "Ирина", "4b728cb782e535c3042df35a7f29c08a720e72ceb3ad681d5bc786db4011fadd", "f525573fbc96f2f8c07cb4a1299496bd1aee3b807c81a27f408a6a282310491f"),
+    ("ruslan", "Руслан", "0e1ca670683224328d07a6b28d45295dd00de18f50d4b94b62882b8e39681ffa", "430d08ebafe33b6d187a7d7918517b9ab410534230d426db94452b32ebb13de1"),
 ]
 
-for slug, display, sha256 in _PIPER_RU:
+for slug, display, sha256, config_sha256 in _PIPER_RU:
     filename = f"ru_RU-{slug}-medium.onnx"
     rel = f"ru/ru_RU/{slug}/medium"
     MODELS.append({
@@ -98,6 +101,8 @@ for slug, display, sha256 in _PIPER_RU:
         "url": f"{PIPER_VOICE_BASE}/{rel}/{filename}?download=true",
         "config_url": f"{PIPER_VOICE_BASE}/{rel}/{filename}.json?download=true",
         "sha256": sha256,
+        "config_sha256": config_sha256,
+        "source_revision": PIPER_VOICE_REVISION,
     })
 
 
