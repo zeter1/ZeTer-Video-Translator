@@ -16,8 +16,14 @@ class ModelFile:
     sha256: str
 
     def __post_init__(self):
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', self.name) or self.name.endswith('.'):
-            raise ValueError('Unsafe model filename')
+        # Manifest names are portable, relative POSIX paths, not native paths.
+        # Reject Windows device aliases even on POSIX test hosts.
+        for part in self.name.split('/'):
+            if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', part)
+                    or part.endswith('.')
+                    or re.fullmatch(r'CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]',
+                                    part.split('.')[0], re.IGNORECASE)):
+                raise ValueError('Unsafe model filename')
         parts = urlsplit(self.url)
         if parts.scheme != 'https' or not parts.hostname or parts.username is not None or parts.password is not None or parts.port not in (None, 443) or parts.fragment:
             raise ValueError('Invalid model source URL')

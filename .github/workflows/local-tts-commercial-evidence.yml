@@ -1,0 +1,187 @@
+name: Local TTS commercial model identity evidence
+
+on:
+  push:
+    branches: [feature/local-tts-engines]
+    paths:
+      - '.github/workflows/local-tts-commercial-evidence.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  model-identities:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Collect exact official model file identities (no weight downloads)
+        shell: python
+        run: |
+          import hashlib, json, os, re, urllib.request
+          from pathlib import Path
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise RuntimeError('Unexpected upstream redirect')
+
+          opener = urllib.request.build_opener(NoRedirect())
+          base = 'https://huggingface.co/'
+          limit = 8 * 1024 * 1024
+          def fetch(path):
+              url = base + path
+              req = urllib.request.Request(url, headers={'Accept-Encoding': 'identity'})
+              with opener.open(req, timeout=30) as response:
+                  if response.status != 200 or response.geturl() != url or response.headers.get('Content-Encoding', 'identity') != 'identity':
+                      raise RuntimeError('Unexpected upstream response')
+                  length = response.headers.get('Content-Length')
+                  if length is not None and not 0 < int(length) <= limit:
+                      raise RuntimeError('Invalid response length')
+                  data = response.read(limit + 1)
+                  if not 0 < len(data) <= limit or (length is not None and len(data) != int(length)):
+                      raise RuntimeError('Invalid response bytes')
+                  return data
+
+          names = {'config.json', 'generation_config.json', 'merges.txt', 'model.safetensors',
+                   'preprocessor_config.json', 'tokenizer_config.json', 'vocab.json',
+                   'speech_tokenizer/config.json', 'speech_tokenizer/configuration.json',
+                   'speech_tokenizer/model.safetensors', 'speech_tokenizer/preprocessor_config.json'}
+          tokenizer_sha = '836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258'
+          candidates = [
+              ('qwen_custom', 'Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice', '85e237c',
+               'bc3c7e785eb961179c25450d1acff03f839e0002f2f3a5aeb67b5735c0fa2adb'),
+              ('qwen_base', 'Qwen/Qwen3-TTS-12Hz-0.6B-Base', '5d83992436eae1d760afd27aff78a71d676296fc',
+               '180b3b10eb1c9f1b4db7806d5475bae3071c0243c299d49926bab1da3b6946f6')]
+          evidence = Path(os.environ['RUNNER_TEMP']) / 'commercial-tts-evidence'
+          evidence.mkdir()
+          for engine, repo, observed_revision, root_sha in candidates:
+              # The CustomVoice history displayed only a short commit. Resolve once,
+              # require the observed prefix, then use only the immutable full revision.
+              info = json.loads(fetch(f'api/models/{repo}/revision/main?blobs=true'))
+              revision = info['sha']
+              if not re.fullmatch(r'[0-9a-f]{40}', revision) or not revision.startswith(observed_revision):
+                  raise RuntimeError(f'{engine}: upstream revision changed; review required')
+              info = json.loads(fetch(f'api/models/{repo}/revision/{revision}?blobs=true'))
+              if info['sha'] != revision or info.get('cardData', {}).get('license') != 'apache-2.0':
+                  raise RuntimeError(f'{engine}: revision or license mismatch')
+              files = {r['rfilename']: r for r in info['siblings']}
+              if set(files) != names | {'README.md', '.gitattributes'}:
+                  raise RuntimeError(f'{engine}: unexpected model file set: {sorted(files)}')
+              rows = []
+              for name in sorted(names | {'README.md'}):
+                  meta = files[name]
+                  raw = fetch(f'{repo}/raw/{revision}/{name}')
+                  if hashlib.sha1(f'blob {len(raw)}\0'.encode() + raw).hexdigest() != meta['blobId']:
+                      raise RuntimeError(f'{engine}: Git blob mismatch: {name}')
+                  if name.endswith('.safetensors'):
+                      pointer = re.fullmatch(rb'version https://git-lfs.github.com/spec/v1\r?\noid sha256:([0-9a-f]{64})\r?\nsize ([1-9][0-9]*)\r?\n?', raw)
+                      if pointer is None:
+                          raise RuntimeError(f'{engine}: invalid LFS pointer: {name}')
+                      sha, size = pointer[1].decode(), int(pointer[2])
+                      expected = root_sha if name == 'model.safetensors' else tokenizer_sha
+                      if sha != expected or meta['lfs']['sha256'] != sha or meta['lfs']['size'] != size:
+                          raise RuntimeError(f'{engine}: weight identity mismatch: {name}')
+                      provenance = 'official immutable LFS pointer and model API; bytes not downloaded'
+                  else:
+                      sha, size = hashlib.sha256(raw).hexdigest(), len(raw)
+                      provenance = 'official immutable raw Git blob bytes'
+                  if meta['size'] != size:
+                      raise RuntimeError(f'{engine}: size mismatch: {name}')
+                  rows.append(dict(name=name, size_bytes=size, sha256=sha, provenance=provenance,
+                                   url=f'{base}{repo}/resolve/{revision}/{name}'))
+              result = dict(engine=engine, repo=repo, revision=revision, license='Apache-2.0',
+                            checkout=os.environ['GITHUB_SHA'], files=rows,
+                            model_weights_downloaded=False, runtime_review='pending')
+              (evidence / f'{engine}.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+              print(engine, revision, len(rows), sum(r['size_bytes'] for r in rows))
+
+          repo = 'ResembleAI/chatterbox'
+          revision = '5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18'
+          info = json.loads(fetch(f'api/models/{repo}/revision/{revision}?blobs=true'))
+          if info['sha'] != revision or info.get('cardData', {}).get('license') != 'mit':
+              raise RuntimeError('Chatterbox revision or license mismatch')
+          # Inventory only: V3 local loader/API and weight formats still require review.
+          rows = [{key: r[key] for key in ('rfilename', 'size', 'blobId', 'lfs') if key in r}
+                  for r in info['siblings']]
+          (evidence / 'chatterbox-inventory.json').write_text(json.dumps(dict(repo=repo,
+              revision=revision, license='MIT', checkout=os.environ['GITHUB_SHA'], files=rows,
+              model_weights_downloaded=False, exact_runtime_file_set='pending'), indent=2), encoding='utf-8')
+      - name: Preserve metadata only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: commercial-tts-model-identities
+          path: ${{ runner.temp }}/commercial-tts-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  qwen-cpu-lock:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Resolve one shared Qwen CPU wheelhouse (candidate, no inference)
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'commercial-qwen-lock'
+          $inputsDir = Join-Path $root 'input'
+          $wheels = Join-Path $root 'wheelhouse'
+          $evidence = Join-Path $root 'evidence'
+          New-Item -ItemType Directory -Path $inputsDir,$wheels,$evidence | Out-Null
+          git rev-parse HEAD | Set-Content -Encoding ascii (Join-Path $evidence 'checkout.txt')
+          python -m venv (Join-Path $root 'tooling')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $p = Join-Path $root 'tooling/Scripts/python.exe'
+          $toolLock = Join-Path $evidence 'build-tools-lock.txt'
+          @'
+          packaging==25.0 --hash=sha256:29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484
+          setuptools==80.9.0 --hash=sha256:062d34222ad13e0cc312a4c02d73f059e86a4acbfbdea8f8f76b28c99f306922
+          wheel==0.45.1 --hash=sha256:708e7481cc80179af0e556bbf0cc00b8444c7321e2700b8d8580231d13017248
+          '@ | Set-Content -Encoding ascii $toolLock
+          & $p -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes --index-url https://pypi.org/simple -r $toolLock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # One explicitly identified source-only dependency; do not allow arbitrary sdists.
+          $soxSha = '12c7be5bb1f548d891fe11e82c08cf5f1a1d74e225298f60082e5aeb2469ada0'
+          $meta = Invoke-RestMethod 'https://pypi.org/pypi/sox/1.5.0/json' -MaximumRedirection 0 -TimeoutSec 30
+          $files = @($meta.urls | Where-Object { $_.filename -eq 'sox-1.5.0.tar.gz' -and $_.packagetype -eq 'sdist' })
+          if ($files.Count -ne 1 -or $files[0].digests.sha256 -ne $soxSha) { throw 'Unexpected SoX source identity' }
+          $url = [Uri]$files[0].url
+          if ($url.Scheme -ne 'https' -or $url.Host -ne 'files.pythonhosted.org' -or $url.UserInfo -or $url.Port -ne 443 -or $url.AbsolutePath -notlike '*/sox-1.5.0.tar.gz') { throw 'Unexpected SoX source URL' }
+          $archive = Join-Path $root 'sox-1.5.0.tar.gz'
+          curl.exe --fail --proto '=https' --max-time 120 --max-filesize 1048576 --output $archive $url.AbsoluteUri
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant() -ne $soxSha) { throw 'SoX source hash mismatch' }
+          "$soxSha  $url" | Set-Content -Encoding ascii (Join-Path $evidence 'source-build.txt')
+          & $p -m pip --isolated wheel --disable-pip-version-check --no-index --no-deps --no-build-isolation --wheel-dir $inputsDir $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $soxWheel = @(Get-ChildItem $inputsDir -Filter 'sox-1.5.0-*.whl')
+          if ($soxWheel.Count -ne 1) { throw 'Expected one pinned SoX wheel' }
+          "$((Get-FileHash -Algorithm SHA256 $soxWheel[0].FullName).Hash.ToLowerInvariant())  $($soxWheel[0].Name)" | Add-Content -Encoding ascii (Join-Path $evidence 'source-build.txt')
+          & $p -m pip --isolated download --disable-pip-version-check --no-cache-dir --only-binary=:all: --no-deps --index-url https://pypi.org/simple --dest $inputsDir 'qwen-tts==0.1.1'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $qwenWheel = Join-Path $inputsDir 'qwen_tts-0.1.1-py3-none-any.whl'
+          if ((Get-FileHash -Algorithm SHA256 $qwenWheel).Hash.ToLowerInvariant() -ne '11a290d8dabc7ef91a90c54478c8ab19b3edb1d85c0882313721892bdc4af15d') { throw 'Qwen wheel hash mismatch' }
+          & $p -m pip --isolated download --disable-pip-version-check --no-cache-dir --only-binary=:all: --no-deps --index-url https://download.pytorch.org/whl/cpu --dest $inputsDir 'torch==2.11.0' 'torchaudio==2.11.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $explicit = @(Get-ChildItem $inputsDir -Filter '*.whl' | ForEach-Object FullName)
+          if ($explicit.Count -ne 4) { throw 'Expected Qwen, SoX and two CPU wheels' }
+          & $p -m pip --isolated download --disable-pip-version-check --no-cache-dir --only-binary=:all: --index-url https://pypi.org/simple --dest $wheels @explicit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $p tools/lock_local_tts_runtime.py --wheelhouse $wheels --output $evidence
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve candidate lock metadata only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: commercial-qwen-cpu-lock
+          path: ${{ runner.temp }}/commercial-qwen-lock/evidence/*
+          if-no-files-found: warn
+          retention-days: 7

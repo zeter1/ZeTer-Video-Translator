@@ -72,6 +72,7 @@ def _item(engine, version):
     if not isinstance(engine, str) or _VERSIONS.get(engine) != version or engine not in _VERSIONS:
         raise LocalTTSError('MODEL_IDENTITY', 'Неизвестная версия модели')
     records = package_records(engine, version)
+    _package_layout(records)
     identity = [(r.name, r.size_bytes, r.sha256, r.url) for r in records]
     digest = hashlib.sha256(json.dumps(identity, separators=(',', ':')).encode()).hexdigest()
     return {'id': 'local-tts-' + engine, 'engine': engine, 'type': 'local_tts',
@@ -119,18 +120,67 @@ def _guard(path, kind, *, missing=False):
     return True
 
 
+def _package_layout(records):
+    """Exact allowed paths, including transaction files, with no case aliases."""
+    layout = {}
+    aliases = {}
+
+    def add(name, kind):
+        folded = name.casefold()
+        if folded in aliases:
+            if aliases[folded] == name and layout[name] == kind == stat.S_ISDIR:
+                return
+            raise LocalTTSError('MODEL_INTEGRITY', 'Конфликт путей файлов модели')
+        aliases[folded] = name
+        layout[name] = kind
+
+    for name in ('.staging_manifest.json', _CONSENT_FILE, _CONSENT_FILE + '.part'):
+        add(name, stat.S_ISREG)
+    for record in records:
+        parts = record.name.split('/')
+        for index in range(1, len(parts)):
+            add('/'.join(parts[:index]), stat.S_ISDIR)
+        add(record.name, stat.S_ISREG)
+        add(record.name + '.part', stat.S_ISREG)
+    return layout
+
+
+def _check_tree(directory, layout):
+    if not _guard(directory, stat.S_ISDIR, missing=True):
+        return
+    pending = [(directory, '')]
+    while pending:
+        parent, prefix = pending.pop()
+        for path in parent.iterdir():
+            name = prefix + path.name
+            kind = layout.get(name)
+            if kind is None:
+                raise LocalTTSError('MODEL_INTEGRITY', 'Посторонние файлы в папке модели')
+            _guard(path, kind)
+            if kind == stat.S_ISDIR:
+                pending.append((path, name + '/'))
+
+
+def _record_path(directory, name, *, create=False):
+    _guard(directory, stat.S_ISDIR)
+    parts = name.split('/')
+    parent = directory
+    for part in parts[:-1]:
+        parent = parent / part
+        if create and not _guard(parent, stat.S_ISDIR, missing=True):
+            parent.mkdir()
+        _guard(parent, stat.S_ISDIR)
+    return parent / parts[-1]
+
+
 def _paths(manager, item, records):
     target = manager._item_path(item)
     for path in (manager.root, manager.root / 'local_tts', target.parent):
         _guard(path, stat.S_ISDIR, missing=True)
     paths = (target, manager._transaction_staging_path(item), manager._transaction_backup_path(item))
-    allowed = {r.name for r in records} | {r.name + '.part' for r in records} | {'.staging_manifest.json', _CONSENT_FILE, _CONSENT_FILE + '.part'}
+    layout = _package_layout(records)
     for directory in paths:
-        if _guard(directory, stat.S_ISDIR, missing=True):
-            for path in directory.iterdir():
-                if path.name not in allowed:
-                    raise LocalTTSError('MODEL_INTEGRITY', 'Посторонние файлы в папке модели')
-                _guard(path, stat.S_ISREG)
+        _check_tree(directory, layout)
     return paths
 
 
@@ -154,8 +204,7 @@ class _HTTPSRedirect(urllib.request.HTTPRedirectHandler):
 @contextmanager
 def _source(record, source_dir):
     if source_dir is not None:
-        _guard(source_dir, stat.S_ISDIR)
-        path = source_dir / record.name
+        path = _record_path(source_dir, record.name)
         _guard(path, stat.S_ISREG)
         with path.open('rb') as stream:
             yield stream
@@ -168,8 +217,8 @@ def _source(record, source_dir):
 
 
 def _copy(record, staging, source_dir, cancelled, progress):
-    dest = staging / record.name
-    part = staging / (record.name + '.part')
+    dest = _record_path(staging, record.name, create=True)
+    part = dest.with_name(dest.name + '.part')
     part.unlink(missing_ok=True)
     digest = hashlib.sha256()
     size = 0
@@ -291,6 +340,7 @@ def prepare(manager, engine, version, *, source_dir=None, license_accepted=False
         _write_consent(staging, item)
 
     def validate(staging):
+        _check_tree(staging, _package_layout(records))
         if not all(verify_model_file(staging / r.name, r, cancelled=cancelled) for r in records):
             _cancel(cancelled)
             raise LocalTTSError('MODEL_INTEGRITY', 'Не удалось проверить подготовленные файлы модели')
