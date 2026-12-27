@@ -123,6 +123,50 @@ class ContextQualityTests(unittest.TestCase):
         self.assertEqual(h._translate_google_segment.call_args_list[1].args[0], "Bear with me")
         self.assertEqual(h._translate_google_segment.call_count, 2)
 
+    def test_rejected_singleton_repair_does_not_pollute_checkpoint(self):
+        for mode in ("smart", "max"):
+            with self.subTest(mode=mode):
+                h = Harness(mode)
+                h.manager.translate_many.side_effect = RuntimeError("local unavailable")
+                h.manager.translate.side_effect = RuntimeError("local unavailable")
+                h._translate_google_segment.return_value = "<html>500 server error</html>"
+                row = {"source": "We are ready.", "start": 2, "end": 4, "translated": ""}
+                before = dict(row)
+                results, failures = h.translate_records_batch([(1, row)], context_window=True)
+                self.assertEqual(results, {})
+                self.assertEqual([idx for idx, _, _ in failures], [1])
+                self.assertIs(failures[0][1], row)
+                self.assertEqual(row, before)
+
+    def test_context_timeout_does_not_retry_neighbor_or_target(self):
+        h = Harness("smart")
+        h.manager.translate_many.side_effect = lambda texts, *a, **k: [
+            SimpleNamespace(text="Медведь со мной" if text == "Bear with me" else "Мы готовы.", engine="marian")
+            for text in texts]
+        rows = [(1, {"source": "Bear with me", "translated": ""}),
+                (2, {"source": "We are ready.", "translated": ""})]
+        h._translate_google_segment.side_effect = TimeoutError("network timeout")
+        h._is_temporary_provider_error = Mock(return_value=True)
+        results, failures = h.translate_records_batch(rows, context_window=True)
+        self.assertEqual(results, {1: "Медведь со мной", 2: "Мы готовы."})
+        self.assertFalse(failures)
+        h._translate_google_segment.assert_called_once()
+
+    def test_context_cancellation_propagates_without_fallback(self):
+        from videotranslator.core.cancel import CancelledError
+        h = Harness("smart")
+        h.manager.translate_many.side_effect = lambda texts, *a, **k: [
+            SimpleNamespace(text="Медведь со мной" if text == "Bear with me" else "Мы готовы.", engine="marian")
+            for text in texts]
+        rows = [(1, {"source": "Bear with me", "translated": ""}),
+                (2, {"source": "We are ready.", "translated": ""})]
+        h._translate_google_segment.side_effect = CancelledError()
+        with self.assertRaises(CancelledError):
+            h.translate_records_batch(rows, context_window=True)
+        self.assertEqual(rows[0][1]["translated"], "")
+        self.assertEqual(rows[1][1]["translated"], "Мы готовы.")
+        h._translate_google_segment.assert_called_once()
+
     def test_offline_missing_route_fails_without_online(self):
         h = Harness("offline")
         h._local_translation_route_available = False
