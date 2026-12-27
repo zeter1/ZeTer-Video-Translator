@@ -89,7 +89,8 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                          keep_original: bool, orig_vol_pct: int, log=None,
                          pause_plan: list | None = None, final_dur: float | None = None,
                          cancel_event=None, diagnostic=None,
-                         audio_stream_index: int | None = None) -> str:
+                         audio_stream_index: int | None = None,
+                         duck_original: bool | None = None) -> str:
     """
     Финальная сборка только через ffmpeg.
     Важно: MoviePy write_videofile здесь не используется, поэтому не появляются
@@ -159,11 +160,21 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
         return run_subprocess(tracked_cmd, timeout=timeout, log=log,
                               cancel_event=cancel_event, heartbeat_cb=heartbeat_cb)
 
-    duck_original = bool(
-        keep_original
-        and float(orig_vol_pct or 0) > 0
-        and ffmpeg_has_filter(ffmpeg, "sidechaincompress", log=log)
-    )
+    # None preserves historical automatic ducking; False must not probe or use it.
+    requested_ducking = duck_original
+    has_background = bool(keep_original and float(orig_vol_pct or 0) > 0)
+    sidechain_available = None
+    if has_background and requested_ducking is not False:
+        sidechain_available = bool(ffmpeg_has_filter(ffmpeg, "sidechaincompress", log=log))
+    duck_original = bool(has_background and requested_ducking is not False and sidechain_available)
+    if not has_background:
+        ducking_reason = "no_original_background"
+    elif requested_ducking is False:
+        ducking_reason = "disabled_by_user"
+    elif not sidechain_available:
+        ducking_reason = "filter_unavailable"
+    else:
+        ducking_reason = "active"
     if keep_original:
         mix_mode = "adaptive_ducking" if duck_original else "fixed_background_mix"
         diag(
@@ -175,13 +186,18 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             ),
             mode=mix_mode,
             original_volume_pct=int(orig_vol_pct),
-            sidechaincompress_available=duck_original,
+            sidechaincompress_available=sidechain_available,
+            ducking_requested=requested_ducking,
+            ducking_effective=duck_original,
+            ducking_reason=ducking_reason,
         )
         if log:
             if duck_original:
                 log("   🎚️ Фон: адаптивное приглушение оригинала во время переведённой речи")
-            elif float(orig_vol_pct or 0) > 0:
+            elif ducking_reason == "filter_unavailable":
                 log("   ℹ️ FFmpeg без sidechaincompress: фон смешивается с постоянной громкостью")
+            elif ducking_reason == "disabled_by_user":
+                log("   🎚️ Автоматическое приглушение отключено: постоянная громкость оригинала")
 
     if severe_source_video_truncation:
         diag(
