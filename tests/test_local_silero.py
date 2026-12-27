@@ -163,3 +163,42 @@ class SileroAdapterTests(unittest.TestCase):
         self.assertEqual(apply.call_count, 2)
         self.assertEqual(self.output.read_bytes(), b"keep")
         self.assertEqual(list(self.root.glob(".silero-*.wav")), [])
+
+    def test_memory_error_during_model_load_is_typed_and_retryable(self):
+        adapter = SileroAdapter(self.path, self.sha)
+        self.output.write_bytes(b"keep")
+        model = SimpleNamespace(to=lambda device: None)
+        importer = SimpleNamespace(load_pickle=unittest.mock.Mock(
+            side_effect=[MemoryError(), model]))
+        torch = SimpleNamespace(package=SimpleNamespace(PackageImporter=lambda package: importer))
+        with patch("videotranslator.tts.silero.importlib.import_module", return_value=torch):
+            with self.assertRaises(LocalTTSError) as exc:
+                adapter.synthesize(self.request, self.output)
+            self.assertEqual(exc.exception.code, "OUT_OF_MEMORY")
+            self.assertEqual(self.output.read_bytes(), b"keep")
+            self.assertIsNone(adapter._model)
+            self.assertIsNone(adapter._package)
+            self.assertEqual(adapter._get_model(self.request, lambda: False), (model, "cpu"))
+        adapter.close()
+
+    def test_torch_oom_during_deserialization_is_typed(self):
+        class TorchOOM(RuntimeError):
+            pass
+        adapter = SileroAdapter(self.path, self.sha)
+        importer = SimpleNamespace(load_pickle=unittest.mock.Mock(side_effect=TorchOOM()))
+        torch = SimpleNamespace(OutOfMemoryError=TorchOOM,
+                                package=SimpleNamespace(PackageImporter=lambda package: importer))
+        with patch("videotranslator.tts.silero.importlib.import_module", return_value=torch):
+            with self.assertRaises(LocalTTSError) as exc:
+                adapter.synthesize(self.request, self.output)
+        self.assertEqual(exc.exception.code, "OUT_OF_MEMORY")
+        self.assertIsNone(adapter._model)
+        self.assertIsNone(adapter._package)
+        self.assertFalse(self.output.exists())
+
+    def test_long_unicode_token_keeps_all_codepoints(self):
+        from videotranslator.tts.silero import _segments
+        token = "ёж𐍈" * 301
+        chunks = list(_segments(token))
+        self.assertTrue(all(0 < len(chunk) <= 400 for chunk in chunks))
+        self.assertEqual("".join(chunks), token)
