@@ -65,7 +65,7 @@ class SileroAdapter:
                     raise LocalTTSError("MODEL_INTEGRITY", "Контрольная сумма Silero не совпадает")
                 package.seek(0)
                 torch = importlib.import_module("torch")
-                self._model = torch.package.PackageImporter(package).load_pickle("tts_models", "model")
+                self._model = torch.package.PackageImporter(package).load_pickle("tts_models", "model", map_location="cpu")
                 self._torch = torch
                 self._package = package
             except LocalTTSError:
@@ -97,7 +97,7 @@ class SileroAdapter:
                 model, device = self._get_model(request, cancelled)
                 _check_cancel(cancelled)
                 with self._torch.inference_mode():
-                    audio = model.apply_tts(text=request.text, speaker=request.voice, sample_rate=request.sample_rate)
+                    audio = model.apply_tts(text=request.normalized_text, speaker=request.voice, sample_rate=request.sample_rate)
                 values = audio.detach().cpu().tolist()
             except LocalTTSError:
                 raise

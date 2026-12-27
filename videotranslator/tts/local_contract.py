@@ -57,6 +57,8 @@ class LocalTTSRequest:
             raise LocalTTSError("MODEL_IDENTITY", "Не задана версия или хэш модели")
         if self.device not in ("auto", "cpu", "cuda"):
             raise LocalTTSError("DEVICE_UNAVAILABLE", "Неподдерживаемое устройство")
+        if not isinstance(self.reference_text, str):
+            raise LocalTTSError("REFERENCE_TEXT_REQUIRED", "Некорректный текст образца")
         if self.engine == "silero":
             if self.voice not in SILERO_VOICES or self.model_version != "v5_6_ru":
                 raise LocalTTSError("UNSUPPORTED", "Неизвестный голос или версия Silero")
@@ -72,16 +74,24 @@ class LocalTTSRequest:
             if self.engine == "f5" and (not isinstance(self.reference_text, str) or not self.reference_text.strip()):
                 raise LocalTTSError("REFERENCE_TEXT_REQUIRED", "Укажите текст образца речи")
 
+    @property
+    def normalized_text(self) -> str:
+        return unicodedata.normalize("NFC", self.text.strip())
+
+    @property
+    def normalized_reference_text(self) -> str:
+        return unicodedata.normalize("NFC", self.reference_text.strip())
+
     def fingerprint(self) -> str:
         self.validate()
         payload = {
-            "schema": 1, "engine": self.engine, "voice": self.voice,
+            "schema": 2, "engine": self.engine, "voice": self.voice,
             "language": self.language, "model_version": self.model_version,
             "model_sha256": self.model_sha256, "device": self.device,
             "sample_rate": self.sample_rate,
-            "text": unicodedata.normalize("NFC", self.text.strip()),
+            "text": self.normalized_text,
             "reference_sha256": self.reference_sha256,
-            "reference_text": unicodedata.normalize("NFC", self.reference_text.strip()),
+            "reference_text": self.normalized_reference_text,
         }
         encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

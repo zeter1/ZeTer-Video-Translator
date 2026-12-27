@@ -42,3 +42,17 @@ class LocalTTSContractTests(unittest.TestCase):
         with self.assertRaises(LocalTTSError):
             request.validate()
         replace(request, reference_text="Образец речи.").validate()
+
+    def test_normalized_text_identity(self):
+        a = self.request(text="  е\u0308ж  ")
+        b = self.request(text="ёж")
+        self.assertEqual(a.normalized_text, b.normalized_text)
+        self.assertEqual(a.fingerprint(), b.fingerprint())
+
+    def test_bad_reference_text_is_typed(self):
+        request = self.request(engine="xtts", voice="reference", model_version="v2",
+                               reference_sha256="c"*64, reference_authorized=True,
+                               reference_text=None)
+        with self.assertRaises(LocalTTSError) as exc:
+            request.fingerprint()
+        self.assertEqual(exc.exception.code, "REFERENCE_TEXT_REQUIRED")

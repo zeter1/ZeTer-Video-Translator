@@ -96,3 +96,25 @@ class SileroAdapterTests(unittest.TestCase):
                     adapter.synthesize(self.request, self.output)
                 self.assertEqual(exc.exception.code, "INVALID_AUDIO")
                 self.assertEqual(self.output.read_bytes(), b"keep")
+
+    def test_synthesis_uses_same_normalized_text_as_fingerprint(self):
+        request = replace(self.request, text="  е\u0308ж  ")
+        adapter = SileroAdapter(self.path, self.sha)
+        with patch.object(adapter, "_torch", SimpleNamespace(inference_mode=nullcontext)), \
+                patch.object(adapter, "_get_model", return_value=(self.model, "cpu")):
+            adapter.synthesize(request, self.output)
+        self.assertEqual(self.model.calls[0]["text"], "ёж")
+        self.assertEqual(request.fingerprint(), replace(request, text="ёж").fingerprint())
+
+    def test_package_loaded_on_cpu_and_buffer_closed(self):
+        model = SimpleNamespace(to=lambda device: None)
+        importer = SimpleNamespace(load_pickle=unittest.mock.Mock(return_value=model))
+        torch = SimpleNamespace(package=SimpleNamespace(PackageImporter=unittest.mock.Mock(return_value=importer)))
+        adapter = SileroAdapter(self.path, self.sha)
+        with patch("videotranslator.tts.silero.importlib.import_module", return_value=torch):
+            self.assertEqual(adapter._get_model(self.request, lambda: False), (model, "cpu"))
+        importer.load_pickle.assert_called_once_with("tts_models", "model", map_location="cpu")
+        buffer = adapter._package
+        adapter.close()
+        self.assertTrue(buffer.closed)
+        self.assertIsNone(adapter._model)
