@@ -63,7 +63,7 @@ Object.assign(actions,{
  },
  sync:()=>box('sync','Как работает Pause Sync','<p>Программа использует свободное время после фразы. Если реплика длиннее паузы, голос слегка ускорится. При необходимости видео остановится на последнем кадре, пока диктор не договорит.</p><p class="dim small sp">Предел ускорения можно изменить в ручном режиме в разделе «Звук и темп речи».</p>',finishBox())
 })
-for(const k of ['lang','edge','quality','speed','policy'])changes[k]=el=>opt(k,el.value)
+for(const k of ['lang','edge','quality','speed','policy','translationQuality'])changes[k]=el=>opt(k,el.value)
 for(const k of ['bg','dub','high','low','lufs']){
  inps[k]=el=>$('#level-'+k).textContent=k==='low'&&+el.value<2500?'Выкл.':el.value+el.dataset.unit
  changes[k]=el=>opt(k,+el.value)

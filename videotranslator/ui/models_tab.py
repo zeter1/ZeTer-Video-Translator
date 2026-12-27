@@ -93,11 +93,17 @@ class UIModelsMixin:
             ).pack(anchor="w", pady=(4, 0))
 
         self.var_hybrid_local_first = tk.BooleanVar(value=True)
+        self.var_translation_quality = tk.StringVar(value="fast")
         self.var_auto_install_argos = tk.BooleanVar(value=True)
         self.var_local_piper_fallback = tk.BooleanVar(value=True)
         self.var_auto_update_local_ai = tk.BooleanVar(value=True)
         options = ttk.Frame(intro)
         options.pack(fill="x", pady=(8, 0))
+        ttk.Label(options, text="Качество перевода текста: offline / fast / smart / max").pack(anchor="w")
+        quality = ttk.Combobox(options, textvariable=self.var_translation_quality,
+                               values=("offline", "fast", "smart", "max"), state="readonly")
+        quality.pack(anchor="w")
+        quality.bind("<<ComboboxSelected>>", lambda _event: self.save_settings())
         ttk.Checkbutton(
             options,
             text="Локальный перевод — основной; Google только чинит проблемные сегменты",

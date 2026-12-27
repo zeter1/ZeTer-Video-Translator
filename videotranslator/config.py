@@ -245,6 +245,9 @@ def normalize_audio_settings(settings: dict | None = None) -> dict:
             value = default
         return max(minimum, min(maximum, value))
 
+    # Keep historical fast-mode snapshots byte-compatible; only persist opt-in modes.
+    if data.get("translation_quality") not in ("offline", "smart", "max"):
+        data.pop("translation_quality", None)
     if data.get("voice_mode") not in ("piper", "edge"):
         data.pop("voice_mode", None)
     if not isinstance(data.get("pronunciation"), str) or not data["pronunciation"].strip():

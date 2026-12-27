@@ -100,13 +100,15 @@ _TERMS = {
 }
 
 
-def detect_topic(text):
+def detect_topic(text, *, include_music=False):
     sample = text.lower()
     patterns = {
         "Реклама": r"\b(?:ads?|advertising|marketing|campaigns?|conversions?|targeting|adsets?|funnel|cpc|roas)\b",
         "Программирование": r"\b(?:code|python|javascript|repository|compiler|git|variables?|functions?)\b",
         "Видеомонтаж": r"\b(?:footage|timeline|keyframes?|premiere|davinci|codecs?|rendering|clips?)\b",
     }
+    if include_music:
+        patterns["Музыка"] = r"\b(?:guitars?|chords?|fretboard|frets?|arpeggios?|metronome|strumming|palm muting|time signature|scales?|octaves?|semitones?|drummers?)\b"
     scores = {k: len(set(re.findall(p, sample))) for k,p in patterns.items()}
     theme = max(scores, key=scores.get)
     return theme if scores[theme] >= 2 else ""

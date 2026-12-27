@@ -71,6 +71,7 @@ class UISettingsMixin:
                 "loudness": int(self.var_loudness.get()),
                 "speed_limit": float(self.combo_speed.get() or TOTAL_MAX_SPEECH_SPEED),
                 "hybrid_local_first": bool(getattr(self, "var_hybrid_local_first", None).get()) if hasattr(self, "var_hybrid_local_first") else True,
+                "translation_quality": self.var_translation_quality.get() if hasattr(self, "var_translation_quality") else "fast",
                 "auto_install_argos_pairs": bool(getattr(self, "var_auto_install_argos", None).get()) if hasattr(self, "var_auto_install_argos") else True,
                 "local_piper_fallback": bool(getattr(self, "var_local_piper_fallback", None).get()) if hasattr(self, "var_local_piper_fallback") else True,
                 "auto_update_local_ai": bool(getattr(self, "var_auto_update_local_ai", None).get()) if hasattr(self, "var_auto_update_local_ai") else True,
@@ -149,6 +150,9 @@ class UISettingsMixin:
             self.var_denoise.set(bool(data.get("denoise", False)))
             self.var_loudness.set(loudness)
             self.combo_speed.set(f"{speed_limit:.2f}")
+            if hasattr(self, "var_translation_quality"):
+                mode = data.get("translation_quality", "fast")
+                self.var_translation_quality.set(mode if mode in ("offline", "fast", "smart", "max") else "fast")
             if hasattr(self, "var_hybrid_local_first"):
                 self.var_hybrid_local_first.set(bool(data.get("hybrid_local_first", True)))
             if hasattr(self, "var_auto_install_argos"):

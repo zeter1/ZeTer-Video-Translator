@@ -1,0 +1,87 @@
+"""Offline unit tests for opt-in quality modes; no real providers or user data."""
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from videotranslator.config import normalize_audio_settings
+from videotranslator.pipeline.translation import TranslationMixin
+from videotranslator.translation.context import detect_topic
+from videotranslator.translation.semantic import inspect_contextual, prefer_contextual
+
+
+class Harness(TranslationMixin):
+    def __init__(self, mode, local="Играть ухом", online="Играть на слух"):
+        self.hybrid_translation_settings = {"quality_mode": mode, "local_first": True}
+        self.source_language = "en"
+        self.target_info = {"code": "ru"}
+        self.course_topic = "Музыка"
+        self.audio_settings = {}
+        self._local_translation_route_available = True
+        self._local_backends = ()
+        self.log = Mock()
+        self._problem = Mock()
+        self._check_cancel = Mock()
+        result = SimpleNamespace(text=local, engine="marian")
+        self.manager = Mock()
+        self.manager.translate.return_value = result
+        self.manager.translate_many.side_effect = lambda texts, *a, **k: [result for _ in texts]
+        self._get_local_translation_manager = Mock(return_value=self.manager)
+        self._translate_google_segment = Mock(return_value=online)
+
+
+class ContextQualityTests(unittest.TestCase):
+    def test_legacy_defaults_and_opt_in(self):
+        self.assertNotIn("translation_quality", normalize_audio_settings())
+        self.assertNotIn("translation_quality", normalize_audio_settings({"translation_quality": "bad"}))
+        for mode in ("offline", "smart", "max"):
+            self.assertEqual(normalize_audio_settings({"translation_quality": mode})["translation_quality"], mode)
+        self.assertEqual(detect_topic("guitar chord fretboard", include_music=True), "Музыка")
+        self.assertNotEqual(detect_topic("guitar chord fretboard"), "Музыка")
+
+    def test_music_signal_and_factual_guard(self):
+        args = dict(mode="smart", topic="Музыка")
+        bad = inspect_contextual("Play by ear", "Играть ухом", "en", "ru", **args)
+        good = inspect_contextual("Play by ear", "Играть на слух", "en", "ru", **args)
+        self.assertIn("music_term:play_by_ear", bad["reasons"])
+        self.assertTrue(prefer_contextual(bad, good, mode="smart"))
+        added = inspect_contextual("Play by ear", "Играть на слух 5", "en", "ru", **args)
+        self.assertFalse(prefer_contextual(bad, added, mode="smart"))
+        self.assertNotIn("music_term:play_by_ear", inspect_contextual(
+            "Play by ear", "Играть ухом", "en", "ru", mode="fast", topic="Музыка")["reasons"])
+
+    def test_single_routes(self):
+        for mode, expected, calls in (("fast", "Играть ухом", 0), ("offline", "Играть ухом", 0),
+                                       ("smart", "Играть на слух", 1), ("max", "Играть на слух", 1)):
+            with self.subTest(mode=mode):
+                h = Harness(mode)
+                self.assertEqual(h.translate_segment("Play by ear"), expected)
+                self.assertEqual(h._translate_google_segment.call_count, calls)
+
+    def test_batch_routes_and_fallback(self):
+        for mode, expected, calls in (("fast", "Играть ухом", 0), ("offline", "Играть ухом", 0),
+                                       ("smart", "Играть на слух", 1), ("max", "Играть на слух", 1)):
+            with self.subTest(mode=mode):
+                h = Harness(mode)
+                row = {"source": "Play by ear", "start": 2.0, "end": 4.0}
+                results, failures = h.translate_records_batch([(1, row)])
+                self.assertEqual(results, {1: expected})
+                self.assertEqual(failures, [])
+                self.assertEqual((row["start"], row["end"]), (2.0, 4.0))
+                self.assertEqual(h._translate_google_segment.call_count, calls)
+        h = Harness("max")
+        h._translate_google_segment.side_effect = TimeoutError("offline")
+        row = {"source": "Play by ear"}
+        self.assertEqual(h.translate_records_batch([(1, row)])[0], {1: "Играть ухом"})
+
+    def test_offline_missing_route_fails_without_online(self):
+        h = Harness("offline")
+        h._local_translation_route_available = False
+        with self.assertRaises(RuntimeError):
+            h.translate_segment("Play by ear")
+        with self.assertRaises(RuntimeError):
+            h.translate_records_batch([(1, {"source": "Play by ear"})])
+        h._translate_google_segment.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

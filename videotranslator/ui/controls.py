@@ -147,6 +147,7 @@ class UIControlsMixin:
             "master_loudness_i": int(float(self.var_loudness.get())),
             "speech_speed_limit": float(self.combo_speed.get() or TOTAL_MAX_SPEECH_SPEED),
             "hybrid_local_first": bool(self.var_hybrid_local_first.get()) if hasattr(self, "var_hybrid_local_first") else True,
+            "translation_quality": self.var_translation_quality.get() if hasattr(self, "var_translation_quality") else "fast",
             "auto_install_argos_pairs": bool(self.var_auto_install_argos.get()) if hasattr(self, "var_auto_install_argos") else True,
             "local_piper_fallback": bool(self.var_local_piper_fallback.get()) if hasattr(self, "var_local_piper_fallback") else True,
             "preferred_piper_voice": self._preferred_piper_voice_id() if hasattr(self, "_preferred_piper_voice_id") else "piper-dmitri-ru",

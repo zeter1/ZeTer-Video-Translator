@@ -23,7 +23,8 @@ SPEEDS = [f"{v:.2f}" for v in SPEECH_SPEED_LIMITS]
 def read_form(a):
     prefs = {k:bool(getattr(a,v).get()) for k,v in SWITCHES.items()}
     prefs.update({k:int(float(getattr(a,v[0]).get())) for k,v in RANGES.items()})
-    return dict(prefs,light=a.light_theme,notify=a.show_notifications,folder=a.var_output_dir.get(),
+    return dict(prefs,translationQuality=a.var_translation_quality.get() if hasattr(a,"var_translation_quality") else "fast",
+                light=a.light_theme,notify=a.show_notifications,folder=a.var_output_dir.get(),
                 lang=a.combo_language.get(),quality=a.combo_model.get(),speed=a.combo_speed.get(),
                 edge=a.combo_voice.get(),local=a._preferred_piper_voice_id(),policy=getattr(a,"voice_mode","auto"),
                 pron=getattr(a,"pronunciation",""),languages=get_language_labels(),models=list(MODELS_MAP),
@@ -79,6 +80,8 @@ def set_option(a, item):
             a.voice_mode="piper"
     elif k=="policy" and v in ("auto","edge","piper"):
         a.voice_mode=v
+    elif k=="translationQuality" and v in ("offline","fast","smart","max"):
+        a.var_translation_quality.set(v)
     elif k=="quality" and v in MODELS_MAP:
         a.combo_model.set(v)
     elif k=="speed" and v in SPEEDS:

@@ -197,9 +197,11 @@ class ProcessMixin:
                 self.log(f"   Автоматический выбор распознавания — Whisper {model_size}")
             if automatic:
                 review_before_tts = False
+            translation_quality = self.audio_settings.get("translation_quality", "fast")
             self.hybrid_translation_settings = {
-                "local_first": bool(self.audio_settings.get("hybrid_local_first", True)),
-                "auto_install_argos_pairs": bool(self.audio_settings.get("auto_install_argos_pairs", True)),
+                "quality_mode": translation_quality,
+                "local_first": translation_quality != "fast" or bool(self.audio_settings.get("hybrid_local_first", True)),
+                "auto_install_argos_pairs": translation_quality != "offline" and bool(self.audio_settings.get("auto_install_argos_pairs", True)),
                 "local_piper_fallback": bool(self.audio_settings.get("local_piper_fallback", True)),
                 "preferred_piper_voice": str(self.audio_settings.get("preferred_piper_voice") or "piper-dmitri-ru"),
             }
@@ -610,7 +612,8 @@ class ProcessMixin:
             self._local_backends = ()
             self._alternate_offered = False
             if self.source_language == "en" and target_code == "ru":
-                self.course_topic = detect_topic(full_text)
+                self.course_topic = (detect_topic(full_text, include_music=True)
+                                     if translation_quality != "fast" else detect_topic(full_text))
                 segs = join_sentences(segs, translation_segment_key, checkpoint_cache)
                 self.log(f"   Смысловых групп {len(segs)}. Тема — {self.course_topic or 'общая'}.")
             subtitle_groups = {(s["start"],s["end"]): s["_pieces"] for s in segs if s.get("_pieces")}
@@ -714,8 +717,9 @@ class ProcessMixin:
                                       model_id="argos-route", language=self.source_language)
                     if has_route:
                         self.log(
-                            "   🧠 Hybrid AI: основной перевод локальный; Google будет вызван только "
-                            "для подозрительных фрагментов."
+                            "   Локальный перевод текста; онлайн-перевод запрещён." if translation_quality == "offline"
+                            else "   Hybrid AI: сравнение локального и онлайн-перевода." if translation_quality == "max"
+                            else "   🧠 Hybrid AI: основной перевод локальный; Google будет вызван только для подозрительных фрагментов."
                         )
                         self._problem(
                             "local_translation_route_ready",
@@ -725,14 +729,14 @@ class ProcessMixin:
                             backends=backends,
                         )
                     else:
-                        self.log("   ⚠️ Локального маршрута нет; для этого видео используется Google Translate.")
+                        self.log("   ⚠️ Локальный маршрут не найден." if translation_quality == "offline" else "   ⚠️ Локального маршрута нет; для этого видео используется Google Translate.")
                 except Exception as exc:
                     self._local_translation_route_available = False
                     self.log(f"   ⚠️ Подготовка локального перевода не удалась: {compact_exception(exc)}")
                     self._problem(
                         "local_translation_setup_failed",
                         level="warning",
-                        message="Локальный перевод недоступен; сохранён online fallback.",
+                        message="Локальный перевод недоступен." if translation_quality == "offline" else "Локальный перевод недоступен; сохранён online fallback.",
                         source_language=self.source_language,
                         target_language=target_code,
                         exception={
@@ -742,6 +746,10 @@ class ProcessMixin:
                             "chain": exception_chain(exc),
                         },
                     )
+
+            if (translation_quality == "offline" and pending_records and self.source_language != target_code
+                    and not self._local_translation_route_available):
+                raise RuntimeError("Локальный режим: установите модель перевода для выбранной языковой пары. Текст не отправлен онлайн.")
 
 # CODEX-PHASE VT3B BATCH_TRANSLATE — execute bounded translation batches and periodic checkpoints
             processed = cache_hits
