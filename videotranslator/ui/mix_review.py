@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from videotranslator.core.timefmt import fmt_time
+from videotranslator.ui.mixer_settings import MIX_DUCK_LABELS
 
 
 class MixReviewController:
@@ -106,9 +107,7 @@ class DesktopMixReview:
             if not isinstance(choices, dict) or set(choices) != {"keep", "original", "voice", "duck"}:
                 raise ValueError("invalid mix controls")
             changes = dict(keep_original=choices["keep"], original_volume_pct=choices["original"],
-                           voice_volume_pct=choices["voice"])
-            if choices["duck"] is not None:
-                changes["requested_ducking"] = choices["duck"]
+                           voice_volume_pct=choices["voice"], requested_ducking=choices["duck"])
             self.request_id = request_id
             try:
                 self.request(obj.get("mode"), changes)
@@ -235,7 +234,9 @@ class TkMixReview:
         self.keep = tk.BooleanVar(self.window, settings["keep"])
         self.original = tk.IntVar(self.window, settings["original"])
         self.voice = tk.IntVar(self.window, settings["voice"])
-        self.duck = tk.BooleanVar(self.window, settings["duck"] is not False)
+        duck_key = "legacy" if settings["duck"] is None else ("on" if settings["duck"] else "off")
+        self.duck = tk.StringVar(self.window, MIX_DUCK_LABELS[duck_key])
+        self.has_original = settings["hasOriginal"]
         self.mode = tk.StringVar(self.window, "mix")
         self.status = tk.StringVar(self.window, "Подготовка аудио…")
         self.clock = tk.StringVar(self.window, "00:00 / " + fmt_time(settings["duration"]))
@@ -252,12 +253,18 @@ class TkMixReview:
             spin = ttk.Spinbox(row, from_=lo, to=hi, textvariable=variable, width=6,
                                state="readonly", command=self.request)
             spin.pack(side="right")
-        ttk.Checkbutton(body, text="Приглушать оригинал при речи", variable=self.duck,
-                        command=self.request).pack(anchor="w")
+            if variable is self.original:
+                self.original_spin = spin
+        self.duck_combo = ttk.Combobox(body, state="readonly", textvariable=self.duck,
+                                      values=list(MIX_DUCK_LABELS.values()))
+        self.duck_combo.pack(fill="x")
+        self.duck_combo.bind("<<ComboboxSelected>>", lambda _: self.request())
+        self.update_original_controls()
         modes = ttk.Frame(body)
         modes.pack(fill="x", pady=8)
         for label, value in (("Микс", "mix"), ("Оригинал", "original"), ("Перевод", "voice")):
             ttk.Radiobutton(modes, text=label, value=value, variable=self.mode,
+                            state="disabled" if value == "original" and not self.has_original else "normal",
                             command=self.request).pack(side="left")
         self.seekbar = ttk.Scale(body, from_=0, to=max(1, settings["duration"] * 1000))
         self.seekbar.pack(fill="x")
@@ -283,14 +290,22 @@ class TkMixReview:
             self.end()
             raise
 
+    def update_original_controls(self):
+        state = "readonly" if self.has_original and self.keep.get() else "disabled"
+        self.original_spin.configure(state=state)
+        self.duck_combo.configure(state=state)
+
     def request(self):
         try:
+            self.update_original_controls()
             self.accept.configure(state="disabled")
             self.play.configure(state="disabled")
             self.player.close()
             self.controller.request(self.mode.get(), dict(
                 keep_original=self.keep.get(), original_volume_pct=self.original.get(),
-                voice_volume_pct=self.voice.get(), requested_ducking=self.duck.get()))
+                voice_volume_pct=self.voice.get(), requested_ducking=(
+                    None if self.duck.get() == MIX_DUCK_LABELS["legacy"] else
+                    self.duck.get() == MIX_DUCK_LABELS["on"])))
             self.status.set("Подготовка аудио…")
             self.seekbar.set(0)
         except Exception as exc:
