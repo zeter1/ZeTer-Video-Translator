@@ -1191,6 +1191,13 @@ class RuntimeModelManager:
                         removed = True
             return removed
 
+    def resolve_installed_silero(self, voice: str, *, license_accepted=False, cancelled=lambda: False):
+        """Internal source-preview path; not an installation or public catalog entry."""
+        from videotranslator.models.local_silero import resolve_installed_silero
+
+        return resolve_installed_silero(self.root, voice, license_accepted=license_accepted,
+                                        cancelled=cancelled)
+
     def installed_piper_voices(self, preferred_id: str | None = None,
                                language: str = "ru") -> list[tuple[str, Path]]:
         """Return all usable installed Piper voices in fallback order.

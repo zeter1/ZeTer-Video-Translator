@@ -36,6 +36,28 @@ def render_sample(directory, text, engine, voice, settings, speed, stop):
         if voice not in models:
             raise FileNotFoundError("Piper")
         PiperVoice().synthesize(text, models[voice], raw)
+    elif engine == "silero":
+        import sys
+        from videotranslator.models.manager_v8 import RuntimeModelManager
+        from videotranslator.tts.local_contract import LocalTTSError, LocalTTSRequest
+        from videotranslator.tts.local_worker import synthesize_silero_worker
+
+        if settings.get("silero_license_accepted") is not True:
+            raise LocalTTSError("LICENSE_REQUIRED", "Необходимо принять условия Silero")
+        if getattr(sys, "frozen", False):
+            raise LocalTTSError("RUNTIME_MISSING", "Silero пока не проверен в EXE")
+        if not isinstance(text, str) or not text.strip() or len(text) > 400:
+            raise ValueError("Введите от 1 до 400 знаков для прослушивания.")
+        try:
+            model, record = RuntimeModelManager().resolve_installed_silero(
+                voice, license_accepted=True, cancelled=stop.is_set)
+            request = LocalTTSRequest(text, "ru", "silero", voice, record.sha256,
+                                      "v5_6_ru", license_accepted=True, device="cpu")
+            synthesize_silero_worker(request, model, raw, timeout=120, cancelled=stop.is_set)
+        except LocalTTSError as exc:
+            if exc.code == "CANCELLED":
+                raise CancelledError() from None
+            raise
     elif engine == "edge" and voice.startswith("ru-"):
         import edge_tts
         raw = raw.with_suffix(".mp3")
@@ -80,7 +102,8 @@ def _play(reply, stop, *params):
     except CancelledError:
         reply.put("Остановлено")
     except Exception as exc:
-        hint = "Проверьте установку голоса Piper" if params[1] == "piper" else "Проверьте доступ к Edge"
+        hint = {"piper": "Проверьте установку голоса Piper",
+                "silero": "Проверьте установку и условия Silero"}.get(params[1], "Проверьте доступ к Edge")
         reply.put(f"{hint} и звук ({type(exc).__name__})")
     finally:
         _playing.release()
