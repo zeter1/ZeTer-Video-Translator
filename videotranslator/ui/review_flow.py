@@ -11,6 +11,39 @@ from videotranslator.core.timefmt import fmt_time
 class UIReviewFlowMixin:
     """Focused behavior-preserving mixin extracted for AI-local navigation."""
 
+    def review_mix(self, session):
+        """Keep the pipeline waiting at VT5 until the main-thread player finishes."""
+        if self._cancel_event.is_set() or self._closing:
+            return None
+        done = threading.Event()
+        result = {"plan": None, "error": None}
+
+        def show():
+            if self._closing or self._cancel_event.is_set():
+                done.set()
+                return
+            try:
+                desktop = getattr(self, "desktop", None)
+                if desktop and desktop.active:
+                    desktop.begin_mix_review(session, done, result)
+                else:
+                    from videotranslator.ui.mix_review import TkMixReview
+                    TkMixReview(self, session, done, result)
+            except Exception as exc:
+                result["error"] = exc
+                done.set()
+
+        if not self._safe_after(0, show):
+            raise RuntimeError("Не удалось открыть предпрослушивание микса.")
+        while not done.wait(0.1):
+            if self._closing:
+                self._cancel_event.set()
+                return None
+        if result["error"] is not None:
+            raise RuntimeError("Ошибка предпрослушивания: " +
+                               compact_exception(result["error"])) from result["error"]
+        return result["plan"]
+
     def review_translations(self, segments: list, input_path: str, source_lang: str, target_info: dict) -> list | None:
         if self._cancel_event.is_set() or self._closing:
             return None
