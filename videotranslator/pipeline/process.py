@@ -30,7 +30,7 @@ from videotranslator.recovery.translation import load_translation_checkpoint, tr
 from videotranslator.reports.output import write_subtitle_files as _legacy_write_subtitle_files, write_translated_text_file as _legacy_write_translated_text_file, write_translation_report as _legacy_write_translation_report
 from videotranslator.speech.whisper import get_whisper_model as _legacy_get_whisper_model, is_cuda_available, looks_like_russian_text, summarize_transcription_quality, transcribe_video
 from videotranslator.sync.pause import merge_short_segments
-from videotranslator.translation.batching import split_translation_batches
+from videotranslator.translation.batching import split_translation_batches, context_window_metadata
 from videotranslator.translation.glossary import Glossary
 from videotranslator.translation.context import detect_topic, join_sentences, subtitle_segments, polish_course
 from videotranslator.translation.quality_checker import review_flags
@@ -617,6 +617,8 @@ class ProcessMixin:
                 segs = join_sentences(segs, translation_segment_key, checkpoint_cache)
                 self.log(f"   Смысловых групп {len(segs)}. Тема — {self.course_topic or 'общая'}.")
             subtitle_groups = {(s["start"],s["end"]): s["_pieces"] for s in segs if s.get("_pieces")}
+            context_metadata = (context_window_metadata(segs, segs_raw)
+                                if translation_quality in ("smart", "max") else None)
             translated = []
             failed_records = []
             pending_records = []
@@ -676,7 +678,7 @@ class ProcessMixin:
             checkpoint_segments = translated
             # Keep stable checkpoint IDs and timing. Context windows only change
             # request grouping, never the translated/subtitle row boundaries.
-            batches = (split_translation_batches(pending_records, context_segments=segs)
+            batches = (split_translation_batches(pending_records, context_segments=context_metadata)
                        if translation_quality in ("smart", "max")
                        else split_translation_batches(pending_records))
             self.log(
@@ -904,7 +906,7 @@ class ProcessMixin:
                     pass
 
                 retry_records = [(idx, record) for idx, record, _exc in failed_records]
-                retry_batches = (split_translation_batches(retry_records, context_segments=segs)
+                retry_batches = (split_translation_batches(retry_records, context_segments=context_metadata)
                                  if translation_quality in ("smart", "max")
                                  else split_translation_batches(retry_records))
                 still_failed = []
