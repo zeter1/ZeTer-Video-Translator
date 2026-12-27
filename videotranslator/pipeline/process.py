@@ -674,7 +674,11 @@ class ProcessMixin:
             # Enable interruption saving only after the complete cached plan exists.
             # Cancelling during plan construction must not truncate an old checkpoint.
             checkpoint_segments = translated
-            batches = split_translation_batches(pending_records)
+            # Keep stable checkpoint IDs and timing. Context windows only change
+            # request grouping, never the translated/subtitle row boundaries.
+            batches = (split_translation_batches(pending_records, context_segments=segs)
+                       if translation_quality in ("smart", "max")
+                       else split_translation_batches(pending_records))
             self.log(
                 f"   📦 Новых запросов: {len(pending_records)} сегм. в {len(batches)} пачках "
                 f"по ≤{TRANSLATION_BATCH_MAX_SEGMENTS}; кэш: {cache_hits}; "
