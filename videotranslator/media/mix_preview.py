@@ -211,13 +211,14 @@ def _check_cancel(event):
 
 def render_audio_preview(ffmpeg, ffprobe, source, voice, output, temp_dir, plan,
                          *, mode="mix", cancel_event=None):
-    """Render continuous timeline, validate AAC, then atomically publish."""
+    """Render continuous timeline, validate AAC or Tk-compatible PCM, then publish."""
     _check_cancel(cancel_event)
     if mode not in ("mix", "original", "voice") or not isinstance(plan, NeutralMixPlan):
         raise ValueError("invalid preview mode or plan")
     plan.assert_current(source, voice)
     output = Path(output)
-    if (output.suffix.lower() != ".m4a" or output.resolve() in
+    suffix = output.suffix.lower()
+    if (suffix not in (".m4a", ".wav") or output.resolve() in
             (Path(source).resolve(), Path(voice).resolve())):
         raise ValueError("invalid audio preview destination")
     render_plan = plan
@@ -227,7 +228,13 @@ def render_audio_preview(ffmpeg, ffprobe, source, voice, output, temp_dir, plan,
         render_plan = _MonitorPlan(replace(
             plan, keep_original=plan.audio_stream_index is not None,
             effective_ducking=False))
-    fd, candidate = tempfile.mkstemp(prefix=".mix-preview-", suffix=".m4a",
+    if suffix == ".wav":
+        # Windows MCI waveaudio supports RIFF PCM. Bound disk use and reject
+        # files beyond the 32-bit RIFF limit instead of creating corrupt audio.
+        required = math.ceil(plan.final_duration * SAMPLE_RATE * 4) + 4096
+        if required >= 2**31 or shutil.disk_usage(output.parent).free < required + 64 * 1024**2:
+            raise OSError("PCM preview exceeds supported size or free disk space")
+    fd, candidate = tempfile.mkstemp(prefix=".mix-preview-", suffix=suffix,
                                      dir=output.parent)
     os.close(fd)
     try:
@@ -244,11 +251,13 @@ def render_audio_preview(ffmpeg, ffprobe, source, voice, output, temp_dir, plan,
                 graph_args = ["-filter_complex", ordinary_audio_graph(
                     audio, render_plan.keep_original, render_plan.original_volume_pct,
                     render_plan.voice_filter(), render_plan.effective_ducking)]
+            codec_args = (["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+                          if suffix == ".m4a" else ["-c:a", "pcm_s16le"])
             cmd = [ffmpeg, "-nostdin", "-v", "error", "-y",
                    "-i", str(source), "-i", str(voice), *graph_args,
-                   "-map", "[aout]", "-vn", "-c:a", "aac", "-b:a", "192k",
+                   "-map", "[aout]", "-vn", *codec_args,
                    "-ar", str(SAMPLE_RATE), "-ac", "2",
-                   "-t", f"{plan.final_duration:.3f}", "-movflags", "+faststart",
+                   "-t", f"{plan.final_duration:.3f}",
                    candidate]
             result = run_subprocess(cmd, timeout=max(120, min(28800, int(plan.final_duration * 2 + 120))),
                                     cancel_event=cancel_event)
@@ -266,7 +275,8 @@ def render_audio_preview(ffmpeg, ffprobe, source, voice, output, temp_dir, plan,
             raise ValueError("invalid preview stream count")
         stream = streams[0]
         duration = float(stream.get("duration", 0))
-        if (stream.get("codec_type") != "audio" or stream.get("codec_name") != "aac"
+        expected_codec = "aac" if suffix == ".m4a" else "pcm_s16le"
+        if (stream.get("codec_type") != "audio" or stream.get("codec_name") != expected_codec
                 or stream.get("channels") != 2 or int(stream.get("sample_rate", 0)) != SAMPLE_RATE
                 or not math.isfinite(duration) or abs(duration - plan.final_duration) > 0.04):
             raise ValueError("invalid audio preview timeline or format")
@@ -325,7 +335,9 @@ class LatestOnlyPreviewWorker:
             Path(self._result.path).unlink(missing_ok=True)
         self._result = None
 
-    def request(self, task_id, mode="mix"):
+    def request(self, task_id, mode="mix", *, playback_format="m4a"):
+        if playback_format not in ("m4a", "wav"):
+            raise ValueError("invalid preview format")
         if mode not in ("mix", "voice", "original"):
             raise ValueError("invalid preview mode")
         generation, plan, parent = self.session.snapshot(task_id)
@@ -338,7 +350,7 @@ class LatestOnlyPreviewWorker:
             if self._pending is not None:
                 self._pending[-1].set()
             self._ticket += 1
-            self._pending = (self._ticket, generation, plan, mode, _RenderCancellation(parent))
+            self._pending = (self._ticket, generation, plan, mode, playback_format, _RenderCancellation(parent))
             self._condition.notify()
             return self._ticket
 
@@ -372,10 +384,10 @@ class LatestOnlyPreviewWorker:
                 self._condition.wait_for(lambda: self._closed or self._pending is not None)
                 if self._closed:
                     return
-                ticket, generation, plan, mode, stop = self._pending
+                ticket, generation, plan, mode, playback_format, stop = self._pending
                 self._pending = None
                 self._active = stop
-            output = self.directory / f"preview-{ticket}.m4a"
+            output = self.directory / f"preview-{ticket}.{playback_format}"
             result = None
             try:
                 self.renderer(self.ffmpeg, self.ffprobe, self.source, self.voice,
