@@ -71,7 +71,7 @@ class UIBatchStartMixin:
             model = "auto"
             audio_settings = normalize_audio_settings({
                 **{k: audio_settings[k] for k in ("preferred_piper_voice", "local_piper_fallback",
-                    "voice_mode", "pronunciation", "translation_quality") if k in audio_settings},
+                    "voice_mode", "pronunciation", "translation_quality", "translation_profile") if k in audio_settings},
                 "auto_ru": True, "hybrid_local_first": True, "auto_install_argos_pairs": False,
             })
         settings = {

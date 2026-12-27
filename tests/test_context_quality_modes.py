@@ -5,7 +5,8 @@ from unittest.mock import Mock
 
 from videotranslator.config import normalize_audio_settings
 from videotranslator.pipeline.translation import TranslationMixin
-from videotranslator.translation.context import detect_topic
+from videotranslator.translation.context import (detect_topic, resolve_topic_profile,
+                                                   legacy_topic_for_profile, polish_course)
 from videotranslator.translation.semantic import inspect_contextual, prefer_contextual
 
 
@@ -37,6 +38,46 @@ class ContextQualityTests(unittest.TestCase):
             self.assertEqual(normalize_audio_settings({"translation_quality": mode})["translation_quality"], mode)
         self.assertEqual(detect_topic("guitar chord fretboard", include_music=True), "Музыка")
         self.assertNotEqual(detect_topic("guitar chord fretboard"), "Музыка")
+
+    def test_profile_evidence_is_distinct_and_neutral_on_conflict(self):
+        for text, expected in (
+            ("A note about bass and a lead pipe.", "general"),
+            ("Guitar guitars guitar guitar.", "general"),
+            ("Guitar chords with a metronome.", "music"),
+            ("Review the pull request and run unit tests.", "it"),
+            ("A randomized trial with confidence intervals.", "education"),
+            ("Discuss quarterly earnings and gross margins.", "business"),
+            ("Explore the skill tree and respawn points.", "video-games"),
+            ("Guitar chords with a metronome; run unit tests on the pull request.", "general"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(resolve_topic_profile(text, "en"), expected)
+        self.assertEqual(resolve_topic_profile("guitar chords and metronome", "de"), "general")
+
+    def test_profile_manual_snapshot_and_pair_guard(self):
+        for profile in ("general", "music", "it", "education", "business", "video-games"):
+            with self.subTest(profile=profile):
+                self.assertEqual(resolve_topic_profile("", "es", profile), profile)
+                snapshot = normalize_audio_settings({"translation_quality": "smart", "translation_profile": profile})
+                self.assertEqual(normalize_audio_settings(snapshot)["translation_profile"], profile)
+                self.assertEqual(legacy_topic_for_profile(profile, "es", "ru"), "")
+                self.assertEqual(legacy_topic_for_profile(profile, "en", "de"), "")
+        for mode, value in (("fast", "music"), ("smart", "auto"), ("smart", "bad"), ("max", [])):
+            self.assertNotIn("translation_profile", normalize_audio_settings(
+                {"translation_quality": mode, "translation_profile": value}))
+        self.assertNotIn("translation_profile", normalize_audio_settings())
+        self.assertEqual(resolve_topic_profile("metronome and chords", "en", "general"), "general")
+        self.assertEqual(legacy_topic_for_profile("music", "en", "ru"), "Музыка")
+
+    def test_strict_profile_preserves_style_and_ambiguous_terms(self):
+        self.assertEqual(polish_course("You can watch traffic.", "Ты можешь наблюдать транспорт.",
+                                       "Реклама", strict=True), "Ты можешь наблюдать транспорт.")
+        self.assertEqual(polish_course("You can watch traffic.", "Ты можешь наблюдать транспорт.",
+                                       "Реклама"), "Вы можете наблюдать трафик.")
+        self.assertEqual(polish_course("Review source code.", "Проверь код источника.",
+                                       "Программирование", strict=True), "Проверь исходный код.")
+        self.assertEqual(polish_course("The variable quantity.", "Переменная величина.",
+                                       "Программирование", strict=True), "Переменная величина.")
 
     def test_music_signal_and_factual_guard(self):
         args = dict(mode="smart", topic="Музыка")

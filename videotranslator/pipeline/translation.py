@@ -302,7 +302,7 @@ class TranslationMixin:
             try:
                 local = manager.translate(text, source, target)
                 local_candidate, local_engine = local.text.strip(), local.engine
-                local_candidate = polish_course(text, local_candidate, getattr(self, "course_topic", ""))
+                local_candidate = polish_course(text, local_candidate, getattr(self, "course_topic", ""), strict=mode != "fast")
                 if mode != "fast":
                     local_candidate = ensure_valid_translation_response(local_candidate, source_text=text)
                 inspection = self._inspect_candidate(text, local_candidate, source, target)
@@ -339,7 +339,7 @@ class TranslationMixin:
         try:
             repaired = self._translate_google_segment(text, index=index, attempts=attempts)
             if local_candidate:
-                repaired = polish_course(text, repaired, getattr(self, "course_topic", ""))
+                repaired = polish_course(text, repaired, getattr(self, "course_topic", ""), strict=mode != "fast")
                 if not self._prefer_candidate(inspection, self._inspect_candidate(text, repaired, source, target)):
                     return self._local_fallback_candidate(text, local_candidate, source, target)
                 self._problem(
@@ -576,7 +576,7 @@ class TranslationMixin:
             text = str(record.get("source") or "").strip()
             try:
                 local = local_batch_results[position] if local_batch_results is not None else manager.translate(text, source, target)
-                candidate = polish_course(text, local.text, getattr(self, "course_topic", ""))
+                candidate = polish_course(text, local.text, getattr(self, "course_topic", ""), strict=mode != "fast")
                 if mode != "fast":
                     candidate = ensure_valid_translation_response(candidate, source_text=text)
                 inspection = self._inspect_candidate(text, candidate, source, target)
@@ -620,7 +620,7 @@ class TranslationMixin:
                 else:
                     for (i, row), item in zip(alternate, other):
                         self._check_cancel()
-                        candidate = polish_course(row["source"], item.text, getattr(self, "course_topic", ""))
+                        candidate = polish_course(row["source"], item.text, getattr(self, "course_topic", ""), strict=mode != "fast")
                         if mode != "fast":
                             try:
                                 candidate = ensure_valid_translation_response(candidate, source_text=row["source"])
@@ -660,7 +660,7 @@ class TranslationMixin:
                     repaired.pop(index)
                     repair_failures.append((index, by_index[index], exc))
                     continue
-            value = polish_course(original, value, getattr(self, "course_topic", ""))
+            value = polish_course(original, value, getattr(self, "course_topic", ""), strict=mode != "fast")
             check = self._inspect_candidate(original, value, source, target)
             if index in local_candidates and local_candidates[index][0].strip() and not self._prefer_candidate(
                     local_candidates[index][2], check):

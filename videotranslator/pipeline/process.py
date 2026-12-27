@@ -32,7 +32,8 @@ from videotranslator.speech.whisper import get_whisper_model as _legacy_get_whis
 from videotranslator.sync.pause import merge_short_segments
 from videotranslator.translation.batching import split_translation_batches, context_window_metadata
 from videotranslator.translation.glossary import Glossary
-from videotranslator.translation.context import detect_topic, join_sentences, subtitle_segments, polish_course
+from videotranslator.translation.context import (detect_topic, join_sentences, subtitle_segments, polish_course,
+                                                   resolve_topic_profile, legacy_topic_for_profile)
 from videotranslator.translation.quality_checker import review_flags
 from videotranslator.translation.quality import inspect_translation_response
 
@@ -611,9 +612,17 @@ class ProcessMixin:
             self.course_topic = ""
             self._local_backends = ()
             self._alternate_offered = False
+            self.translation_profile = "general"
+            if translation_quality != "fast":
+                requested_profile = self.audio_settings.get("translation_profile", "auto")
+                self.translation_profile = resolve_topic_profile(full_text, self.source_language, requested_profile)
+                self.course_topic = legacy_topic_for_profile(self.translation_profile, self.source_language, target_code)
+                self._problem("translation_profile_selected", requested_profile=requested_profile,
+                              resolved_profile=self.translation_profile,
+                              source_language=self.source_language, target_language=target_code)
             if self.source_language == "en" and target_code == "ru":
-                self.course_topic = (detect_topic(full_text, include_music=True)
-                                     if translation_quality != "fast" else detect_topic(full_text))
+                if translation_quality == "fast":
+                    self.course_topic = detect_topic(full_text)
                 segs = join_sentences(segs, translation_segment_key, checkpoint_cache)
                 self.log(f"   Смысловых групп {len(segs)}. Тема — {self.course_topic or 'общая'}.")
             subtitle_groups = {(s["start"],s["end"]): s["_pieces"] for s in segs if s.get("_pieces")}
@@ -1021,7 +1030,8 @@ class ProcessMixin:
             polished = 0
             for row in translated:
                 if translation_segment_key(row["start"], row["end"], row["source"]) not in checkpoint_cache:
-                    corrected = polish_course(row["source"], row["translated"], self.course_topic)
+                    corrected = polish_course(row["source"], row["translated"], self.course_topic,
+                                              strict=translation_quality != "fast")
                     if corrected != row["translated"]:
                         row["translated"] = corrected
                         polished += 1

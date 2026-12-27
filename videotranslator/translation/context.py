@@ -114,10 +114,93 @@ def detect_topic(text, *, include_music=False):
     return theme if scores[theme] >= 2 else ""
 
 
-def polish_course(source, text, topic):
+# Stable task IDs, independent of translated UI labels. Auto currently has
+# evidence only for English; other source languages use the neutral profile.
+TOPIC_PROFILES = ("auto", "general", "music", "it", "education", "business", "video-games")
+
+# Count distinct evidence families, not repetitions or inflected variants.
+# Single ambiguous words ("note", "bass", "mouse", "lead") never qualify.
+_PROFILE_SIGNALS = {
+    "music": (
+        r"\b(?:metronome|tempo marking|beats per minute)\b",
+        r"\b(?:arpeggios?|chord voicings?|chord progressions?|chords?)\b",
+        r"\b(?:fretboard|frets?|guitar strings?|guitars?)\b",
+        r"\b(?:sheet music|time signatures?|key signatures?|semitones?)\b",
+        r"\b(?:drum kits?|drummers?|palm muting|strumming)\b",
+    ),
+    "it": (
+        r"\b(?:source code|compilers?|debuggers?|python|javascript)\b",
+        r"\b(?:git commits?|pull requests?|git repositor(?:y|ies)|version control)\b",
+        r"\b(?:stack traces?|exceptions?|unit tests?|test suites?)\b",
+        r"\b(?:database queries|sql|database schemas?)\b",
+        r"\b(?:api endpoints?|http requests?|dependency management|software packages?)\b",
+    ),
+    "education": (
+        r"\b(?:research hypotheses|hypothesis testing|research methods?)\b",
+        r"\b(?:peer review|academic journals?|research papers?)\b",
+        r"\b(?:control groups?|randomized trials?|experimental design)\b",
+        r"\b(?:learning objectives?|course syllab(?:us|i)|classroom assessment)\b",
+        r"\b(?:statistical significance|confidence intervals?|sample sizes?)\b",
+    ),
+    "business": (
+        r"\b(?:marketing campaigns?|advertising budgets?|ad spend)\b",
+        r"\b(?:gross margins?|net profit|operating expenses)\b",
+        r"\b(?:purchase orders?|accounts payable|balance sheets?)\b",
+        r"\b(?:sales funnels?|customer acquisition|conversion rates?)\b",
+        r"\b(?:quarterly earnings|cash flow|financial forecasts?)\b",
+    ),
+    "video-games": (
+        r"\b(?:multiplayer matchmaking|save points?|gameplay mechanics)\b",
+        r"\b(?:non-player characters?|quest logs?|skill trees?)\b",
+        r"\b(?:hit points?|respawn points?|boss fights?)\b",
+        r"\b(?:video codecs?|video rendering|color grading|colour grading)\b",
+        r"\b(?:keyframes?|frame rates?|editing timelines?)\b",
+        r"\b(?:audio tracks?|video footage|video transitions?)\b",
+    ),
+}
+
+
+def resolve_topic_profile(text, source_language, requested="auto"):
+    """Return a stable profile ID; uncertain or competing evidence stays neutral."""
+    if requested in TOPIC_PROFILES and requested != "auto":
+        return requested
+    if source_language != "en":
+        return "general"
+    sample = str(text or "")
+    scores = {
+        profile: sum(bool(re.search(pattern, sample, re.I)) for pattern in patterns)
+        for profile, patterns in _PROFILE_SIGNALS.items()
+    }
+    # Even a stronger competing topic can reflect a mixed video. Do not
+    # enable document-wide terminology when two domains independently qualify.
+    eligible = [profile for profile, score in scores.items() if score >= 2]
+    return eligible[0] if len(eligible) == 1 else "general"
+
+
+def legacy_topic_for_profile(profile, source_language, target_language):
+    """Only enable existing Russian rules for their supported pair."""
+    if (source_language, target_language) != ("en", "ru"):
+        return ""
+    return {
+        "music": "Музыка",
+        "it": "Программирование",
+        "business": "Реклама",
+        "video-games": "Видеомонтаж",
+    }.get(profile, "")
+
+
+# For new modes, keep only narrow multiword/unambiguous source triggers.
+# Legacy fast still uses its full historical correction and formality behavior.
+_STRICT_TERMS = frozenset(("source code", "pull request", "frame rate",
+                           "keyframe", "conversion rate", "ad spend"))
+
+
+def polish_course(source, text, topic, *, strict=False):
     if not topic:
         return text
     for term, wrong, fixed in _TERMS.get(topic, ()):
+        if strict and term not in _STRICT_TERMS:
+            continue
         if not re.search(r"\b(?:" + term + r")\b", source, re.I):
             continue
         if term == "leads?" and re.search(r"\bleads?\s+(to|you|us|them|the way)\b", source, re.I):
@@ -134,7 +217,7 @@ def polish_course(source, text, topic):
                 new = "клик" + old[5:] if old != "щелчок" else "клик"
             return new.capitalize() if m.group()[0].isupper() else new
         text = re.sub(r"\b(?:" + wrong + r")\b", replace, text, flags=re.I)
-    if re.search(r"\byou(?:r|rs|rself)?\b", source, re.I):
+    if not strict and re.search(r"\byou(?:r|rs|rself)?\b", source, re.I):
         for old, new in (("ты можешь", "вы можете"), ("ты хочешь", "вы хотите"),
                          ("ты должен", "вы должны"), ("ты делаешь", "вы делаете"),
                          ("ты видишь", "вы видите"), ("ты будешь", "вы будете"),
