@@ -1,0 +1,303 @@
+"""Package A RED: real VT5 reuse, strict opt-in, export gain and fragment recovery.
+
+No provider/network or owner runtime is used. Media checks require real FFmpeg.
+"""
+import array
+from contextlib import ExitStack, nullcontext
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import wave
+
+from videotranslator.config import normalize_audio_settings
+from videotranslator.media import final_video
+from videotranslator.pipeline import process, timeline_build, tts_prepare
+
+
+class NeutralMixerRoutingTests(unittest.TestCase):
+    def test_strict_version_opt_in_preserves_legacy(self):
+        self.assertNotIn("voice_artifact_version", normalize_audio_settings({}))
+        self.assertEqual(normalize_audio_settings({"voice_artifact_version": 1})["voice_artifact_version"], 1)
+        for marker in (True, False, None, "1", 1.0, 0, 2):
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                normalize_audio_settings({"voice_artifact_version": marker})
+
+    def test_legacy_and_neutral_facade_kwargs(self):
+        with patch.object(process, "assemble_final_video") as assemble:
+            process._assemble_with_mixer_settings({"voice_volume_pct": 150}, "ffmpeg")
+            self.assertEqual(assemble.call_args.kwargs, {})
+            process._assemble_with_mixer_settings(
+                {"voice_artifact_version": 1, "voice_volume_pct": 75, "duck_original": False}, "ffmpeg")
+            self.assertEqual(assemble.call_args.kwargs, {
+                "voice_artifact_version": 1, "voice_volume_pct": 75, "duck_original": False})
+            for marker in (True, None, 2):
+                assemble.reset_mock()
+                with self.subTest(marker=marker), self.assertRaises(ValueError):
+                    process._assemble_with_mixer_settings({"voice_artifact_version": marker}, "ffmpeg")
+                assemble.assert_not_called()
+
+    def test_master_dispatch_separate_paths_no_legacy_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            task = SimpleNamespace(temp_dir=directory, ffmpeg="ffmpeg", log=Mock(),
+                                   cancel=threading.Event(), audio_settings={"voice_artifact_version": 1})
+            method = timeline_build.TimelineBuildMixin._master_timeline_voice
+            with patch.object(timeline_build, "master_neutral_voice_audio", return_value="neutral.wav") as neutral, \
+                    patch.object(timeline_build, "master_voice_audio", return_value="legacy.wav") as legacy:
+                self.assertEqual(method(task, "mixed.wav", 2.0), "neutral.wav")
+                self.assertEqual(Path(neutral.call_args.args[2]).name, "final_voice_neutral_v1.wav")
+                legacy.assert_not_called()
+                neutral.side_effect = RuntimeError("no filter")
+                with self.assertRaisesRegex(RuntimeError, "no filter"):
+                    method(task, "mixed.wav", 2.0)
+                legacy.assert_not_called()
+                task.audio_settings = {}
+                self.assertEqual(method(task, "mixed.wav", 2.0), "legacy.wav")
+                self.assertEqual(Path(legacy.call_args.args[2]).name, "final_voice_master.wav")
+
+    def test_prepared_cache_both_lookups_ignore_only_mix_controls_in_v1(self):
+        def keys(settings):
+            cache = Mock()
+            cache.key_lock.side_effect = lambda _: nullcontext()
+            cache.restore.side_effect = [False, True]
+            task = SimpleNamespace(
+                target_info={"code": "ru"}, temp_dir="unused", audio_settings=settings,
+                hybrid_translation_settings={"local_piper_fallback": False},
+                _tts_allow_gtts_fallback=False, tts_cache=cache,
+                _increment_tts_stat=Mock(), generate_tts=Mock(return_value="edge_tts"))
+            path, provider = tts_prepare.TTSPrepareMixin._get_prepared_tts_audio(
+                task, "hello", "voice", 5, 0, "test")
+            # Positional order is text, voice, segment index, rate, tag.
+            self.assertEqual(provider, "edge_tts")
+            self.assertTrue(path.endswith(".wav"))
+            self.assertEqual(cache.make_key.call_count, 2)
+            result = [call.kwargs["extra"] for call in cache.make_key.call_args_list]
+            self.assertEqual(result[0], result[1])
+            return result
+        base = {"voice_artifact_version": 1, "voice_volume_pct": 50,
+                "duck_original": False, "future_unknown": "keep"}
+        changed = dict(base, voice_volume_pct=150, duck_original=True)
+        self.assertEqual(keys(base), keys(changed))
+        self.assertNotEqual(keys(base), keys(dict(changed, future_unknown="changed")))
+        legacy = {key: value for key, value in base.items() if key != "voice_artifact_version"}
+        self.assertNotEqual(keys(legacy), keys(dict(legacy, voice_volume_pct=150)))
+        self.assertNotEqual(keys(legacy), keys(base))
+
+    def test_pipeline_resume_after_mix_change_reuses_neutral_vt5(self):
+        import video_translator as vt
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            source, target = root / "source.mp4", root / "out.mp4"
+            source.write_bytes(b"synthetic source")
+            checkpoint = root / "translations.json"
+            for name, value in {
+                "videotranslator.tts.cache.get_tts_cache_dir": root / "cache",
+                "videotranslator.pipeline.process.get_translation_checkpoints_dir": root / "stages",
+                "videotranslator.pipeline.process.get_translation_glossary_path": root / "glossary.json",
+                "videotranslator.pipeline.process.is_cuda_available": False,
+                "videotranslator.pipeline.process.select_audio_stream": 1,
+                "videotranslator.pipeline.process.write_subtitle_files": {},
+                "videotranslator.pipeline.process.write_translation_report": None,
+                "videotranslator.pipeline.process.write_translated_text_file": None,
+            }.items():
+                stack.enter_context(patch(name, return_value=value))
+            model = SimpleNamespace(transcribe=lambda *a, **k: {
+                "language": "en", "text": "hello world",
+                "segments": [{"start": 0.0, "end": 2.0, "text": "hello world"}]})
+            mocks = {}
+            for name, value in {
+                "find_ffmpeg": "ffmpeg", "find_ffprobe": "ffprobe",
+                "get_media_duration": 2.0, "extract_audio_for_whisper": True,
+                "get_whisper_model": model, "translation_checkpoint_path": checkpoint,
+            }.items():
+                mocks[name] = stack.enter_context(patch.object(vt, name, return_value=value))
+            vt.save_translation_checkpoint(checkpoint, str(source), "en", "ru", [
+                {"start": 0.0, "end": 2.0, "source": "hello world", "translated": "Привет мир"}])
+            events = []
+            def translator():
+                t = vt.VideoTranslator(lambda _: None, cancel_event=threading.Event(),
+                                       problem_cb=lambda event, **details: events.append(event))
+                t._get_local_translation_manager = Mock(side_effect=AssertionError("unnecessary route probe"))
+                return t
+            first = translator()
+            def build(*args):
+                voice = Path(first.temp_dir) / "final_voice_neutral_v1.wav"
+                with wave.open(str(voice), "wb") as w:
+                    w.setparams((2, 4, 44100, 0, "NONE", "not compressed"))
+                    w.writeframes(bytes(2 * 44100 * 8))
+                return str(voice), [], 2.0
+            first.build_timeline = Mock(side_effect=build)
+            args = (str(source), str(target), "ru-RU-DmitryNeural", "small", True, 20)
+            settings = {"voice_artifact_version": 1, "voice_volume_pct": 50, "duck_original": False,
+                        "hybrid_local_first": True, "auto_install_argos_pairs": False}
+            with patch.object(vt, "assemble_final_video", side_effect=vt.CancelledError()) as initial:
+                self.assertFalse(first.process(*args, audio_settings=settings))
+                initial.assert_called_once()
+            first.build_timeline.assert_called_once()
+            second = translator()
+            second.build_timeline = Mock(side_effect=AssertionError("repeated TTS"))
+            def assemble(*args, **kwargs):
+                with wave.open(args[3], "rb") as w:
+                    self.assertEqual((w.getsampwidth(), w.getnchannels(), w.getframerate()), (4, 2, 44100))
+                self.assertEqual(kwargs["voice_artifact_version"], 1)
+                self.assertEqual(kwargs["voice_volume_pct"], 150)
+                self.assertIs(kwargs["duck_original"], True)
+                target.write_bytes(b"fixture publication")
+                return str(target)
+            with patch.object(vt, "assemble_final_video", side_effect=assemble):
+                self.assertTrue(second.process(*args, audio_settings=dict(settings, voice_volume_pct=150, duck_original=True)))
+            second.build_timeline.assert_not_called()
+            self.assertEqual(mocks["get_whisper_model"].call_count, 1)
+            self.assertEqual(mocks["extract_audio_for_whisper"].call_count, 1)
+            self.assertIn("voice_checkpoint_restored", events)
+
+    def test_invalid_export_marker_fails_before_probe(self):
+        with patch.object(final_video, "probe_media_timing") as probe:
+            for marker in (True, "1", 2):
+                with self.subTest(marker=marker), self.assertRaises(ValueError):
+                    final_video.assemble_final_video("ffmpeg", "ffprobe", "in", "voice", "out", ".",
+                                                     2.0, False, 0, voice_artifact_version=marker)
+            probe.assert_not_called()
+
+
+@unittest.skipUnless(os.environ.get("VT_RUN_MEDIA_TESTS") == "1", "native opt-in")
+class NeutralMixerMediaTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="vt-neutral-mix-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.ffmpeg, self.ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        self.assertTrue(self.ffmpeg and self.ffprobe)
+        self.source = self.root / "source.mp4"
+        self.ff("-f", "lavfi", "-i", "testsrc2=size=256x144:rate=25:duration=2.4",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.4",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "15", "-bf", "2",
+                "-threads", "1", "-c:a", "aac", "-t", "2.4", self.source)
+        self.encoders = [("fixture", ["-c:v", "libx264", "-preset", "veryfast",
+                                     "-crf", "20", "-pix_fmt", "yuv420p", "-threads", "1"])]
+
+    def ff(self, *args):
+        return subprocess.run([self.ffmpeg, "-v", "error", "-nostdin", "-y", *map(str, args)],
+                              check=True, capture_output=True, timeout=60).stdout
+
+    def voice(self, duration):
+        path = self.root / "neutral.wav"
+        # PCM32, storage scale 0.5. Expected output peak at 100% is 0.12.
+        data = array.array("i")
+        for i in range(round(44100 * duration)):
+            sample = round(0.06 * (2**31 - 1) * math.sin(2 * math.pi * 660 * i / 44100))
+            data.extend((sample, sample))
+        with wave.open(str(path), "wb") as w:
+            w.setparams((2, 4, 44100, 0, "NONE", "not compressed"))
+            w.writeframes(data.tobytes())
+        return path
+
+    def amplitudes(self, output, start, duration=0.16):
+        pcm = self.ff("-i", output, "-ss", str(start), "-t", str(duration),
+                      "-map", "0:a:0", "-ar", "44100", "-ac", "1", "-f", "f32le", "-")
+        samples = array.array("f", pcm)
+        self.assertGreaterEqual(len(samples), round(44100 * duration) - 32)
+        def amplitude(freq):
+            return 2 * abs(sum(s * complex(math.cos(2*math.pi*freq*i/44100),
+                                           math.sin(2*math.pi*freq*i/44100))
+                               for i, s in enumerate(samples))) / len(samples)
+        return amplitude(440), amplitude(660)
+
+    def render(self, name, voice, gain, *, pauses=None, keep=False, reencode=False, fragment=False):
+        output = self.root / (name + ".mp4")
+        events = []
+        real_run = final_video.run_subprocess
+        def controlled(cmd, **kwargs):
+            if reencode and Path(cmd[-1]).name == "final_build_copy.mp4":
+                return subprocess.CompletedProcess(cmd, 1, "", "forced copy rejection")
+            return real_run(cmd, **kwargs)
+        with patch.object(final_video, "run_subprocess", side_effect=controlled), \
+             patch.object(final_video, "final_video_encoder_attempts", return_value=self.encoders), \
+             patch.object(final_video, "HEAVY_PAUSE_SYNC_COUNT", 1 if fragment else 10000), \
+             patch("videotranslator.media.fragment_assembly.FRAGMENT_SECONDS", 1), \
+             patch("videotranslator.media.fragment_assembly.get_translation_checkpoints_dir",
+                   return_value=self.root / "checkpoints"):
+            final_video.assemble_final_video(
+                self.ffmpeg, self.ffprobe, str(self.source), str(voice), str(output), str(self.root),
+                2.4, keep, 50, pause_plan=pauses, final_dur=2.4 + sum(p["duration"] for p in (pauses or [])),
+                audio_stream_index=1, duck_original=False, voice_artifact_version=1,
+                voice_volume_pct=gain, diagnostic=lambda event, **details: events.append(event))
+        self.assertTrue(output.is_file())
+        streams = json.loads(subprocess.run([self.ffprobe, "-v", "error", "-show_streams", "-of", "json", str(output)],
+                             check=True, capture_output=True, timeout=30).stdout)["streams"]
+        expected = 2.4 + sum(p["duration"] for p in (pauses or []))
+        for kind in ("video", "audio"):
+            selected = next(s for s in streams if s["codec_type"] == kind)
+            self.assertAlmostEqual(float(selected["duration"]), expected, delta=0.07)
+        if fragment:
+            self.assertIn("fragment_path_selected", events)
+            self.assertNotIn("fragment_fallback", events)
+        return output, events
+
+    def test_ordinary_voice_gain_is_applied_once_copy_and_reencode(self):
+        voice = self.voice(2.4)
+        for reencode in (False, True):
+            for gain in (50, 100, 150):
+                with self.subTest(reencode=reencode, gain=gain):
+                    out, _ = self.render(f"ordinary-{reencode}-{gain}", voice, gain, reencode=reencode)
+                    bg, signal = self.amplitudes(out, 1.0)
+                    self.assertLess(bg, 0.008)
+                    self.assertAlmostEqual(signal, 0.12 * gain / 100, delta=0.015)
+
+    def test_ordinary_mix_preserves_background_and_gain_ratio(self):
+        voice = self.voice(2.4)
+        low, _ = self.render("low", voice, 50, keep=True)
+        high, _ = self.render("high", voice, 150, keep=True)
+        bg1, v1 = self.amplitudes(low, 1.0)
+        bg2, v2 = self.amplitudes(high, 1.0)
+        self.assertGreater(bg1, 0.025)
+        self.assertAlmostEqual(bg2 / bg1, 1.0, delta=0.12)
+        self.assertAlmostEqual(v2 / v1, 3.0, delta=0.25)
+
+    def test_pause_sync_and_fragment_have_same_gain_and_pause_silence(self):
+        pauses = [{"at": 0.4, "duration": 0.2}, {"at": 1.6, "duration": 0.2}]
+        voice = self.voice(2.8)
+        ordinary, _ = self.render("pause", voice, 100, pauses=pauses, keep=True)
+        fragments, first = self.render("fragment", voice, 100, pauses=pauses, keep=True, fragment=True)
+        repeated, second = self.render("fragment-repeat", voice, 100, pauses=pauses, keep=True, fragment=True)
+        self.assertIn("fragment_encoded", first)
+        self.assertIn("fragment_reused", second)
+        self.assertNotIn("fragment_encoded", second)
+        for start in (0.12, 0.42, 0.72, 1.82, 2.12):
+            with self.subTest(start=start):
+                a, b = self.amplitudes(ordinary, start)
+                c, d = self.amplitudes(fragments, start)
+                e, f = self.amplitudes(repeated, start)
+                self.assertAlmostEqual(c, a, delta=0.012)
+                self.assertAlmostEqual(d, b, delta=0.015)
+                self.assertAlmostEqual(e, c, delta=0.004)
+                self.assertAlmostEqual(f, d, delta=0.004)
+                self.assertGreater(b, 0.09)
+                if start in (0.42, 1.82):
+                    self.assertLess(a, 0.012)
+                else:
+                    self.assertGreater(a, 0.025)
+        changed, changed_events = self.render("fragment-gain", voice, 150, pauses=pauses, keep=True, fragment=True)
+        self.assertIn("fragment_encoded", changed_events)
+        self.assertNotIn("fragment_reused", changed_events)
+        self.assertAlmostEqual(self.amplitudes(changed, 0.72)[1] /
+                               self.amplitudes(fragments, 0.72)[1], 1.5, delta=0.15)
+
+    def test_wrong_pcm_format_cannot_publish_neutral_output(self):
+        path = self.root / "wrong.wav"
+        self.ff("-f", "lavfi", "-i", "sine=frequency=660:sample_rate=44100:duration=2.4",
+                "-ac", "2", "-c:a", "pcm_s16le", path)
+        with self.assertRaises(ValueError):
+            self.render("wrong", path, 100)
+        self.assertFalse((self.root / "wrong.mp4").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

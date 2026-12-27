@@ -45,6 +45,31 @@ jobs:
           $env:TMP = $env:RUNNER_TEMP
           python -m coverage run --branch --source=. -m unittest discover -s tests -v
 
+      - name: Install FFmpeg for mixer PR
+        if: always() && github.event_name == 'pull_request' && github.head_ref == 'feature/audio-mixer-preview'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or -not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:PATH = "$env:ChocolateyInstall\bin;$env:PATH"
+            "$env:ChocolateyInstall\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ffprobe -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run real neutral mixer media tests
+        if: always() && github.event_name == 'pull_request' && github.head_ref == 'feature/audio-mixer-preview'
+        shell: pwsh
+        env:
+          VT_RUN_MEDIA_TESTS: "1"
+        run: |
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
+          python -m unittest discover -s tests -p test_neutral_mixer_integration.py -v
+
       - name: Generate Cobertura report
         run: python -m coverage xml --include="video_translator.py,videotranslator/*"
 
