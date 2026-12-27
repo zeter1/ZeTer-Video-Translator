@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from functools import lru_cache
+import re
 import os
 import shutil
 import subprocess
@@ -59,6 +61,38 @@ def find_ffprobe(ffmpeg_path: str) -> str:
         "ffprobe не найден!\n"
         "Положите ffprobe.exe рядом с ffmpeg.exe или добавьте ffprobe в PATH."
     )
+
+
+@lru_cache(maxsize=16)
+def _filter_script_option(ffmpeg: str) -> str:
+    """Use the actual binary's help, not an assumed version or build vendor."""
+    result = subprocess.run(
+        [ffmpeg, "-hide_banner", "-h", "full"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace", timeout=15,
+        creationflags=no_console_creationflags(),
+    )
+    if result.returncode:
+        raise RuntimeError(f"FFmpeg help failed: exit {result.returncode}")
+    help_text = result.stdout or ""
+    # New FFmpeg removes the old option. Transitional versions document
+    # the slash syntax beside the deprecated legacy option.
+    if "-/filter_complex" in help_text:
+        return "-/filter_complex"
+    if re.search(r"(?m)^\s*-filter_complex_script(?:\s|$)", help_text):
+        return "-filter_complex_script"
+    return "-/filter_complex"
+
+
+def filter_script_args(ffmpeg: str, script) -> list[str]:
+    """Keep long filter graphs in files (Windows command-line length limit)."""
+    try:
+        option = _filter_script_option(os.fspath(ffmpeg))
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        # A failed help probe must not become a permanent cache entry.
+        # Let the real invocation report its own FFmpeg error.
+        option = "-/filter_complex"
+    return [option, os.fspath(script)]
 
 
 def format_subprocess_command(cmd: list, max_len: int = 4000) -> str:

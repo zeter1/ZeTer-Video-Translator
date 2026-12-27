@@ -887,12 +887,25 @@ class RuntimeModelManager:
             for pos, filename in enumerate(files, 1):
                 if progress_cb:
                     progress_cb(f"MarianMT: файл {pos}/{len(files)} — {filename}")
-                hf_hub_download(
-                    repo_id=item["model_repo"],
-                    revision=item["model_revision"],
-                    filename=filename,
-                    local_dir=str(path),
-                )
+                # The shared HTTPX client can be closed during a long model
+                # operation. Reset only on this precise failure, keep the same
+                # immutable revision and staging directory, and bound retries.
+                for attempt in range(1, 4):
+                    try:
+                        hf_hub_download(
+                            repo_id=item["model_repo"],
+                            revision=item["model_revision"],
+                            filename=filename,
+                            local_dir=str(path),
+                        )
+                        break
+                    except RuntimeError as exc:
+                        if "client has been closed" not in str(exc).lower() or attempt == 3:
+                            raise
+                        from huggingface_hub.utils import close_session
+                        close_session()
+                        if progress_cb:
+                            progress_cb(f"MarianMT: восстановление HTTP-сессии, попытка {attempt + 1}/3 — {filename}")
 
         self._transactional_directory_install(
             item, build, lambda path: self._validate_marian_directory(path)

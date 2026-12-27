@@ -1181,6 +1181,54 @@ class MarianInstallDiskUsageTests(unittest.TestCase):
             self.assertTrue((final_dir / "config.json").is_file())
             self.assertFalse(Path(staging_dir).exists())
 
+    def test_marian_closed_client_retries_same_file_and_revision(self):
+        calls = []
+        def fake_download(**kwargs):
+            calls.append(dict(kwargs))
+            if kwargs["filename"] == "model.safetensors" and sum(
+                    x["filename"] == "model.safetensors" for x in calls) == 1:
+                raise RuntimeError("Cannot send a request, as the client has been closed.")
+            target = Path(kwargs["local_dir"]) / kwargs["filename"]
+            target.write_bytes(b"{}" if target.suffix == ".json" else b"x")
+            return str(target)
+        fake_hf = types.ModuleType("huggingface_hub")
+        fake_hf.hf_hub_download = fake_download
+        utils = types.ModuleType("huggingface_hub.utils")
+        utils.close_session = mock.Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            manager = RuntimeModelManager(directory)
+            item = get_model("marian-en-ru")
+            with mock.patch("importlib.util.find_spec", return_value=object()), \
+                 mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf,
+                                               "huggingface_hub.utils": utils}):
+                manager._install_marian(item)
+            retries = [x for x in calls if x["filename"] == "model.safetensors"]
+            self.assertEqual(len(retries), 2)
+            self.assertEqual(retries[0], retries[1])
+            utils.close_session.assert_called_once_with()
+            self.assertTrue((manager._item_path(item) / "model.safetensors").is_file())
+
+    def test_marian_closed_client_retry_is_bounded_and_preserves_old_model(self):
+        fake_hf = types.ModuleType("huggingface_hub")
+        fake_hf.hf_hub_download = mock.Mock(side_effect=RuntimeError(
+            "Cannot send a request, as the client has been closed."))
+        utils = types.ModuleType("huggingface_hub.utils")
+        utils.close_session = mock.Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            manager = RuntimeModelManager(directory)
+            item = get_model("marian-en-ru")
+            old = manager._item_path(item)
+            old.mkdir(parents=True, exist_ok=True)
+            (old / "old-model.bin").write_bytes(b"working")
+            with mock.patch("importlib.util.find_spec", return_value=object()), \
+                 mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf,
+                                               "huggingface_hub.utils": utils}):
+                with self.assertRaisesRegex(RuntimeError, "client has been closed"):
+                    manager._install_marian(item)
+            self.assertEqual(fake_hf.hf_hub_download.call_count, 3)
+            self.assertEqual(utils.close_session.call_count, 2)
+            self.assertEqual((old / "old-model.bin").read_bytes(), b"working")
+
     def test_failed_marian_update_preserves_previous_working_directory(self):
         calls = []
 

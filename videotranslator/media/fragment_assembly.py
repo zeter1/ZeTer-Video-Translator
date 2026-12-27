@@ -9,6 +9,7 @@ import time
 
 from videotranslator.config import SAMPLE_RATE
 from videotranslator.core.paths import get_translation_checkpoints_dir
+from videotranslator.media.process import filter_script_args
 from videotranslator.media.fragment_render import (probe_index, render_command,
     validate_video, concat_manifest, _color)
 from videotranslator.recovery.fragment_plan import plan_cfr, slice_runs, UnsupportedTimeline
@@ -159,7 +160,7 @@ def build_fragmented_candidate(ffmpeg, ffprobe, source, master, temp_dir, output
         script=make_audio_filter_script_for_pauses(str(work),pauses,video_dur,final_dur,
                   keep_original,orig_vol_pct,audio_stream_index=audio_stream_index,duck_original=duck_original)
         execute([ffmpeg,"-v","error","-nostdin","-y","-i",source,"-i",master,
-                 "-filter_complex_script",script,"-map","[aout]","-vn","-c:a","aac",
+                 *filter_script_args(ffmpeg, script),"-map","[aout]","-vn","-c:a","aac",
                  "-b:a","192k","-ar",str(SAMPLE_RATE),"-ac","2","-t",f"{final_dur:.3f}",str(audio)])
         store._check()
         # Admission is rechecked using actual encoded bytes, not just estimates.

@@ -15,7 +15,7 @@ from videotranslator.core.cancel import CancelledError
 from videotranslator.recovery.completion import prepare_publication, file_proof
 from videotranslator.core.diagnostics import compact_exception
 from videotranslator.media.audio import build_original_voice_mix_tail, calc_final_encode_timeout, ffmpeg_has_filter, final_video_encoder_attempts
-from videotranslator.media.process import run_subprocess as _legacy_run_subprocess
+from videotranslator.media.process import filter_script_args, run_subprocess as _legacy_run_subprocess
 from videotranslator.sync.pause import make_filter_script_for_pauses, sanitize_pause_plan, pause_frame_counts
 
 
@@ -334,7 +334,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             candidate = build_path if os.path.exists(build_path) else output_path
             raise FinalVideoSaveError(candidate, exc) from exc
 
-    # Если есть вставленные паузы, собираем расширенное видео через filter_complex_script.
+    # Если есть вставленные паузы, собираем расширенное видео через файл filtergraph.
     # Это предотвращает длинную командную строку на Windows и гарантирует, что на выходе будет именно видео.
 # CODEX-PHASE FM1 PAUSE_SYNC_ENCODE — filter script + encoder fallback for extended timeline
 # CODEX-PHASE FM1A FILTER_BUILD — build extended video/audio filter script for stop-frame timeline
@@ -354,7 +354,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             ffmpeg, "-y",
             "-i", input_video,
             "-i", russian_audio,
-            "-filter_complex_script", filter_script,
+            *filter_script_args(ffmpeg, filter_script),
             "-map", "[vout]",
             "-map", "[aout]",
             "-map_metadata", "0",

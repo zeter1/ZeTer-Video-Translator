@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from fractions import Fraction
+from videotranslator.media.process import filter_script_args
 from videotranslator.recovery.fragment_plan import plan_cfr
 from videotranslator.sync.pause import make_filter_script_for_pauses, make_audio_filter_script_for_pauses
 
@@ -59,8 +60,8 @@ class FragmentPlanMediaTests(unittest.TestCase):
                             full=make_filter_script_for_pauses(d,pauses,float(dur),final,keep,30,audio_stream_index=2,duck_original=duck,video_fps=float(rate))
                             audio=make_audio_filter_script_for_pauses(d,pauses,float(dur),final,keep,30,audio_stream_index=2,duck_original=duck)
                             old,mixed=root/"baseline.mp4",root/"mixed.m4a"
-                            ff("-i",source,"-i",voice,"-filter_complex_script",full,"-map","[vout]","-map","[aout]",*enc,*aenc,"-t",str(final),old)
-                            ff("-i",source,"-i",voice,"-filter_complex_script",audio,"-map","[aout]","-vn",*aenc,"-t",str(final),mixed)
+                            ff("-i",source,"-i",voice,*filter_script_args(f, full),"-map","[vout]","-map","[aout]",*enc,*aenc,"-t",str(final),old)
+                            ff("-i",source,"-i",voice,*filter_script_args(f, audio),"-map","[aout]","-vn",*aenc,"-t",str(final),mixed)
                             self.assertEqual(pcm(old),pcm(mixed),"continuous PCM mismatch")
                             plan=plan_cfr(pauses,float(dur),final,rate,tb,pts,n)
                             expected=[src[r.source_start+j*r.step] for r in plan for j in range(r.count)]

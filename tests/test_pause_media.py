@@ -8,8 +8,39 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from videotranslator.sync.pause import make_filter_script_for_pauses
+from videotranslator.media.process import filter_script_args, _filter_script_option
+
+
+class FilterScriptCompatibilityTests(unittest.TestCase):
+    def tearDown(self):
+        _filter_script_option.cache_clear()
+
+    def test_ffmpeg_legacy_and_modern_help(self):
+        for help_text, expected in (
+            ("-filter_complex_script filename  read graph from file\n", "-filter_complex_script"),
+            ("-filter_complex_script filename  deprecated, use -/filter_complex instead\n", "-/filter_complex"),
+            ("-filter_complex graph  create a complex filtergraph\n", "-/filter_complex"),
+        ):
+            with self.subTest(expected=expected, help_text=help_text):
+                _filter_script_option.cache_clear()
+                with mock.patch("videotranslator.media.process.subprocess.run",
+                                return_value=subprocess.CompletedProcess([], 0, help_text)) as run:
+                    self.assertEqual(filter_script_args("ffmpeg", Path("graph with spaces.txt")),
+                                     [expected, str(Path("graph with spaces.txt"))])
+                    self.assertEqual(filter_script_args("ffmpeg", "other.txt"), [expected, "other.txt"])
+                    run.assert_called_once()
+
+    def test_probe_failure_is_not_cached(self):
+        _filter_script_option.cache_clear()
+        with mock.patch("videotranslator.media.process.subprocess.run",
+                        side_effect=[OSError("temporary failure"),
+                                     subprocess.CompletedProcess([], 0, "-filter_complex_script filename")]) as run:
+            self.assertEqual(filter_script_args("ffmpeg", "graph.txt")[0], "-/filter_complex")
+            self.assertEqual(filter_script_args("ffmpeg", "graph.txt")[0], "-filter_complex_script")
+            self.assertEqual(run.call_count, 2)
 
 
 @unittest.skipUnless(os.environ.get("VT_RUN_MEDIA_TESTS") == "1", "Opt-in FFmpeg test")
@@ -44,7 +75,7 @@ class PauseMediaTests(unittest.TestCase):
                 4.0, 5.0, True, 15, video_fps=25.0,
             )
             run([ffmpeg, "-v", "error", "-nostdin", "-i", str(source), "-i", str(voice),
-                 "-filter_complex_script", script, "-map", "[vout]", "-map", "[aout]",
+                 *filter_script_args(ffmpeg, script), "-map", "[vout]", "-map", "[aout]",
                  "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-t", "5", str(output)])
             streams = json.loads(run([ffprobe, "-v", "error", "-show_streams", "-of", "json",
                                       str(output)]).stdout)["streams"]

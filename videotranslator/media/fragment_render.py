@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import time
 
-from videotranslator.media.process import run_subprocess
+from videotranslator.media.process import filter_script_args, run_subprocess
 from videotranslator.core.cancel import CancelledError
 from videotranslator.recovery.fragment_plan import UnsupportedTimeline
 
@@ -266,7 +266,7 @@ def render_command(ffmpeg, source, output, script, index, runs, encoder_args):
     lines.append(f"[v]settb=1/{index.rate.numerator},setpts=N*{index.rate.denominator}[out]")
     cmd = [ffmpeg, "-v", "error", "-xerror", "-nostdin", "-y", "-filter_complex_threads", "1",
            "-copyts", "-ss", seek, "-noaccurate_seek", "-err_detect", "explode", "-i", str(source),
-           "-filter_complex_script", str(script), "-map", "[out]", "-an", *encoder_args,
+           *filter_script_args(ffmpeg, script), "-map", "[out]", "-an", *encoder_args,
            "-r", str(index.rate), "-fps_mode", "cfr", "-video_track_timescale",
            str(index.rate.numerator), "-movie_timescale", str(index.rate.numerator), "-frames:v", str(sum(r.count for r in runs)), str(output)]
     return cmd, ";".join(lines)

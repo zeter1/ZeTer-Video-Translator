@@ -151,14 +151,31 @@ def _run_packaged_self_test() -> int:
         else:
             os.environ["PATH"] = previous_path
 
+    # Mandatory release gate: use the actual packaged FFmpeg and production
+    # Pause Sync assembler on synthetic media, not just "-version".
+    pause_sync = False
+    pause_sync_evidence = {}
+    try:
+        from videotranslator.models.packaged_probe import run_pause_sync_probe
+        pause_sync_evidence = run_pause_sync_probe(
+            str(runtime_dir / "ffmpeg.exe"), str(runtime_dir / "ffprobe.exe"),
+        )
+        pause_sync = True
+    except Exception as exc:
+        import traceback
+        pause_sync_evidence = {"error": f"{type(exc).__name__}: {exc}",
+                               "traceback": traceback.format_exc()}
+
     report = {"model_download": model_download, "whisper_audio": whisper_audio,
+              "pause_sync": pause_sync, "pause_sync_evidence": pause_sync_evidence,
               "frozen": bool(getattr(sys, "frozen", False)),
               "modules": modules, "tools": media_tools}
     output = json.dumps(report, ensure_ascii=False, sort_keys=True)
     if os.environ.get("ZETER_SELF_TEST_REPORT"):
         Path(os.environ["ZETER_SELF_TEST_REPORT"]).write_text(output, encoding="utf-8")
     print(output)
-    return 0 if (model_download is True and whisper_audio is True and all(value is True for value in modules.values())
+    return 0 if (model_download is True and whisper_audio is True and pause_sync is True
+                 and all(value is True for value in modules.values())
                  and all(item["exists"] and item["returncode"] == 0
                          for item in media_tools.values())) else 1
 

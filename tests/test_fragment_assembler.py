@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from videotranslator.media.final_video import assemble_final_video
+from videotranslator.media.process import filter_script_args
 
 @unittest.skipUnless(os.environ.get("VT_RUN_MEDIA_TESTS")=="1","native opt-in")
 class NativeFragmentAssembler(unittest.TestCase):
@@ -202,7 +203,7 @@ class NativeFragmentAssembler(unittest.TestCase):
                             graph=root/"pause_sync_filter.txt" if full else audio_script
                             video_opts=["-map","[vout]","-t","4.813","-f","null",os.devnull] if full else []
                             opts=["-filter_complex_threads","1"] if single else []
-                            return array("h",ff(*opts,"-i",source,"-i",master,"-filter_complex_script",graph,
+                            return array("h",ff(*opts,"-i",source,"-i",master,*filter_script_args(f, graph),
                                 *video_opts,"-map","[aout]","-ac","2","-ar",str(SAMPLE_RATE),"-t","4.813","-f","s16le","-"))
                         x,y=raw_audio(True),raw_audio(False)
                         for j in range(3):

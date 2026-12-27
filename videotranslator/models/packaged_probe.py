@@ -99,3 +99,66 @@ def run_model_probe(root):
     for slug in ("dmitri", "denis", "irina", "ruslan"):
         check(f"piper-{slug}-ru", lambda slug=slug: synthesize(slug))
     return 0 if all(row["status"] == "PASS" for row in report["checks"].values()) else 1
+
+
+
+def run_pause_sync_probe(ffmpeg: str, ffprobe: str) -> dict:
+    """Real production MP4 assembly with the exact bundled FFmpeg pair."""
+    import math
+    import struct
+    import subprocess
+    import tempfile
+    from videotranslator.core.process_flags import no_console_creationflags
+    from videotranslator.media.final_video import assemble_final_video
+    from videotranslator.media.probe import probe_media_timing
+    from videotranslator.media.process import filter_script_args
+
+    def ff(*args):
+        return subprocess.run(
+            [ffmpeg, "-v", "error", "-nostdin", "-y", *map(str, args)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+            timeout=60, creationflags=no_console_creationflags(),
+        ).stdout
+
+    with tempfile.TemporaryDirectory(prefix="vt-pause-sync-") as directory:
+        root = Path(directory)
+        source = root / "исходное видео.mp4"
+        voice = root / "перевод.wav"
+        output = root / "готовый перевод.mp4"
+        ff("-f", "lavfi", "-i",
+           "color=red:s=160x90:r=25:d=1[r];color=blue:s=160x90:r=25:d=3[b];[r][b]concat=n=2:v=1:a=0",
+           "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+           "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-t", "4", source)
+        ff("-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=5", voice)
+        diagnostics = []
+        result = assemble_final_video(
+            ffmpeg, ffprobe, str(source), str(voice), str(output), directory,
+            4.0, False, 0, pause_plan=[{"at": 0.5, "duration": 1.0}],
+            final_dur=5.0, diagnostic=lambda event, **details: diagnostics.append(event),
+        )
+        if Path(result) != output or not output.is_file():
+            raise RuntimeError("Pause Sync did not publish the expected MP4")
+        timing = probe_media_timing(ffprobe, str(output))
+        for kind in ("video", "audio"):
+            duration = (timing.get(kind) or {}).get("duration")
+            if duration is None or abs(float(duration) - 5.0) > 0.12:
+                raise RuntimeError(f"Pause Sync {kind} duration mismatch: {duration}")
+        # A freeze at 0.5s shifts the red-to-blue transition from 1s to 2s.
+        for timestamp, channel in ((1.5, 0), (2.5, 2), (4.7, 2)):
+            pixels = ff("-i", output, "-ss", timestamp, "-frames:v", "1",
+                        "-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+            if len(pixels) != 3 or pixels[channel] < 180 or pixels[2 - channel] > 50:
+                raise RuntimeError(f"Pause Sync frame mismatch at {timestamp}: {list(pixels)}")
+        # Verify translated sound exists near the end, not just an AAC header.
+        pcm = ff("-i", output, "-ss", "4.5", "-t", "0.1", "-map", "0:a:0",
+                 "-ac", "1", "-ar", "16000", "-f", "s16le", "-")
+        samples = struct.unpack("<" + "h" * (len(pcm) // 2), pcm)
+        if len(samples) < 1500 or math.sqrt(sum(x * x for x in samples) / len(samples)) < 100:
+            raise RuntimeError("Pause Sync translated audio is missing at the end")
+        if "video_output_validation_passed" not in diagnostics:
+            raise RuntimeError("Production MP4 validation evidence is missing")
+        return {"filter_option": filter_script_args(ffmpeg, "graph.txt")[0],
+                "video_duration": timing["video"]["duration"],
+                "audio_duration": timing["audio"]["duration"],
+                "freeze_frames_verified": 3, "late_audio_verified": True}
