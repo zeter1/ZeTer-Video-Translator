@@ -609,6 +609,83 @@ class MixPreviewContractTests(unittest.TestCase):
         session.close()
         self.assertTrue(render_cancel.is_set())
 
+    def test_latest_only_worker_discards_cancelled_completion_and_pending_request(self):
+        import time
+        from videotranslator.media.mix_preview import MixPreviewSession, LatestOnlyPreviewWorker
+        with tempfile.TemporaryDirectory() as directory:
+            started = threading.Event()
+            allow_finish = threading.Event()
+            calls = []
+            active = 0
+            maximum = 0
+            lock = threading.Lock()
+
+            def render(ffmpeg, ffprobe, source, voice, output, folder, plan, *, mode, cancel_event):
+                nonlocal active, maximum
+                with lock:
+                    active += 1
+                    maximum = max(maximum, active)
+                    calls.append(mode)
+                try:
+                    if mode == "mix":
+                        started.set()
+                        if not allow_finish.wait(5):
+                            raise RuntimeError("fixture render wait timed out")
+                        self.assertTrue(cancel_event.is_set())
+                    # Deliberately simulate a native render that completes after cancellation.
+                    Path(output).write_bytes(mode.encode())
+                finally:
+                    with lock:
+                        active -= 1
+
+            session = MixPreviewSession("task-a", self.plan(),
+                        render_context=("ffmpeg", "ffprobe", "source", "voice", directory))
+            worker = LatestOnlyPreviewWorker(session, renderer=render)
+            try:
+                first = worker.request("task-a", "mix")
+                self.assertTrue(started.wait(5))
+                session.revise("task-a", voice_volume_pct=150)
+                second = worker.request("task-a", "voice")
+                third = worker.request("task-a", "original")
+                allow_finish.set()
+                deadline = time.monotonic() + 5
+                result = None
+                while result is None and time.monotonic() < deadline:
+                    result = worker.poll("task-a", third)
+                    if result is None:
+                        time.sleep(0.01)
+                self.assertIsNotNone(result)
+                self.assertIsNone(result.error)
+                self.assertEqual(Path(result.path).read_bytes(), b"original")
+                self.assertEqual(calls, ["mix", "original"])
+                self.assertEqual(maximum, 1)
+                self.assertIsNone(worker.poll("task-a", first))
+                self.assertIsNone(worker.poll("task-a", second))
+                self.assertEqual(list(worker.directory.glob("*.m4a")), [Path(result.path)])
+                with self.assertRaises(ValueError):
+                    worker.poll("task-b", third)
+                session.revise("task-a", original_volume_pct=10)
+                self.assertIsNone(worker.poll("task-a", third))
+            finally:
+                allow_finish.set()
+                session.close()
+                worker.close()
+            self.assertFalse(worker.directory.exists())
+
+    def test_audio_registration_rejects_replaced_artifact(self):
+        from videotranslator.ui.desktop.preview import Media, ORIGIN
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "preview.m4a"
+            path.write_bytes(b"fixture")
+            media = Media()
+            self.addCleanup(media.close)
+            media.begin_audio_task("task-a", directory)
+            key = media.register_audio("task-a", path)
+            path.write_bytes(b"replaced fixture")
+            self.assertIsNone(media.response(None, SimpleNamespace(Uri=ORIGIN + key)))
+            media.release_audio_task("task-a")
+            self.assertNotIn(key, media.by_id)
+
     def test_audio_handles_are_registered_revoked_and_task_scoped(self):
         from videotranslator.ui.desktop.preview import Media, ORIGIN
         with tempfile.TemporaryDirectory() as directory:
