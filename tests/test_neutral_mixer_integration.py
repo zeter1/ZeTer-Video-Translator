@@ -556,6 +556,38 @@ class NeutralMixerMediaTests(unittest.TestCase):
                 self.assertGreater(self.amplitudes(preview, 0.12)[0], 0.025)
                 self.assertGreater(self.amplitudes(preview, 0.92)[1], 0.3)
 
+    def test_preview_source_without_original_audio(self):
+        from videotranslator.media.mix_preview import render_audio_preview
+        from videotranslator.media.mix_plan import build_neutral_mix_plan
+        silent_source = self.root / "no-original.mp4"
+        self.ff("-i", self.source, "-map", "0:v:0", "-c:v", "copy", "-an", silent_source)
+        self.source = silent_source
+        voice = self.voice(2.4)
+        timing = final_video.probe_media_timing(
+            self.ffprobe, str(self.source), first_audio=True)
+        self.assertFalse(timing.get("audio"))
+        kwargs = dict(timing=timing, audio_stream_index=None,
+                      video_duration=2.4, final_duration=2.4, pauses=[],
+                      original_volume_pct=50, voice_volume_pct=100,
+                      requested_ducking=False, effective_ducking=False)
+        with self.assertRaises(ValueError):
+            build_neutral_mix_plan(self.source, voice, keep_original=True, **kwargs)
+        plan = build_neutral_mix_plan(self.source, voice, keep_original=False, **kwargs)
+        self.assertIsNone(plan.audio_stream_index)
+        preview = self.root / "no-original-preview.m4a"
+        render_audio_preview(self.ffmpeg, self.ffprobe, str(self.source), str(voice),
+                             str(preview), str(self.root), plan, mode="mix")
+        out, _ = self.render("no-original-export", voice, 100, stream=None,
+                             keep=False, accepted_mix_plan=plan)
+        for actual, expected in zip(self.amplitudes(preview, 1.0), self.amplitudes(out, 1.0)):
+            self.assertAlmostEqual(actual, expected, delta=0.012)
+        self.assertGreater(self.amplitudes(preview, 1.0)[1], 0.08)
+        solo = self.root / "no-original-solo.m4a"
+        render_audio_preview(self.ffmpeg, self.ffprobe, str(self.source), str(voice),
+                             str(solo), str(self.root), plan, mode="original")
+        for channel in self.stereo_samples(solo, 1.0, 0.16):
+            self.assertLess(max(map(abs, channel)), 0.002)
+
     def test_preview_monitor_modes_do_not_modify_plan_or_publish_cancelled_output(self):
         from videotranslator.media.mix_preview import render_audio_preview
         from videotranslator.media.mix_plan import build_neutral_mix_plan
