@@ -1,0 +1,69 @@
+name: Local TTS portable XTTS candidate
+on:
+  push:
+    branches: [feature/local-tts-engines]
+    paths:
+      - '.github/workflows/local-tts-portable-xtts.yml'
+      - 'tools/probe_portable_xtts.py'
+      - 'videotranslator/models/local_runtime.py'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: Recover original exact XTTS lock metadata
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh run download 52141753555 --repo zeter1/ZeTer-Video-Translator --name local-tts-runtime-lock-xtts --dir "$env:RUNNER_TEMP/xtts-original"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install pinned isolated build tools and relocate portable runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $original = Join-Path $env:RUNNER_TEMP 'xtts-original'
+          $evidence = Join-Path $env:RUNNER_TEMP 'xtts-portable-evidence'
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          git rev-parse HEAD | Set-Content -Encoding ascii (Join-Path $evidence 'checkout.txt')
+          python -m venv "$env:RUNNER_TEMP/xtts-tooling"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tool = Join-Path $env:RUNNER_TEMP 'xtts-tooling/Scripts/python.exe'
+          $lock = Join-Path $evidence 'build-tools-lock.txt'
+          @'
+          packaging==25.0 --hash=sha256:29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484
+          setuptools==80.9.0 --hash=sha256:062d34222ad13e0cc312a4c02d73f059e86a4acbfbdea8f8f76b28c99f306922
+          wheel==0.45.1 --hash=sha256:708e7481cc80179af0e556bbf0cc00b8444c7321e2700b8d8580231d13017248
+          '@ | Set-Content -Encoding ascii $lock
+          & $tool -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes --index-url https://pypi.org/simple -r $lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $tool -m unittest discover -s tests -p test_portable_xtts_probe.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $tool -m tools.probe_portable_xtts (Join-Path $original 'wheel-metadata.json') $evidence
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve metadata only, never runtime or model weights
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: local-tts-portable-xtts-evidence
+          path: |
+            ${{ runner.temp }}/xtts-portable-evidence/checkout.txt
+            ${{ runner.temp }}/xtts-portable-evidence/build-tools-lock.txt
+            ${{ runner.temp }}/xtts-portable-evidence/portable-wheel-metadata.json
+            ${{ runner.temp }}/xtts-portable-evidence/portable-requirements.txt
+            ${{ runner.temp }}/xtts-portable-evidence/portable-result.json
+          retention-days: 7
+          if-no-files-found: warn
