@@ -1,8 +1,7 @@
 name: Local TTS model acquisition evidence
 
-# Deliberate metadata-only evidence, not the normal PR regression path.
-# No other branch, artifact upload, releases, or executable model import.
-# Silero acquisition already completed in run 52127808360; do not repeat it.
+# Acquisition #3: Vocos metadata only. Do not repeat acquisition #1/#2.
+# CI #113: 557 tests, 513 passed, 44 skipped; no real inference.
 on:
   push:
     branches:
@@ -14,65 +13,60 @@ permissions:
   contents: read
 
 jobs:
-  companion-file-digests:
+  vocos-metadata:
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
-      - name: Hash exact small companion files at immutable revisions
+      - name: Verify pinned Vocos raw config and LFS identity
         shell: python
         run: |
           import hashlib
           import json
-          import urllib.parse
+          import re
           import urllib.request
 
-          sources = (
-              ("coqui/XTTS-v2", "6b5c4844e7dcd49d8c160fcd3c9a6e87de213fbe",
-               ("config.json", "vocab.json")),
-              ("hotstone228/F5-TTS-Russian", "4b9fcb51e68b0b7e96dbc8c9df3d80b4a835b914",
-               ("setting.json", "vocab.txt")),
-          )
-          limit = 8 * 1024 * 1024
+          repo = "charactr/vocos-mel-24khz"
+          revision = "0feb3fdd929bcd6649e0e7c5a688cf7dd012ef21"
+          expected = "97ec976ad1fd67a33ab2682d29c0ac7df85234fae875aefcc5fb215681a91b2a"
+          limit = 16 * 1024
 
-          class RestrictedRedirect(urllib.request.HTTPRedirectHandler):
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
-                  parts = urllib.parse.urlsplit(newurl)
-                  if (parts.scheme != "https" or parts.hostname != "huggingface.co"
-                          or parts.username or parts.password or parts.port not in (None, 443)):
-                      raise RuntimeError("Unexpected upstream redirect")
-                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+                  raise RuntimeError("Unexpected upstream redirect")
 
-          opener = urllib.request.build_opener(RestrictedRedirect())
-          for repo, revision, names in sources:
-              for name in names:
-                  url = f"https://huggingface.co/{repo}/raw/{revision}/{name}"
-                  req = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
-                  with opener.open(req, timeout=30) as response:
-                      if response.status != 200:
-                          raise RuntimeError("Upstream did not return a full file")
-                      if response.headers.get("Content-Encoding", "identity") != "identity":
-                          raise RuntimeError("Unexpected content encoding")
-                      final = response.geturl()
-                      if final != url:
-                          raise RuntimeError("Unexpected final source URL")
-                      length = response.headers.get("Content-Length")
-                      if length is not None and not 0 < int(length) <= limit:
-                          raise RuntimeError("Unexpected source length")
-                      payload = response.read(limit + 1)
-                      if not 0 < len(payload) <= limit:
-                          raise RuntimeError("Invalid source size")
-                      if length is not None and len(payload) != int(length):
-                          raise RuntimeError("Truncated source")
-                  decoded = payload.decode("utf-8-sig")
-                  if decoded.lstrip().startswith(("<", "version https://git-lfs.github.com/spec/")):
-                      raise RuntimeError("Not the actual companion file")
-                  if name.endswith(".json"):
-                      if not isinstance(json.loads(decoded), dict):
-                          raise RuntimeError("Unexpected JSON root")
-                  elif len(decoded.splitlines()) < 2:
-                      raise RuntimeError("Unexpected vocabulary format")
-                  print(json.dumps({"repo": repo, "revision": revision, "file": name,
-                                    "source": url, "final_url": final,
-                                    "sha256": hashlib.sha256(payload).hexdigest(),
-                                    "size_bytes": len(payload),
-                                    "provenance": "exact raw HTTPS bytes; observed, not vendor-signed"}))
+          opener = urllib.request.build_opener(NoRedirect())
+          def fetch(name):
+              url = f"https://huggingface.co/{repo}/raw/{revision}/{name}"
+              request = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+              with opener.open(request, timeout=30) as response:
+                  if response.status != 200 or response.geturl() != url:
+                      raise RuntimeError("Unexpected upstream response")
+                  if response.headers.get("Content-Encoding", "identity") != "identity":
+                      raise RuntimeError("Unexpected content encoding")
+                  length = response.headers.get("Content-Length")
+                  if length is not None and not 0 < int(length) <= limit:
+                      raise RuntimeError("Unexpected source length")
+                  data = response.read(limit + 1)
+                  if not 0 < len(data) <= limit:
+                      raise RuntimeError("Invalid source size")
+                  if length is not None and len(data) != int(length):
+                      raise RuntimeError("Truncated source")
+                  return url, data
+
+          url, config = fetch("config.yaml")
+          decoded = config.decode("utf-8")
+          sections = re.findall(r"^([a-zA-Z_][a-zA-Z_0-9]*):[ \t]*$", decoded, re.M)
+          if sorted(sections) != ["backbone", "feature_extractor", "head"]:
+              raise RuntimeError("Unexpected Vocos top-level config sections")
+          print(json.dumps({"file": "config.yaml", "source": url, "final_url": url,
+                            "revision": revision, "size_bytes": len(config),
+                            "sha256": hashlib.sha256(config).hexdigest(),
+                            "sections": sections, "provenance": "observed raw HTTPS bytes, not vendor-signed"}))
+          url, pointer = fetch("pytorch_model.bin")
+          match = re.fullmatch(r"version https://git-lfs.github.com/spec/v1\r?\noid sha256:([0-9a-f]{64})\r?\nsize ([1-9][0-9]*)\r?\n?", pointer.decode("ascii"))
+          if not match or match.group(1) != expected:
+              raise RuntimeError("Invalid or unexpected LFS pointer")
+          print(json.dumps({"file": "pytorch_model.bin", "source": url, "final_url": url,
+                            "revision": revision, "size_bytes": int(match.group(2)),
+                            "sha256": match.group(1), "pointer_bytes": len(pointer),
+                            "provenance": "immutable raw LFS pointer; weight bytes not downloaded"}))
