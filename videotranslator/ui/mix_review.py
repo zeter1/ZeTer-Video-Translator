@@ -149,7 +149,6 @@ class DesktopMixReview:
         self.revoke()
         self.desktop.media.release_audio_task(c.token)
         self.desktop.mix_review = None
-        self.desktop.post("mixDone", c.token)
         if reopen and c.active():
             try:
                 TkMixReview(c.app, c.session, c.done, c.result)
@@ -158,6 +157,7 @@ class DesktopMixReview:
                 c.result["error"] = exc
         c.result["plan"] = plan
         c.done.set()
+        self.desktop.post("mixDone", c.token)
 
 
 class WavePlayer:
