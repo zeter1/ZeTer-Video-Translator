@@ -48,11 +48,42 @@ def _valid_asr(result):
     return True
 
 
-def _check_audio(path, duration):
+_VOICE_ARTIFACT_VERSION_KEY = "voice_artifact_version"
+
+
+def _voice_artifact_version(settings):
+    """Missing marker is legacy; a present marker must be the exact v1 integer."""
+    if _VOICE_ARTIFACT_VERSION_KEY not in settings:
+        return None
+    version = settings[_VOICE_ARTIFACT_VERSION_KEY]
+    if type(version) is not int or version != 1:
+        raise ValueError("unsupported voice artifact version")
+    return version
+
+
+def build_audio_recovery_settings(voice, target, audio_settings, video_duration,
+                                  translated, *, neutral_version=None):
+    """Keep legacy key identity; neutral v1 excludes only post-master mix controls."""
+    settings = {"voice": voice, "target": target,
+                "audio_settings": audio_settings, "video_duration": video_duration,
+                "translated": translated}
+    if neutral_version is not None:
+        settings[_VOICE_ARTIFACT_VERSION_KEY] = neutral_version
+        _voice_artifact_version(settings)
+        settings["audio_settings"] = {
+            key: value for key, value in audio_settings.items()
+            if key not in ("voice_volume_pct", "duck_original")
+        }
+    return settings
+
+
+def _check_audio(path, duration, *, neutral_version=None):
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError("invalid timeline duration")
     with wave.open(str(path), "rb") as wav:
         frames, rate = wav.getnframes(), wav.getframerate()
+        if neutral_version == 1 and (wav.getsampwidth(), wav.getnchannels(), rate) != (4, 2, 44100):
+            raise ValueError("neutral voice v1 requires PCM32 stereo 44100 Hz")
         if rate <= 0 or frames <= 0 or abs(frames / rate - duration) > max(0.5, 2 / rate):
             raise ValueError("voice duration mismatch")
         if frames * wav.getsampwidth() * wav.getnchannels() > path.stat().st_size:
@@ -152,15 +183,18 @@ class StageRecovery:
         try:
             if not self._current():
                 return None
+            version = _voice_artifact_version(settings)
             audio, manifest = self._audio_paths(settings)
             data = read_json_file(manifest)
             payload = data["payload"]
+            if _voice_artifact_version(payload) != version:
+                return None
             duration = float(payload["duration"])
             if data["hash"] != _digest(payload) or not _valid_pauses(payload["pauses"], duration):
                 return None
             if not isinstance(payload["stats"], dict) or audio.stat().st_size != payload["size"]:
                 return None
-            _check_audio(audio, duration)
+            _check_audio(audio, duration, neutral_version=version)
             if self._hash(audio) != payload["sha256"]:
                 return None
             self._check_cancel()
@@ -174,15 +208,18 @@ class StageRecovery:
         self._check_cancel()
         if not self._current():
             return
+        version = _voice_artifact_version(settings)
         source = Path(source)
         duration = float(duration)
-        _check_audio(source, duration)
+        _check_audio(source, duration, neutral_version=version)
         if not _valid_pauses(pauses, duration):
             raise ValueError("invalid pause plan")
         audio, manifest = self._audio_paths(settings)
         # Include the temporary WAV and exact manifest metadata in the peak budget.
         metadata = {"duration": duration, "pauses": pauses, "stats": stats,
                     "size": source.stat().st_size, "sha256": "0" * 64}
+        if version is not None:
+            metadata[_VOICE_ARTIFACT_VERSION_KEY] = version
         envelope_size = len(json.dumps({"payload": metadata, "hash": "0" * 64},
                                        ensure_ascii=False, indent=2).encode("utf-8"))
         self._ensure_capacity(source.stat().st_size + envelope_size)
@@ -200,12 +237,14 @@ class StageRecovery:
                     target.write(block)
                 target.flush()
                 os.fsync(target.fileno())
-            _check_audio(tmp, duration)
+            _check_audio(tmp, duration, neutral_version=version)
             self._check_cancel()
             if not self._current():
                 return
             payload = {"duration": duration, "pauses": pauses, "stats": stats,
                        "size": tmp.stat().st_size, "sha256": digest.hexdigest()}
+            if version is not None:
+                payload[_VOICE_ARTIFACT_VERSION_KEY] = version
             envelope = {"payload": payload, "hash": _digest(payload)}
             os.replace(tmp, audio)
             atomic_write_json(manifest, envelope)
