@@ -95,3 +95,12 @@ class LocalTTSRequest:
         }
         encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+LOCAL_TTS_MODES = ("silero", "xtts", "f5")
+
+
+def require_local_pipeline_ready(mode) -> None:
+    """Block reserved local modes until verified synthesis is wired end to end."""
+    if mode in LOCAL_TTS_MODES:
+        raise LocalTTSError("RUNTIME_UNAVAILABLE", "Локальный движок пока недоступен. Выберите другой голос явно.")

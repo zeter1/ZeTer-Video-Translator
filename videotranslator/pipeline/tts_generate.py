@@ -11,6 +11,7 @@ from videotranslator.core.diagnostics import classify_exception, compact_excepti
 from videotranslator.config import NETWORK_CONNECT_TIMEOUT_SEC, NETWORK_READ_TIMEOUT_SEC
 from videotranslator.models.manager_v8 import RuntimeModelManager
 from videotranslator.tts.piper import PiperVoice
+from videotranslator.tts.local_contract import require_local_pipeline_ready
 from videotranslator.network.http import edge_tts_timeout_for_text, install_requests_default_timeout, progressive_retry_delay
 from videotranslator.sync.pause import normalize_tts_text
 
@@ -109,6 +110,7 @@ class TTSGenerateMixin:
     def generate_tts(self, text: str, path: str, voice: str, rate_pct: int = 0,
                      segment_index: int = 0, allow_gtts: bool | None = None) -> str | None:
         self._check_cancel()
+        require_local_pipeline_ready(getattr(self, "_voice_mode", "auto"))
         text = normalize_tts_text(text)
         if not text:
             return None

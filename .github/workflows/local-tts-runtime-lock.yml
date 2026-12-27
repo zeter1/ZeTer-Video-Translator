@@ -47,8 +47,8 @@ jobs:
           $evidence = Join-Path $root 'evidence'
           New-Item -ItemType Directory -Path $cpu,$wheels,$evidence | Out-Null
           git rev-parse HEAD | Out-File (Join-Path $evidence 'checkout.txt') -Encoding utf8
-          # Keep the runner's preinstalled tools unchanged. Build only the two
-          # explicitly reviewed source distributions; never allow arbitrary sdists.
+          # Keep the runner's preinstalled tools unchanged. Build only the
+          # explicitly pinned source distributions; never allow arbitrary sdists.
           python -m venv (Join-Path $root 'tooling')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $toolPython = Join-Path $root 'tooling/Scripts/python.exe'
@@ -82,6 +82,26 @@ jobs:
           if ($builtWheels.Count -ne 1) { throw 'Expected one explicit source-built wheel' }
           $builtHash = (Get-FileHash -Algorithm SHA256 $builtWheels[0]).Hash.ToLowerInvariant()
           "$builtHash  $([IO.Path]::GetFileName($builtWheels[0]))" | Add-Content -Encoding ascii (Join-Path $evidence 'source-build.txt')
+          # Hydra requires ANTLR 4.9.x, distributed as source on PyPI.
+          # Permit exactly this additional archive for F5; keep binary-only resolution.
+          if ($env:ENGINE_ID -eq 'f5') {
+            $antlrUrl = 'https://files.pythonhosted.org/packages/3e/38/7859ff46355f76f8d19459005ca000b6e7012f2f1ca597746cbcd1fbfe5e/antlr4-python3-runtime-4.9.3.tar.gz'
+            $antlrSha = 'f224469b4168294902bb1efa80a8bf7855f24c99aef99cbefc1bcd3cce77881b'
+            $antlrArchive = Join-Path $root 'antlr4-python3-runtime-4.9.3.tar.gz'
+            $antlrBuilt = Join-Path $root 'antlr-built'
+            New-Item -ItemType Directory -Path $antlrBuilt | Out-Null
+            curl.exe --fail --location --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 1048576 --output $antlrArchive $antlrUrl
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ((Get-FileHash -Algorithm SHA256 $antlrArchive).Hash.ToLowerInvariant() -ne $antlrSha) { throw 'ANTLR source archive hash mismatch' }
+            "$antlrSha  $antlrUrl" | Add-Content -Encoding ascii (Join-Path $evidence 'source-build.txt')
+            & $toolPython -m pip --isolated wheel --disable-pip-version-check --no-index --no-deps --no-build-isolation --wheel-dir $antlrBuilt $antlrArchive
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $antlrWheels = @(Get-ChildItem $antlrBuilt -Filter 'antlr4_python3_runtime-4.9.3-*.whl' | ForEach-Object FullName)
+            if ($antlrWheels.Count -ne 1) { throw 'Expected one pinned ANTLR wheel' }
+            $antlrWheelHash = (Get-FileHash -Algorithm SHA256 $antlrWheels[0]).Hash.ToLowerInvariant()
+            "$antlrWheelHash  $([IO.Path]::GetFileName($antlrWheels[0]))" | Add-Content -Encoding ascii (Join-Path $evidence 'source-build.txt')
+            $builtWheels += $antlrWheels
+          }
           # Explicit local wheel paths prevent PyPI from silently selecting another Torch build.
           & $toolPython -m pip --isolated download --disable-pip-version-check --no-cache-dir --only-binary=:all: --no-deps --index-url https://download.pytorch.org/whl/cpu --dest $cpu 'torch==2.11.0' 'torchaudio==2.11.0' 'torchvision==0.26.0'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

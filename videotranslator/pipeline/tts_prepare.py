@@ -9,6 +9,7 @@ from videotranslator.config import MAX_NATURAL_TEMPO, MIN_INSERTED_PAUSE, SAMPLE
 from videotranslator.config import voice_artifact_version
 from videotranslator.media.audio import get_audio_duration, polish_tts_audio, time_stretch_audio
 from videotranslator.sync.pause import edge_rate_from_speed
+from videotranslator.tts.local_contract import require_local_pipeline_ready
 
 class TTSPrepareMixin:
     """Focused behavior-preserving mixin extracted for AI-local navigation."""
@@ -16,6 +17,7 @@ class TTSPrepareMixin:
     def _get_prepared_tts_audio(self, text: str, voice: str, index: int,
                                 rate_pct: int, tag: str) -> tuple[str | None, str]:
         """Возвращает подготовленный WAV и фактического провайдера финального исходника."""
+        require_local_pipeline_ready(getattr(self, "_voice_mode", "auto"))
         target_code = self.target_info.get("code") or "target"
         prepared_path = os.path.join(self.temp_dir, f"seg_{index:05d}_{tag}.wav")
         prepared_settings = self.audio_settings

@@ -208,6 +208,8 @@ class ProcessMixin:
         try:
             self.target_info = dict(target_info or get_target_language(DEFAULT_TARGET_LANGUAGE))
             self.audio_settings = normalize_audio_settings(audio_settings)
+            from videotranslator.tts.local_contract import require_local_pipeline_ready
+            require_local_pipeline_ready(self.audio_settings.get("voice_mode", "auto"))
             automatic = self.audio_settings.get("auto_ru") is True and self.target_info.get("code") == "ru"
             if model_size == "auto":
                 from videotranslator.speech.whisper import automatic_whisper_model

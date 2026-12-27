@@ -268,7 +268,8 @@ def normalize_audio_settings(settings: dict | None = None) -> dict:
     if (data.get("translation_quality") != "smart"
             or data.get("translation_context_online_consent") is not True):
         data.pop("translation_context_online_consent", None)
-    if data.get("voice_mode") not in ("piper", "edge"):
+    from videotranslator.tts.local_contract import LOCAL_TTS_MODES
+    if data.get("voice_mode") not in ("piper", "edge", *LOCAL_TTS_MODES):
         data.pop("voice_mode", None)
     if not isinstance(data.get("pronunciation"), str) or not data["pronunciation"].strip():
         data.pop("pronunciation", None)
