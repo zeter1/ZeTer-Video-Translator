@@ -13,6 +13,7 @@ from videotranslator.core.cancel import CancelledError
 from videotranslator.recovery.completion import (publication_hook, checkpoint_cleanup_hook,
     make_receipt, matches_receipt)
 from videotranslator.recovery.stages import _identity, _digest
+from videotranslator.media.mix_preview import MixTaskSnapshot
 from pathlib import Path
 from videotranslator.media.process import find_ffmpeg as _legacy_find_ffmpeg, find_ffprobe as _legacy_find_ffprobe
 from videotranslator.media.video import output_has_video_and_audio as _legacy_output_has_video_and_audio
@@ -354,6 +355,13 @@ class UIBatchWorkerMixin:
                 token = publication_hook.set(record_publication)
                 cleanup_token = checkpoint_cleanup_hook.set(cleanups)
                 try:
+                    mix_kwargs = {}
+                    if (queue_owned and total == 1 and audio_settings.get("mix_preview") is True
+                            and type(audio_settings.get("voice_artifact_version")) is int
+                            and audio_settings["voice_artifact_version"] == 1
+                            and audio_settings.get("auto_ru") is not True):
+                        mix_kwargs = dict(mix_preview=self.review_mix,
+                            mix_preview_state=MixTaskSnapshot(task_id, idx, entry, save_state_safely))
                     file_ok = translator.process(
                         file_path,
                         output_path,
@@ -364,6 +372,7 @@ class UIBatchWorkerMixin:
                         target_info=target_info,
                         review_before_tts=review,
                         audio_settings=audio_settings,
+                        **mix_kwargs,
                     )
                     effective_output_path = str(getattr(translator, "completed_output_path", "") or output_path)
                     if file_ok:
