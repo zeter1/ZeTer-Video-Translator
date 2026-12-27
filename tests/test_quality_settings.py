@@ -27,7 +27,7 @@ class Value:
         return 0
 
 
-class Harness(UISettingsMixin, UIControlsMixin):
+class QualitySettingsHarness(UISettingsMixin, UIControlsMixin):
     def __init__(self, path, *, modern=True):
         self.config_file = path
         self._suspend_save = False
@@ -74,7 +74,7 @@ class QualitySettingsTests(unittest.TestCase):
         self.path = Path(temp.name) / "settings.json"
 
     def harness(self, **kwargs):
-        app = Harness(self.path, **kwargs)
+        app = QualitySettingsHarness(self.path, **kwargs)
         self.addCleanup(app.close)
         return app
 
