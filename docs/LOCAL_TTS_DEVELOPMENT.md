@@ -51,3 +51,25 @@ Next: run authorized opt-in real CPU smoke with pinned model, all five voices an
 - New internal `videotranslator/models/local_manifest.py`: immutable record, exact lookup and bounded staged-file verification. Unknown engines/versions fail closed; this is not yet a production installer or visible catalog entry. Smoke now uses the pinned catalog and verifies exact size/hash, never an arbitrary external manifest as trust anchor. Adapter still rehashes the exact private copy before deserialization. Installer and runtime wiring remain pending.
 - Isolated Linux Python 3.13 subset: manifest test import failed before implementation (RED); 4/4 after implementation and compileall passed. Local tested source blob 612261222eb5ae71bad37452af77e61b7d0734a3, test blob 29b1a84cc6f075f391c39cae707d13d6ce29d267. Synthetic bytes only; not a full checkout, no Windows or real inference. New commit requires its own CI.
 - Real smoke remains NOT RUN: explicit authorization for noncommercial testing and isolated Windows CPU with actual network control still required. Do not treat successful acquisition as license acceptance or inference. T1/T2 remain IN_PROGRESS, T3–T6 TODO; 0/6 closed.
+
+## Evidence update: CI #109/#112 and immutable companions
+
+- #109 run 52128668474, head 8b8aeb7cb8f007ae1f372197c89e57c26f000000: 551 total, 507 passed, 44 skipped (prior checkpoint evidence). #110/#111 cancelled, not RED/GREEN proof.
+- #112 run 52129530019, verify job 161192873335: checkout merge 1923bde1fb2c8a6924b16e4bdfb23fa569d9853a from head 2342f09d6894c7d9bff90ea5f679e14478c21130 and base e0b8f261decf5fb2b48f21db155cb83ff9195b25. SUCCESS: 554 total, 510 passed, 44 skipped. Three new segmentation/atomic-output tests passed. Package, publish and real-media steps skipped. No real Silero inference.
+- Acquisition #2 run 52129524128/job 161192818902: raw HTTPS companion evidence, no weights or inference; observed digests, not vendor-signed. Immutable revisions as below. XTTS config contains Infinity; do not hash reserialized JSON.
+
+| Model revision | File | Exact bytes | SHA-256 |
+|---|---|---:|---|
+| XTTS 6b5c4844e7dcd49d8c160fcd3c9a6e87de213fbe | model.pth (LFS) | 1863601630 | 6817f33ceb69480a4a665a91b61461f0aca6dd1397c0ba46ebffbe13c6f5fe80 |
+| XTTS same | speakers_xtts.pth (LFS) | 7754818 | 14aec53dbf98ca82d05783785eab4dd2490fe808e391c6c9cda313373afc8801 |
+| XTTS same | config.json | 4355 | 7187e9fb84193c2780769227ba07eeb1b74b474a52cd5f9d537964a566a8dc90 |
+| XTTS same | vocab.json | 335171 | df6f3454c184d2d01c5461ac82087da2eacff6aaafc9fdf65b8264550d5cb779 |
+| F5 4b9fcb51e68b0b7e96dbc8c9df3d80b4a835b914 | model_last.safetensors (LFS) | 1348435761 | f6cf6e0e8f7a5c0d1303710729fc44dbdea58e31c69a90d8aaa0f00c37e034c4 |
+| F5 same | setting.json | 565 | d27021bbb9d29d061e93559f32556e14243532c714703780ef5e661b4dd05d99 |
+| F5 same | vocab.txt | 13800 | 2a05f992e00af9b0bd3800a8d23e78d520dbd705284ed2eedb5f4bd29398fa3c |
+
+Sources: https://huggingface.co/coqui/XTTS-v2/tree/6b5c4844e7dcd49d8c160fcd3c9a6e87de213fbe and https://huggingface.co/hotstone228/F5-TTS-Russian/tree/4b9fcb51e68b0b7e96dbc8c9df3d80b4a835b914 . Candidate records only.
+
+- Vocos candidate: https://huggingface.co/charactr/vocos-mel-24khz/tree/0feb3fdd929bcd6649e0e7c5a688cf7dd012ef21 (MIT model card; pinned weight digest 97ec976ad1fd67a33ab2682d29c0ac7df85234fae875aefcc5fb215681a91b2a from previous evidence). Raw config inspected: 24 kHz, 100 mel bins, FFT 1024, hop 256, center padding; backbone dim 512, intermediate 1536, 8 layers; ISTFT head. Exact raw config digest/byte length and LFS pointer size still pending; raw weight pointer not accessible via web. Do not treat displayed rounded size or extracted config text as exact bytes.
+- Runtime plan: use the existing Windows Python 3.12/Torch environment for Silero only after actual smoke. Separate isolated Windows x64 Python 3.12 candidate worker environments for coqui-tts and f5-tts; resolve and hash-lock wheels including torch/torchaudio and any vocoder dependency, test CPU before CUDA; no global pip or dependency upgrade. Coqui documentation (https://coqui-tts.readthedocs.io/en/latest/models/xtts.html) documents local XttsConfig, Xtts.load_checkpoint(checkpoint_dir or explicit checkpoint/vocab paths, use_deepspeed=False), get_conditioning_latents and inference; validate exact chosen release before pinning. F5 candidate f5-tts 1.2.1 requires exact API confirmation; mutable upstream code uses local Vocos and can trigger ASR for empty reference text; require nonempty reference transcript, local vocoder path, no hidden downloads. Runtime locks and executable acceptance NOT RUN. Code license review and complete model/vocoder trust records still required. No installation-ready catalog entry.
+- Silero segmentation max 400 codepoints is conservative, not a measured model limit. New follow-up tests cover Unicode long token preservation and typed OOM at package deserialization; still no native hard cancel, real synthesis or worker isolation. T1/T2 IN_PROGRESS, T3–T6 TODO. No gates closed.

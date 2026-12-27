@@ -52,6 +52,14 @@ def _segments(text):
         yield text.strip()
 
 
+def _is_oom(exc, torch):
+    oom = getattr(torch, "OutOfMemoryError", None)
+    cuda_oom = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+    classes = tuple(cls for cls in (oom, cuda_oom) if isinstance(cls, type)
+                    and issubclass(cls, BaseException))
+    return isinstance(exc, (MemoryError,) + classes)
+
+
 def _to_pcm(values):
     if not isinstance(values, list) or not values or not all(
             isinstance(x, (int, float)) and math.isfinite(x) for x in values):
@@ -93,6 +101,7 @@ class SileroAdapter:
         if self._model is None:
             # Hash exactly the private copy passed to the executable package importer.
             package = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+            torch = None
             try:
                 digest = hashlib.sha256()
                 with self._path.open("rb") as source:
@@ -116,9 +125,10 @@ class SileroAdapter:
             except ImportError:
                 package.close()
                 raise LocalTTSError("RUNTIME_MISSING", "PyTorch недоступен") from None
-            except Exception:
+            except Exception as exc:
                 package.close()
-                raise LocalTTSError("MODEL_LOAD_FAILED", "Не удалось загрузить модель Silero") from None
+                code = "OUT_OF_MEMORY" if _is_oom(exc, torch) else "MODEL_LOAD_FAILED"
+                raise LocalTTSError(code, "Не удалось загрузить модель Silero") from None
         device = "cuda" if request.device == "cuda" else "cpu"
         if device == "cuda" and not self._torch.cuda.is_available():
             raise LocalTTSError("DEVICE_UNAVAILABLE", "CUDA недоступна")
@@ -163,8 +173,7 @@ class SileroAdapter:
             except OSError:
                 raise LocalTTSError("OUTPUT_FAILED", "Не удалось сохранить звук Silero") from None
             except Exception as exc:
-                oom = getattr(self._torch, "OutOfMemoryError", ())
-                code = "OUT_OF_MEMORY" if isinstance(exc, MemoryError) or isinstance(exc, oom) else "SYNTHESIS_FAILED"
+                code = "OUT_OF_MEMORY" if _is_oom(exc, self._torch) else "SYNTHESIS_FAILED"
                 raise LocalTTSError(code, "Не удалось синтезировать речь Silero") from None
             finally:
                 if temp is not None:
