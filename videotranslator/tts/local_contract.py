@@ -19,6 +19,11 @@ SILERO_VOICES = MappingProxyType({
 })
 
 
+QWEN_VOICES = ("vivian", "serena", "uncle_fu", "dylan", "eric", "ryan", "aiden", "ono_anna", "sohee")
+COMMERCIAL_TTS_MODES = ("qwen_custom", "qwen_base", "chatterbox")
+LOCAL_TTS_MODES = ("silero", "xtts", "f5", *COMMERCIAL_TTS_MODES)
+
+
 class LocalTTSError(RuntimeError):
     """Stable error code, with a message that must not contain reference audio/text."""
 
@@ -49,7 +54,7 @@ class LocalTTSRequest:
     def validate(self) -> None:
         if not isinstance(self.text, str) or not self.text.strip():
             raise LocalTTSError("EMPTY_TEXT", "Не задан текст для озвучивания")
-        if self.engine not in ("silero", "xtts", "f5") or self.language != "ru":
+        if self.engine not in LOCAL_TTS_MODES or self.language != "ru":
             raise LocalTTSError("UNSUPPORTED", "Неподдерживаемый движок или язык")
         if self.license_accepted is not True:
             raise LocalTTSError("LICENSE_REQUIRED", "Необходимо принять условия модели")
@@ -66,12 +71,17 @@ class LocalTTSRequest:
                 raise LocalTTSError("FORMAT", "Неподдерживаемая частота Silero")
             if self.reference_sha256 or self.reference_text or self.reference_authorized:
                 raise LocalTTSError("UNSUPPORTED", "Silero не принимает голосовой образец")
+        elif self.engine == "qwen_custom":
+            if self.voice not in QWEN_VOICES or self.sample_rate != 24000:
+                raise LocalTTSError("UNSUPPORTED", "Неизвестный голос или формат Qwen")
+            if self.reference_sha256 or self.reference_text or self.reference_authorized:
+                raise LocalTTSError("UNSUPPORTED", "Готовый голос Qwen не принимает образец")
         else:
             if self.voice != "reference" or self.sample_rate != 24000:
                 raise LocalTTSError("UNSUPPORTED", "Неподдерживаемый формат клонирования")
             if self.reference_authorized is not True or not _sha256(self.reference_sha256):
                 raise LocalTTSError("REFERENCE_REQUIRED", "Нужен образец и подтверждение прав на голос")
-            if self.engine == "f5" and (not isinstance(self.reference_text, str) or not self.reference_text.strip()):
+            if self.engine in ("f5", "qwen_base") and (not isinstance(self.reference_text, str) or not self.reference_text.strip()):
                 raise LocalTTSError("REFERENCE_TEXT_REQUIRED", "Укажите текст образца речи")
 
     @property
@@ -95,9 +105,6 @@ class LocalTTSRequest:
         }
         encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-LOCAL_TTS_MODES = ("silero", "xtts", "f5")
 
 
 def require_local_pipeline_ready(mode) -> None:

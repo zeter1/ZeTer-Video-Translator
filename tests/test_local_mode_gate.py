@@ -4,12 +4,12 @@ from unittest.mock import Mock
 from videotranslator.config import normalize_audio_settings
 from videotranslator.pipeline.tts_generate import TTSGenerateMixin
 from videotranslator.pipeline.tts_prepare import TTSPrepareMixin
-from videotranslator.tts.local_contract import LocalTTSError
+from videotranslator.tts.local_contract import LocalTTSError, LOCAL_TTS_MODES
 
 
 class LocalModeGateTests(unittest.TestCase):
     def test_explicit_mode_survives_normalization(self):
-        for mode in ('silero', 'xtts', 'f5'):
+        for mode in LOCAL_TTS_MODES:
             with self.subTest(mode=mode):
                 self.assertEqual(normalize_audio_settings({'voice_mode': mode})['voice_mode'], mode)
         for mode in ('piper', 'edge'):
@@ -18,7 +18,7 @@ class LocalModeGateTests(unittest.TestCase):
             self.assertNotIn('voice_mode', normalize_audio_settings({'voice_mode': mode}))
 
     def test_generation_rejects_pending_local_before_cache_or_network(self):
-        for mode in ('silero', 'xtts', 'f5'):
+        for mode in LOCAL_TTS_MODES:
             with self.subTest(mode=mode):
                 engine = Mock(_voice_mode=mode, target_info={'code': 'ru'}, _tts_allow_gtts_fallback=True)
                 engine.tts_cache.make_key.side_effect = AssertionError('legacy cache accessed')
@@ -31,7 +31,7 @@ class LocalModeGateTests(unittest.TestCase):
                 engine._check_cancel.assert_called_once()
 
     def test_prepared_cache_cannot_return_legacy_voice(self):
-        for mode in ('silero', 'xtts', 'f5'):
+        for mode in LOCAL_TTS_MODES:
             with self.subTest(mode=mode):
                 engine = Mock(_voice_mode=mode)
                 engine.target_info.get.side_effect = AssertionError('legacy prepared path accessed')
