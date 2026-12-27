@@ -86,6 +86,52 @@ def _quantize_pause_total_to_video_frames(pause_plan: list, fps: float | None) -
     return total_frames / frame_rate, total_frames
 
 
+def resolve_mix_ducking(ffmpeg, keep_original, orig_vol_pct, requested, log=None):
+    """Resolve the actual FFmpeg capability once per choice, with explicit-off parity."""
+    has_background = bool(keep_original and float(orig_vol_pct or 0) > 0)
+    available = None
+    if has_background and requested is not False:
+        available = bool(ffmpeg_has_filter(ffmpeg, "sidechaincompress", log=log))
+    return bool(has_background and requested is not False and available), available
+
+
+def resolve_preview_plan(ffmpeg, ffprobe, source, voice, *, video_dur, final_dur,
+                         pause_plan, keep_original, orig_vol_pct, voice_volume_pct,
+                         duck_original, audio_stream_index=None, log=None):
+    timing = probe_media_timing(ffprobe, source, log=log,
+                                audio_stream_index=audio_stream_index, first_audio=True)
+    effective, _ = resolve_mix_ducking(ffmpeg, keep_original, orig_vol_pct, duck_original, log)
+    return build_neutral_mix_plan(
+        source, voice, timing=timing, audio_stream_index=audio_stream_index,
+        video_duration=video_dur, final_duration=final_dur, pauses=pause_plan,
+        keep_original=keep_original, original_volume_pct=orig_vol_pct,
+        voice_volume_pct=voice_volume_pct, requested_ducking=duck_original,
+        effective_ducking=effective)
+
+
+def _assert_accepted_mix(plan, source, voice, timing, video_dur, final_dur, pauses,
+                         keep_original, orig_vol_pct, voice_volume_pct, requested, effective):
+    """Check that the accepted snapshot still describes the actual inputs; never rebuild it."""
+    if not isinstance(plan, NeutralMixPlan) or plan.voice_artifact_version != 1 or plan.graph_version != 1:
+        raise ValueError("invalid accepted mix plan")
+    plan.assert_current(source, voice)
+    audio = timing.get("audio") or {}
+    start = audio.get("start_time")
+    offset = None if start is None else float(start) - float(timing.get("format_start_time", 0.0))
+    fps = (timing.get("video") or {}).get("fps")
+    frozen_pauses = tuple((float(p["at"]), float(p["duration"]),
+                           tuple(int(x) for x in p.get("segments", ()))) for p in pauses)
+    if (plan.audio_stream_index != audio.get("index") or plan.audio_start != start
+            or plan.audio_offset != offset or plan.fps != fps
+            or plan.video_duration != float(video_dur) or plan.final_duration != float(final_dur)
+            or plan.pauses != frozen_pauses
+            or plan.pause_frames != (tuple(pause_frame_counts(pauses, fps)) if fps else ())
+            or plan.keep_original != keep_original or plan.original_volume_pct != orig_vol_pct
+            or plan.voice_volume_pct != voice_volume_pct or plan.requested_ducking != requested
+            or plan.effective_ducking != effective):
+        raise ValueError("accepted mix plan no longer matches export")
+
+
 _VOICE_VERSION_ABSENT = object()
 
 
@@ -96,7 +142,8 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                          cancel_event=None, diagnostic=None,
                          audio_stream_index: int | None = None,
                          duck_original: bool | None = None, *,
-                         voice_artifact_version=_VOICE_VERSION_ABSENT, voice_volume_pct: int = 100) -> str:
+                         voice_artifact_version=_VOICE_VERSION_ABSENT, voice_volume_pct: int = 100,
+                         accepted_mix_plan=None) -> str:
     """
     Финальная сборка только через ffmpeg.
     Важно: MoviePy write_videofile здесь не используется, поэтому не появляются
@@ -107,6 +154,8 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
     считает динамический лимит и не тратит ещё один час на заведомо медленный fallback.
     """
     neutral = voice_artifact_version is not _VOICE_VERSION_ABSENT
+    if accepted_mix_plan is not None and not neutral:
+        raise ValueError("accepted mix plan requires neutral audio")
     if neutral:
         validate_voice_artifact_version({"voice_artifact_version": voice_artifact_version})
     pause_plan = sanitize_pause_plan(pause_plan or [], video_dur)
@@ -177,10 +226,8 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
     # None preserves historical automatic ducking; False must not probe or use it.
     requested_ducking = duck_original
     has_background = bool(keep_original and float(orig_vol_pct or 0) > 0)
-    sidechain_available = None
-    if has_background and requested_ducking is not False:
-        sidechain_available = bool(ffmpeg_has_filter(ffmpeg, "sidechaincompress", log=log))
-    duck_original = bool(has_background and requested_ducking is not False and sidechain_available)
+    duck_original, sidechain_available = resolve_mix_ducking(
+        ffmpeg, keep_original, orig_vol_pct, requested_ducking, log)
     if not has_background:
         ducking_reason = "no_original_background"
     elif requested_ducking is False:
@@ -215,12 +262,18 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
 
     mix_plan = None
     if neutral:
-        mix_plan = build_neutral_mix_plan(
-            input_video, russian_audio, timing=source_timing,
-            audio_stream_index=audio_stream_index, video_duration=video_dur,
-            final_duration=final_dur, pauses=pause_plan, keep_original=keep_original,
-            original_volume_pct=orig_vol_pct, voice_volume_pct=voice_volume_pct,
-            requested_ducking=requested_ducking, effective_ducking=duck_original)
+        if accepted_mix_plan is not None:
+            _assert_accepted_mix(accepted_mix_plan, input_video, russian_audio, source_timing,
+                                 video_dur, final_dur, pause_plan, keep_original, orig_vol_pct,
+                                 voice_volume_pct, requested_ducking, duck_original)
+            mix_plan = accepted_mix_plan
+        else:
+            mix_plan = build_neutral_mix_plan(
+                input_video, russian_audio, timing=source_timing,
+                audio_stream_index=audio_stream_index, video_duration=video_dur,
+                final_duration=final_dur, pauses=pause_plan, keep_original=keep_original,
+                original_volume_pct=orig_vol_pct, voice_volume_pct=voice_volume_pct,
+                requested_ducking=requested_ducking, effective_ducking=duck_original)
         mix_plan.assert_current(input_video, russian_audio)
         audio_stream_index = mix_plan.audio_stream_index
         original_audio = f"[0:{audio_stream_index}]" if audio_stream_index is not None else "[0:a:0]"
