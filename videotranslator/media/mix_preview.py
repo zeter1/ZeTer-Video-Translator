@@ -215,6 +215,13 @@ def render_audio_preview(ffmpeg, ffprobe, source, voice, output, temp_dir, plan,
         plan.assert_current(source, voice)
         _check_cancel(cancel_event)
         os.replace(candidate, output)
+        # Cancellation may arrive during the atomic rename itself. This output is
+        # owned by the render ticket; never return it as a completed preview.
+        try:
+            _check_cancel(cancel_event)
+        except CancelledError:
+            output.unlink(missing_ok=True)
+            raise
         return str(output)
     finally:
         if os.path.exists(candidate):
@@ -251,7 +258,8 @@ class LatestOnlyPreviewWorker:
         self._active = None
         self._result = None
         self._closed = False
-        self._thread = threading.Thread(target=self._work, name="mix-preview", daemon=True)
+        self._cleanup_lock = threading.Lock()
+        self._thread = threading.Thread(target=self._work_and_cleanup, name="mix-preview", daemon=True)
         self._thread.start()
 
     def _discard_result(self):
@@ -286,6 +294,19 @@ class LatestOnlyPreviewWorker:
                     or not self.session.is_current(task_id, result.generation)):
                 return None
             return result
+
+    def _cleanup_directory(self):
+        with self._cleanup_lock:
+            if self.directory.exists():
+                shutil.rmtree(self.directory)
+
+    def _work_and_cleanup(self):
+        try:
+            self._work()
+        finally:
+            # Even a renderer that outlives close's bounded join owns its files
+            # until it actually exits. Never delete underneath a live renderer.
+            self._cleanup_directory()
 
     def _work(self):
         while True:
@@ -338,4 +359,4 @@ class LatestOnlyPreviewWorker:
         self._thread.join(timeout=45)
         if self._thread.is_alive():
             raise RuntimeError("preview worker did not stop; render directory preserved")
-        shutil.rmtree(self.directory)
+        self._cleanup_directory()
