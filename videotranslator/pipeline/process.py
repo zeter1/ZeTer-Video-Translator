@@ -27,6 +27,7 @@ from videotranslator.media.audio import calc_audio_work_timeout
 from videotranslator.media.probe import select_audio_stream
 from videotranslator.media.final_video import FinalVideoSaveError, resolve_preview_plan, resolve_mix_ducking
 from videotranslator.media.mix_preview import MixPreviewSession, should_review_mix
+from dataclasses import replace
 from videotranslator.media.process import find_ffmpeg as _legacy_find_ffmpeg, find_ffprobe as _legacy_find_ffprobe
 from videotranslator.media.video import assemble_final_video as _legacy_assemble_final_video, extract_audio_for_whisper as _legacy_extract_audio_for_whisper, get_media_duration as _legacy_get_media_duration
 from videotranslator.recovery.translation import load_translation_checkpoint, translation_checkpoint_path as _legacy_translation_checkpoint_path, translation_segment_key
@@ -188,7 +189,7 @@ class ProcessMixin:
     def process(self, input_path: str, output_path: str, voice: str, model_size: str,
                 keep_original: bool, orig_vol_pct: int, target_info: dict | None = None,
                 review_before_tts: bool = False, audio_settings: dict | None = None, *,
-                mix_preview=None) -> bool:
+                mix_preview=None, mix_preview_state=None) -> bool:
         video = None
         tts_clip = None
         final_audio = None
@@ -1235,6 +1236,18 @@ class ProcessMixin:
                     voice_volume_pct=self.audio_settings["voice_volume_pct"],
                     duck_original=self.audio_settings.get("duck_original"),
                     audio_stream_index=audio_stream_index, log=self.log)
+                proof = None
+                if mix_preview_state is not None:
+                    if stage_recovery is None:
+                        raise ValueError("durable mix acceptance requires a VT5 checkpoint")
+                    proof = stage_recovery.mix_audio_proof(audio_recovery_settings, tts_wav)
+                    restored = mix_preview_state.restore(plan, proof)
+                    if restored is not None:
+                        plan = replace(plan, **restored)
+                        plan = replace(plan, effective_ducking=resolve_mix_ducking(
+                            self.ffmpeg, plan.keep_original, plan.original_volume_pct,
+                            plan.requested_ducking, self.log)[0])
+                        self.log("   Восстановлены параметры микса; проверьте перед сборкой.")
                 session = MixPreviewSession(
                     secrets.token_hex(16), plan, cancel_event=self.cancel,
                     resolve_ducking=lambda candidate: resolve_mix_ducking(
@@ -1249,6 +1262,9 @@ class ProcessMixin:
                     if not session.accepted(session.task_id, accepted_mix_plan):
                         raise ValueError("preview returned an unaccepted plan")
                     accepted_mix_plan.assert_current(input_path, tts_wav)
+                    if mix_preview_state is not None:
+                        mix_preview_state.commit(accepted_mix_plan, proof)
+                    self._check_cancel()
                 finally:
                     session.close()
                 keep_original = accepted_mix_plan.keep_original
