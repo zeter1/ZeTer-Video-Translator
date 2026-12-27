@@ -69,6 +69,29 @@ class ContextQualityTests(unittest.TestCase):
         self.assertEqual(resolve_topic_profile("metronome and chords", "en", "general"), "general")
         self.assertEqual(legacy_topic_for_profile("music", "en", "ru"), "Музыка")
 
+    def test_context_online_consent_requires_literal_true_and_smart(self):
+        key = "translation_context_online_consent"
+        self.assertNotIn(key, normalize_audio_settings())
+        for mode in ("fast", "offline", "smart", "max", "bad"):
+            for value in (True, False, None, 1, "true", [], {}):
+                with self.subTest(mode=mode, value=value):
+                    settings = normalize_audio_settings({"translation_quality": mode, key: value})
+                    self.assertEqual(key in settings, mode == "smart" and value is True)
+                    self.assertEqual(normalize_audio_settings(settings), settings)
+
+    def test_smart_default_repair_does_not_send_accepted_neighbor(self):
+        h = Harness("smart")
+        h.manager.translate_many.side_effect = lambda texts, *a, **k: [
+            SimpleNamespace(text="Медведь со мной" if text == "Bear with me" else "Мы готовы.", engine="marian")
+            for text in texts]
+        rows = [(1, {"source": "Bear with me", "start": 0, "end": 2}),
+                (2, {"source": "We are ready.", "start": 2.1, "end": 4})]
+        h._translate_google_segment.return_value = "Потерпите немного"
+        results, failures = h.translate_records_batch(rows)
+        self.assertEqual(results, {1: "Потерпите немного", 2: "Мы готовы."})
+        self.assertFalse(failures)
+        self.assertEqual([c.args[0] for c in h._translate_google_segment.call_args_list], ["Bear with me"])
+
     def test_strict_profile_preserves_style_and_ambiguous_terms(self):
         self.assertEqual(polish_course("You can watch traffic.", "Ты можешь наблюдать транспорт.",
                                        "Реклама", strict=True), "Ты можешь наблюдать транспорт.")

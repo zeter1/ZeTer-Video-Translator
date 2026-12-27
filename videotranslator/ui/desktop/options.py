@@ -8,6 +8,7 @@ from tkinter import messagebox
 from videotranslator.config import (MODELS_MAP, SPEECH_SPEED_LIMITS, get_voice_options,
                                     get_language_labels, APP_DIAGNOSTIC_VERSION)
 from videotranslator.models.catalog import get_catalog
+from videotranslator.translation.context import TOPIC_PROFILES
 from videotranslator.tts.pronunciation import parse_pronunciation, russian_speech
 from videotranslator.sync.pause import normalize_tts_text
 from videotranslator.ui.voice_preview import _play
@@ -23,7 +24,11 @@ SPEEDS = [f"{v:.2f}" for v in SPEECH_SPEED_LIMITS]
 def read_form(a):
     prefs = {k:bool(getattr(a,v).get()) for k,v in SWITCHES.items()}
     prefs.update({k:int(float(getattr(a,v[0]).get())) for k,v in RANGES.items()})
-    return dict(prefs,translationQuality=a.var_translation_quality.get() if hasattr(a,"var_translation_quality") else "fast",
+    mode = a.var_translation_quality.get() if hasattr(a,"var_translation_quality") else "fast"
+    return dict(prefs,translationQuality=mode,
+                translationProfile=a.var_translation_profile.get() if hasattr(a,"var_translation_profile") else "auto",
+                contextOnlineConsent=(mode == "smart" and hasattr(a,"var_translation_context_online_consent")
+                                      and a.var_translation_context_online_consent.get() is True),
                 light=a.light_theme,notify=a.show_notifications,folder=a.var_output_dir.get(),
                 lang=a.combo_language.get(),quality=a.combo_model.get(),speed=a.combo_speed.get(),
                 edge=a.combo_voice.get(),local=a._preferred_piper_voice_id(),policy=getattr(a,"voice_mode","auto"),
@@ -82,6 +87,12 @@ def set_option(a, item):
         a.voice_mode=v
     elif k=="translationQuality" and v in ("offline","fast","smart","max"):
         a.var_translation_quality.set(v)
+    elif k=="translationProfile" and isinstance(v,str) and v in TOPIC_PROFILES and hasattr(a,"var_translation_profile"):
+        a.var_translation_profile.set(v)
+    elif k=="contextOnlineConsent" and type(v) is bool and hasattr(a,"var_translation_context_online_consent"):
+        if v and (not hasattr(a,"var_translation_quality") or a.var_translation_quality.get() != "smart"):
+            raise ValueError(k)
+        a.var_translation_context_online_consent.set(v)
     elif k=="quality" and v in MODELS_MAP:
         a.combo_model.set(v)
     elif k=="speed" and v in SPEEDS:

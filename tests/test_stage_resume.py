@@ -215,7 +215,11 @@ class PipelineResumeTests(unittest.TestCase):
             ('smart', 'auto', mixed, 'general', ''),
             ('fast', 'music', legacy_it, 'general', 'Программирование'),
         ]
-        for mode, requested, phrases, resolved, topic in cases:
+        cases = [(mode, requested, phrases, resolved, topic, None)
+                 for mode, requested, phrases, resolved, topic in cases]
+        cases += [('smart', None, neutral, 'general', '', consent)
+                  for consent in (True, False, "true", 1)]
+        for mode, requested, phrases, resolved, topic, consent in cases:
             with self.subTest(mode=mode, requested=requested, phrases=phrases), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                 root = Path(directory)
                 source, target = root / 'source.mp4', root / 'out.mp4'
@@ -260,6 +264,7 @@ class PipelineResumeTests(unittest.TestCase):
                     t = vt.VideoTranslator(logs.append, cancel_event=threading.Event(), problem_cb=on_problem)
                     t._get_local_translation_manager = Mock(return_value=Mock(has_local_route=Mock(return_value=False)))
                     t._sleep_or_cancel = Mock()
+                    t.translate_records_batch = Mock(wraps=t.translate_records_batch)
                     return t
                 def check_rows(rows, translations):
                     self.assertEqual([(r['start'], r['end'], r['source']) for r in rows],
@@ -272,6 +277,8 @@ class PipelineResumeTests(unittest.TestCase):
                             'auto_install_argos_pairs': False}
                 if requested is not None:
                     settings['translation_profile'] = requested
+                if consent is not None:
+                    settings['translation_context_online_consent'] = consent
                 first = make_translator()
                 first.build_timeline = Mock(side_effect=AssertionError('TTS before complete translation'))
                 def initial_online(payload, *args, **kwargs):
@@ -286,6 +293,10 @@ class PipelineResumeTests(unittest.TestCase):
                     self.assertFalse(first.process(*args, audio_settings=settings), '\n'.join(logs))
                     assemble.assert_not_called()
                 first.build_timeline.assert_not_called()
+                self.assertTrue(first.translate_records_batch.call_args_list)
+                self.assertEqual(
+                    [c.kwargs.get('context_window', False) for c in first.translate_records_batch.call_args_list],
+                    [mode == 'smart' and consent is True] * first.translate_records_batch.call_count)
                 self.assertEqual((first.translation_profile, first.course_topic), (resolved, topic))
                 subtitles.assert_not_called()
                 self.assertEqual(plans, [(2, 1, 1 if mode == 'fast' else 2)])
@@ -318,6 +329,8 @@ class PipelineResumeTests(unittest.TestCase):
                 self.assertEqual(plans[-1], (1, 2, 1))
                 self.assertEqual([c.args[0] for c in second._translate_google_segment.call_args_list], [raw[2]['text']])
                 second.build_timeline.assert_called_once()
+                self.assertEqual([c.kwargs.get('context_window', False) for c in second.translate_records_batch.call_args_list],
+                                 [mode == 'smart' and consent is True])
                 self.assertEqual((second.translation_profile, second.course_topic), (resolved, topic))
                 self.assertEqual(profiles, [] if mode == 'fast' else [(requested or 'auto', resolved)] * 2)
                 self.assertEqual(mocks['get_whisper_model'].call_count, 1)
@@ -347,7 +360,7 @@ class PipelineResumeTests(unittest.TestCase):
             for mode, profile in [('smart', 'music'), ('max', 'general'),
                                   ('offline', 'it'), ('smart', None), ('fast', 'music')]:
                 with self.subTest(mode=mode, profile=profile):
-                    chosen = {'translation_quality': mode}
+                    chosen = {'translation_quality': mode, 'translation_context_online_consent': True}
                     if profile is not None:
                         chosen['translation_profile'] = profile
                     form = SimpleNamespace(
@@ -360,16 +373,20 @@ class PipelineResumeTests(unittest.TestCase):
                     self.assertEqual(settings['audio'], runtime['audio_settings'])
                     self.assertEqual(settings['model'], 'auto')
                     self.assertEqual(settings['audio'].get('translation_quality'), None if mode == 'fast' else mode)
+                    self.assertEqual(settings['audio'].get('translation_context_online_consent'), True if mode == 'smart' else None)
                     self.assertEqual(settings['audio'].get('translation_profile'), None if mode == 'fast' else profile)
                     batch = create_batch_recovery_state([str(source)], str(root), settings)
                     task = create_translation_task(batch)
                     state['tasks'].append(task)
                     settings['audio']['translation_profile'] = 'education'
                     chosen['translation_profile'] = 'business'
+                    chosen['translation_context_online_consent'] = False
             path = root / 'queue.json'
             save_task_queue_state(state, path)
             restored = load_task_queue_state(path)
             self.assertEqual(len(restored['tasks']), 5)
+            self.assertEqual([normalize_audio_settings(task['batch_state']['settings']['audio']).get('translation_context_online_consent')
+                              for task in restored['tasks']], [True, None, None, True, None])
             self.assertEqual(
                 [(audio.get('translation_quality'), audio.get('translation_profile'))
                  for task in restored['tasks']

@@ -94,6 +94,8 @@ class UIModelsMixin:
 
         self.var_hybrid_local_first = tk.BooleanVar(value=True)
         self.var_translation_quality = tk.StringVar(value="fast")
+        self.var_translation_profile = tk.StringVar(value="auto")
+        self.var_translation_context_online_consent = tk.BooleanVar(value=False)
         self.var_auto_install_argos = tk.BooleanVar(value=True)
         self.var_local_piper_fallback = tk.BooleanVar(value=True)
         self.var_auto_update_local_ai = tk.BooleanVar(value=True)
@@ -104,6 +106,40 @@ class UIModelsMixin:
                                values=("offline", "fast", "smart", "max"), state="readonly")
         quality.pack(anchor="w")
         quality.bind("<<ComboboxSelected>>", lambda _event: self.save_settings())
+        profile_labels = {"auto": "Автоматически", "general": "Общая",
+                          "music": "Музыка", "it": "IT и технологии",
+                          "education": "Образование", "business": "Бизнес",
+                          "video-games": "Видеоигры"}
+        profile_row = ttk.Frame(options)
+        profile_row.pack(fill="x", pady=(3, 0))
+        ttk.Label(profile_row, text="Тематика:").pack(side="left")
+        profile_button = ttk.Menubutton(profile_row, text=profile_labels["auto"])
+        profile_menu = tk.Menu(profile_button, tearoff=False)
+        profile_button.configure(menu=profile_menu)
+        profile_button.pack(side="left", padx=6)
+        def select_profile(profile):
+            self.var_translation_profile.set(profile)
+            self.save_settings()
+        for profile, label in profile_labels.items():
+            profile_menu.add_command(label=label, command=lambda p=profile: select_profile(p))
+        self.var_translation_profile.trace_add("write", lambda *_: profile_button.configure(
+            text=profile_labels.get(self.var_translation_profile.get(), profile_labels["auto"])))
+        consent = ttk.Checkbutton(options,
+            text="Smart: разрешить отправку соседних реплик в Google",
+            variable=self.var_translation_context_online_consent, command=self.save_settings)
+        consent.pack(anchor="w")
+        def update_quality_controls(*_):
+            mode = self.var_translation_quality.get()
+            profile_button.configure(state="disabled" if mode == "fast" else "normal")
+            consent.configure(state="normal" if mode == "smart" else "disabled")
+            if mode != "smart":
+                self.var_translation_context_online_consent.set(False)
+        self.var_translation_quality.trace_add("write", update_quality_controls)
+        update_quality_controls()
+        ttk.Label(options, text="Fast сохраняет прежний перевод. Auto: для языков кроме английского — общая тема. "
+                  "Без согласия Smart отправляет только нужные для исправления реплики. "
+                  "Offline запрещает сетевой перевод текста, но не обязательно сеть для распознавания/озвучки.",
+                  wraplength=720).pack(anchor="w")
         ttk.Checkbutton(
             options,
             text="Локальный перевод — основной; Google только чинит проблемные сегменты",

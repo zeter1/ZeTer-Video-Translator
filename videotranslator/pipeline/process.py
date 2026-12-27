@@ -199,6 +199,8 @@ class ProcessMixin:
             if automatic:
                 review_before_tts = False
             translation_quality = self.audio_settings.get("translation_quality", "fast")
+            context_online_consent = (translation_quality == "smart"
+                                      and self.audio_settings.get("translation_context_online_consent") is True)
             self.hybrid_translation_settings = {
                 "quality_mode": translation_quality,
                 "local_first": translation_quality != "fast" or bool(self.audio_settings.get("hybrid_local_first", True)),
@@ -779,7 +781,7 @@ class ProcessMixin:
                     30 + int(processed / max(1, total_segments) * 22),
                     f"Перевод пачки {batch_no}/{len(batches)} (сегменты {first_index}-{last_index})...",
                 )
-                if translation_quality == "smart":
+                if context_online_consent:
                     results, batch_failures = self.translate_records_batch(batch, attempts=2, context_window=True)
                 else:
                     results, batch_failures = self.translate_records_batch(batch, attempts=2)
@@ -929,7 +931,7 @@ class ProcessMixin:
                         f"Повтор перевода пачки {retry_batch_no}/{len(retry_batches)} "
                         f"(сегменты {first_index}-{last_index})...",
                     )
-                    if translation_quality == "smart":
+                    if context_online_consent:
                         results, retry_failures = self.translate_records_batch(retry_batch, attempts=2, context_window=True)
                     else:
                         results, retry_failures = self.translate_records_batch(retry_batch, attempts=2)
