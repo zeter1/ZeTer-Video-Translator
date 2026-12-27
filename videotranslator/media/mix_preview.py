@@ -37,13 +37,14 @@ class _RenderCancellation:
 class MixPreviewSession:
     """Serialize revisions; accepted plan remains exactly the reviewed object."""
 
-    def __init__(self, task_id, plan, *, cancel_event=None, resolve_ducking=None):
+    def __init__(self, task_id, plan, *, cancel_event=None, resolve_ducking=None, render_context=None):
         if not task_id or not isinstance(plan, NeutralMixPlan):
             raise ValueError("invalid preview task or plan")
         self.task_id = task_id
         self._plan = plan
         self._parent_cancel = cancel_event
         self._resolve_ducking = resolve_ducking
+        self.render_context = render_context
         self._cancel = _RenderCancellation(cancel_event)
         self._lock = threading.RLock()
         self._generation = 0
