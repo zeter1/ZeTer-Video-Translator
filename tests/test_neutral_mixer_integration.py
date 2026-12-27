@@ -158,6 +158,87 @@ class NeutralMixerRoutingTests(unittest.TestCase):
             self.assertEqual(mocks["extract_audio_for_whisper"].call_count, 1)
             self.assertIn("voice_checkpoint_restored", events)
 
+    def test_pipeline_preview_cancel_then_accept_reuses_vt5_and_exact_plan(self):
+        import video_translator as vt
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            source, target = root / "source.mp4", root / "out.mp4"
+            source.write_bytes(b"synthetic source")
+            checkpoint = root / "translations.json"
+            for name, value in {
+                "videotranslator.tts.cache.get_tts_cache_dir": root / "cache",
+                "videotranslator.pipeline.process.get_translation_checkpoints_dir": root / "stages",
+                "videotranslator.pipeline.process.get_translation_glossary_path": root / "glossary.json",
+                "videotranslator.pipeline.process.is_cuda_available": False,
+                "videotranslator.pipeline.process.select_audio_stream": 1,
+                "videotranslator.pipeline.process.write_subtitle_files": {},
+                "videotranslator.pipeline.process.write_translation_report": None,
+                "videotranslator.pipeline.process.write_translated_text_file": None,
+            }.items():
+                stack.enter_context(patch(name, return_value=value))
+            model = SimpleNamespace(transcribe=lambda *a, **k: {
+                "language": "en", "text": "hello world",
+                "segments": [{"start": 0.0, "end": 2.0, "text": "hello world"}]})
+            mocks = {}
+            for name, value in {
+                "find_ffmpeg": "ffmpeg", "find_ffprobe": "ffprobe",
+                "get_media_duration": 2.0, "extract_audio_for_whisper": True,
+                "get_whisper_model": model, "translation_checkpoint_path": checkpoint,
+            }.items():
+                mocks[name] = stack.enter_context(patch.object(vt, name, return_value=value))
+            vt.save_translation_checkpoint(checkpoint, str(source), "en", "ru", [
+                {"start": 0.0, "end": 2.0, "source": "hello world", "translated": "Привет мир"}])
+            events = []
+            def translator():
+                t = vt.VideoTranslator(lambda _: None, cancel_event=threading.Event(),
+                                       problem_cb=lambda event, **details: events.append(event))
+                t._get_local_translation_manager = Mock(side_effect=AssertionError("unnecessary route probe"))
+                return t
+            first = translator()
+            def build(*args):
+                voice = Path(first.temp_dir) / "final_voice_neutral_v1.wav"
+                with wave.open(str(voice), "wb") as w:
+                    w.setparams((2, 4, 44100, 0, "NONE", "not compressed"))
+                    w.writeframes(bytes(2 * 44100 * 8))
+                return str(voice), [], 2.0
+            first.build_timeline = Mock(side_effect=build)
+            args = (str(source), str(target), "ru-RU-DmitryNeural", "small", True, 20)
+            settings = {"voice_artifact_version": 1, "voice_volume_pct": 50, "duck_original": False,
+                        "hybrid_local_first": True, "auto_install_argos_pairs": False}
+            timing = {"format_start_time": 0.0, "video": {"fps": 25.0, "duration": 2.0},
+                      "audio": {"index": 1, "start_time": 0.0, "duration": 2.0}}
+            stack.enter_context(patch.object(final_video, "probe_media_timing", return_value=timing))
+            stack.enter_context(patch.object(final_video, "ffmpeg_has_filter", return_value=True))
+            cancelled_review = Mock(return_value=None)
+            with patch.object(vt, "assemble_final_video") as initial:
+                self.assertFalse(first.process(*args, audio_settings=settings, mix_preview=cancelled_review))
+                cancelled_review.assert_called_once()
+                initial.assert_not_called()
+            first.build_timeline.assert_called_once()
+            second = translator()
+            second.build_timeline = Mock(side_effect=AssertionError("repeated TTS"))
+            accepted = []
+            def review(session):
+                session.revise(session.task_id, voice_volume_pct=150, original_volume_pct=60)
+                generation, _, _ = session.snapshot(session.task_id)
+                plan = session.accept(session.task_id, generation)
+                accepted.append(plan)
+                return plan
+            def assemble(*args, **kwargs):
+                self.assertEqual(len(accepted), 1)
+                self.assertIs(kwargs["accepted_mix_plan"], accepted[0])
+                self.assertEqual(accepted[0].voice_volume_pct, 150)
+                self.assertEqual(accepted[0].original_volume_pct, 60)
+                accepted[0].assert_current(args[2], args[3])
+                target.write_bytes(b"fixture publication")
+                return str(target)
+            with patch.object(vt, "assemble_final_video", side_effect=assemble):
+                self.assertTrue(second.process(*args, audio_settings=settings, mix_preview=review))
+            second.build_timeline.assert_not_called()
+            self.assertEqual(mocks["get_whisper_model"].call_count, 1)
+            self.assertEqual(mocks["extract_audio_for_whisper"].call_count, 1)
+            self.assertIn("voice_checkpoint_restored", events)
+
     def test_invalid_export_marker_fails_before_probe(self):
         with patch.object(final_video, "probe_media_timing") as probe:
             for marker in (True, "1", 2):
@@ -387,6 +468,177 @@ class NeutralMixerMediaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.render("wrong", path, 100)
         self.assertFalse((self.root / "wrong.mp4").exists())
+
+
+    def test_preview_mix_matches_actual_export_all_paths(self):
+        from videotranslator.media.mix_preview import render_audio_preview
+        from videotranslator.media.mix_plan import build_neutral_mix_plan
+        for pauses, fragment, reencode in (
+                ([], False, False), ([], False, True),
+                ([{"at": 0.4, "duration": 0.2}, {"at": 1.6, "duration": 0.2}], False, False),
+                ([{"at": 0.4, "duration": 0.2}, {"at": 1.6, "duration": 0.2}], True, False)):
+            with self.subTest(pauses=bool(pauses), fragment=fragment, reencode=reencode):
+                duration = 2.4 + sum(p["duration"] for p in pauses)
+                voice = self.voice(duration, peak=0.25, active=(0.8, 1.5))
+                timing = final_video.probe_media_timing(
+                    self.ffprobe, str(self.source), audio_stream_index=1, first_audio=True)
+                plan = build_neutral_mix_plan(
+                    self.source, voice, timing=timing, audio_stream_index=1,
+                    video_duration=2.4, final_duration=duration, pauses=pauses,
+                    keep_original=True, original_volume_pct=50, voice_volume_pct=120,
+                    requested_ducking=True, effective_ducking=True)
+                before = plan.contract()
+                preview = self.root / "preview.m4a"
+                render_audio_preview(self.ffmpeg, self.ffprobe, str(self.source), str(voice),
+                                     str(preview), str(self.root), plan, mode="mix")
+                out, _ = self.render(f"preview-export-{bool(pauses)}-{fragment}-{reencode}",
+                                     voice, 120, pauses=pauses, keep=True, duck=True,
+                                     fragment=fragment, reencode=reencode)
+                self.assertEqual(before, plan.contract())
+                stream = json.loads(subprocess.run(
+                    [self.ffprobe, "-v", "error", "-show_streams", "-of", "json", str(preview)],
+                    check=True, capture_output=True, timeout=30).stdout)["streams"]
+                self.assertEqual(len(stream), 1)
+                self.assertEqual(stream[0]["codec_type"], "audio")
+                self.assertEqual(stream[0]["channels"], 2)
+                self.assertAlmostEqual(float(stream[0]["duration"]), duration, delta=0.04)
+                # Seek inside the already rendered timeline, including the duck envelope
+                # and both inserted pauses. No independent fragment-start compressor.
+                for start in (0.12, 0.42, 0.92, 1.28, 1.82, 2.12):
+                    actual = self.amplitudes(preview, start)
+                    expected = self.amplitudes(out, start)
+                    for a, b in zip(actual, expected):
+                        self.assertAlmostEqual(a, b, delta=0.012)
+                self.assertGreater(self.amplitudes(preview, 0.12)[0], 0.025)
+                self.assertGreater(self.amplitudes(preview, 0.92)[1], 0.3)
+
+    def test_preview_monitor_modes_do_not_modify_plan_or_publish_cancelled_output(self):
+        from videotranslator.media.mix_preview import render_audio_preview
+        from videotranslator.media.mix_plan import build_neutral_mix_plan
+        from videotranslator.core.cancel import CancelledError
+        voice = self.voice(2.4)
+        plan = build_neutral_mix_plan(
+            self.source, voice, timing=final_video.probe_media_timing(
+                self.ffprobe, str(self.source), audio_stream_index=1, first_audio=True),
+            audio_stream_index=1, video_duration=2.4, final_duration=2.4, pauses=[],
+            keep_original=True, original_volume_pct=50, voice_volume_pct=120,
+            requested_ducking=False, effective_ducking=False)
+        before = plan.contract()
+        for mode, wanted, unwanted in (("original", 0, 1), ("voice", 1, 0)):
+            with self.subTest(mode=mode):
+                output = self.root / f"{mode}.m4a"
+                render_audio_preview(self.ffmpeg, self.ffprobe, str(self.source), str(voice),
+                                     str(output), str(self.root), plan, mode=mode)
+                levels = self.amplitudes(output, 1.0)
+                self.assertGreater(levels[wanted], 0.025)
+                self.assertLess(levels[unwanted], 0.008)
+                self.assertEqual(plan.contract(), before)
+        cancelled = threading.Event()
+        cancelled.set()
+        output = self.root / "cancelled.m4a"
+        with self.assertRaises(CancelledError):
+            render_audio_preview(self.ffmpeg, self.ffprobe, str(self.source), str(voice),
+                                 str(output), str(self.root), plan, mode="mix",
+                                 cancel_event=cancelled)
+        self.assertFalse(output.exists())
+        # A changed master must not produce an apparently valid preview.
+        with voice.open("ab") as file:
+            file.write(b"changed")
+        with self.assertRaises(ValueError):
+            render_audio_preview(self.ffmpeg, self.ffprobe, str(self.source), str(voice),
+                                 str(output), str(self.root), plan, mode="mix")
+        self.assertFalse(output.exists())
+
+
+class MixPreviewContractTests(unittest.TestCase):
+    def plan(self):
+        from videotranslator.media.mix_plan import NeutralMixPlan
+        return NeutralMixPlan(
+            source_identity=("source", 1, 2), voice_identity=("voice", 3, 4),
+            audio_stream_index=1, audio_start=0.0, audio_offset=0.0,
+            video_duration=2.0, final_duration=2.0, pauses=(), fps=25.0,
+            pause_frames=(), keep_original=True, original_volume_pct=50,
+            voice_volume_pct=100, requested_ducking=False, effective_ducking=False)
+
+    def test_gate_is_explicit_and_never_implicit_for_auto(self):
+        from videotranslator.media.mix_preview import should_review_mix
+        callback = Mock()
+        self.assertFalse(should_review_mix({}, callback))
+        self.assertFalse(should_review_mix({"voice_artifact_version": 1}, None))
+        self.assertFalse(should_review_mix({"voice_artifact_version": 1, "auto_ru": True}, callback))
+        self.assertTrue(should_review_mix({"voice_artifact_version": 1}, callback))
+        callback.assert_not_called()
+
+    def test_generation_isolation_and_accepted_immutable_plan(self):
+        from videotranslator.media.mix_preview import MixPreviewSession
+        cancel = threading.Event()
+        original = self.plan()
+        session = MixPreviewSession("task-a", original, cancel_event=cancel)
+        self.addCleanup(session.close)
+        first, snapshot, previous_cancel = session.snapshot("task-a")
+        self.assertEqual(snapshot, original)
+        session.revise("task-a", voice_volume_pct=150, original_volume_pct=30)
+        current, revised, current_cancel = session.snapshot("task-a")
+        self.assertGreater(current, first)
+        self.assertTrue(previous_cancel.is_set())
+        self.assertFalse(current_cancel.is_set())
+        self.assertEqual(original.voice_volume_pct, 100)
+        self.assertEqual(revised.voice_volume_pct, 150)
+        self.assertEqual(revised.original_volume_pct, 30)
+        self.assertEqual(revised.source_identity, original.source_identity)
+        self.assertEqual(revised.voice_identity, original.voice_identity)
+        self.assertEqual(revised.pauses, original.pauses)
+        for task, generation in (("task-b", current), ("task-a", first)):
+            with self.subTest(task=task, generation=generation), self.assertRaises(ValueError):
+                session.accept(task, generation)
+        with self.assertRaises(ValueError):
+            session.revise("task-b", voice_volume_pct=50)
+        self.assertIs(session.accept("task-a", current), revised)
+        with self.assertRaises(ValueError):
+            session.revise("task-a", voice_volume_pct=50)
+
+    def test_cancelled_task_cannot_accept_or_publish(self):
+        from videotranslator.media.mix_preview import MixPreviewSession
+        cancel = threading.Event()
+        session = MixPreviewSession("task-a", self.plan(), cancel_event=cancel)
+        self.addCleanup(session.close)
+        generation, _, render_cancel = session.snapshot("task-a")
+        cancel.set()
+        with self.assertRaises(ValueError):
+            session.accept("task-a", generation)
+        session.close()
+        self.assertTrue(render_cancel.is_set())
+
+    def test_audio_handles_are_registered_revoked_and_task_scoped(self):
+        from videotranslator.ui.desktop.preview import Media, ORIGIN
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = root / "task"
+            task.mkdir()
+            inside, outside = task / "preview.m4a", root / "outside.m4a"
+            inside.write_bytes(b"fixture")
+            outside.write_bytes(b"fixture")
+            media = Media()
+            self.addCleanup(media.close)
+            media.begin_audio_task("task-a", task)
+            unregistered = media.identify(str(inside))
+            self.assertIsNone(media.response(None, SimpleNamespace(Uri=ORIGIN + unregistered)))
+            with self.assertRaises(ValueError):
+                media.register_audio("task-b", inside)
+            with self.assertRaises(ValueError):
+                media.register_audio("task-a", outside)
+            key = media.register_audio("task-a", inside)
+            self.assertTrue(key)
+            self.assertNotEqual(key, str(inside))
+            self.assertIn(key, media.by_id)
+            media.begin_audio_task("task-b", task)
+            self.assertIsNone(media.response(None, SimpleNamespace(Uri=ORIGIN + key)))
+            with self.assertRaises(ValueError):
+                media.register_audio("task-a", inside)
+            current = media.register_audio("task-b", inside)
+            self.assertNotEqual(current, key)
+            media.release_audio_task("task-b")
+            self.assertIsNone(media.response(None, SimpleNamespace(Uri=ORIGIN + current)))
 
 
 if __name__ == "__main__":
