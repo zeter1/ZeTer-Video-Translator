@@ -16,6 +16,18 @@ from videotranslator.models.catalog import get_catalog
 from videotranslator.models.manager_v8 import RuntimeModelManager
 
 
+def _bind_translation_quality_controls(app, profile_button, consent):
+    """Keep Tk and desktop mode changes on the same variable trace."""
+    def update_quality_controls(*_):
+        mode = app.var_translation_quality.get()
+        profile_button.configure(state="disabled" if mode == "fast" else "normal")
+        consent.configure(state="normal" if mode == "smart" else "disabled")
+        if mode != "smart":
+            app.var_translation_context_online_consent.set(False)
+    app.var_translation_quality.trace_add("write", update_quality_controls)
+    update_quality_controls()
+
+
 class UIModelsMixin:
     def _suggest_model(self, model_id, language=""):
         """Only catalog entries or a detected language code may be installed."""
@@ -128,14 +140,7 @@ class UIModelsMixin:
             text="Smart: разрешить отправку соседних реплик в Google",
             variable=self.var_translation_context_online_consent, command=self.save_settings)
         consent.pack(anchor="w")
-        def update_quality_controls(*_):
-            mode = self.var_translation_quality.get()
-            profile_button.configure(state="disabled" if mode == "fast" else "normal")
-            consent.configure(state="normal" if mode == "smart" else "disabled")
-            if mode != "smart":
-                self.var_translation_context_online_consent.set(False)
-        self.var_translation_quality.trace_add("write", update_quality_controls)
-        update_quality_controls()
+        _bind_translation_quality_controls(self, profile_button, consent)
         ttk.Label(options, text="Fast сохраняет прежний перевод. Auto: для языков кроме английского — общая тема. "
                   "Без согласия Smart отправляет только нужные для исправления реплики. "
                   "Offline запрещает сетевой перевод текста, но не обязательно сеть для распознавания/озвучки.",
