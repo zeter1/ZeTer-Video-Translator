@@ -356,7 +356,8 @@ class UIBatchWorkerMixin:
                 cleanup_token = checkpoint_cleanup_hook.set(cleanups)
                 try:
                     mix_kwargs = {}
-                    if (queue_owned and total == 1 and audio_settings.get("mix_preview") is True
+                    if (queue_owned and total == 1 and isinstance(audio_settings, dict)
+                            and audio_settings.get("mix_preview") is True
                             and type(audio_settings.get("voice_artifact_version")) is int
                             and audio_settings["voice_artifact_version"] == 1
                             and audio_settings.get("auto_ru") is not True):
