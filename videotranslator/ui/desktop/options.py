@@ -57,9 +57,9 @@ def set_option(a, item):
         getattr(a,var).set(v)
         if k in ("bg", "dub"):
             mark_custom(a)
-            if k == "bg":
+            if k == "bg" and hasattr(a, "lbl_vol"):
                 a.lbl_vol.config(text=f"Громкость оригинала: {v}%")
-            else:
+            elif k == "dub" and hasattr(a, "lbl_voice_vol"):
                 a.lbl_voice_vol.config(text=f"Громкость новой озвучки: {v}%")
     elif k in ("mixPreview", "mixDuck", "mixPreset"):
         set_mixer_option(a, k, v)
