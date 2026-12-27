@@ -893,6 +893,7 @@ class RuntimeModelManager:
                     progress_cb(f"MarianMT: файл {pos}/{len(files)} — {filename}")
                 hf_hub_download(
                     repo_id=item["model_repo"],
+                    revision=item["model_revision"],
                     filename=filename,
                     local_dir=str(path),
                 )

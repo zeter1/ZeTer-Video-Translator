@@ -25,6 +25,12 @@ if getattr(sys, "frozen", False):
         if getattr(sys, _stream) is None:
             setattr(sys, _stream, open(os.devnull, "w", encoding="utf-8"))
 
+# The app already translates ASR segments. Do not initialize Argos' legacy
+# Stanza pickle checkpoint for sentence splitting. This is process-local and
+# leaves torch's secure weights-only policy unchanged.
+if __name__ == "__main__" or getattr(sys, "frozen", False):
+    os.environ["ARGOS_CHUNK_TYPE"] = "NONE"
+
 if __name__ == "__main__" and "--model-self-test" in sys.argv[1:]:
     from videotranslator.models.packaged_probe import configure_probe_environment
     _model_probe_root = configure_probe_environment()
@@ -114,13 +120,45 @@ def _run_packaged_self_test() -> int:
     except Exception as exc:
         model_download = f"{type(exc).__name__}: {exc}"
 
-    report = {"model_download": model_download, "frozen": bool(getattr(sys, "frozen", False)),
+    # Reproduce the original clean-Windows FFmpeg lookup failure inside the
+    # actual frozen EXE. An isolated PATH must not prevent decoding.
+    whisper_audio = True
+    previous_path = os.environ.get("PATH")
+    try:
+        import struct
+        import tempfile
+        import wave
+        import numpy as np
+        from videotranslator.speech.whisper import _load_whisper_audio
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "аудио с пробелами.wav"
+            samples = [-32768, -16384, 0, 16384, 32767] * 3200
+            with wave.open(str(source), "wb") as stream:
+                stream.setnchannels(1)
+                stream.setsampwidth(2)
+                stream.setframerate(16000)
+                stream.writeframes(struct.pack("<" + "h" * len(samples), *samples))
+            os.environ["PATH"] = ""
+            decoded = _load_whisper_audio(str(source))
+            expected = np.asarray(samples, dtype=np.float32) / 32768.0
+            if decoded.dtype != np.float32 or not np.array_equal(decoded, expected):
+                raise RuntimeError("Whisper decoded PCM differs from source")
+    except Exception as exc:
+        whisper_audio = f"{type(exc).__name__}: {exc}"
+    finally:
+        if previous_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = previous_path
+
+    report = {"model_download": model_download, "whisper_audio": whisper_audio,
+              "frozen": bool(getattr(sys, "frozen", False)),
               "modules": modules, "tools": media_tools}
     output = json.dumps(report, ensure_ascii=False, sort_keys=True)
     if os.environ.get("ZETER_SELF_TEST_REPORT"):
         Path(os.environ["ZETER_SELF_TEST_REPORT"]).write_text(output, encoding="utf-8")
     print(output)
-    return 0 if (model_download is True and all(value is True for value in modules.values())
+    return 0 if (model_download is True and whisper_audio is True and all(value is True for value in modules.values())
                  and all(item["exists"] and item["returncode"] == 0
                          for item in media_tools.values())) else 1
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 import re
 import threading
@@ -302,8 +303,35 @@ WHISPER_CANCEL_CHUNK_SECONDS = 30.0
 
 
 def _load_whisper_audio(audio_path: str):
-    import whisper
-    return whisper.load_audio(audio_path)
+    """Match Whisper's mono 16 kHz PCM decoder without relying on system PATH."""
+    import numpy as np
+    from videotranslator.media.process import find_ffmpeg
+    from videotranslator.core.process_flags import no_console_creationflags
+
+    if not os.path.isfile(audio_path):
+        raise FileNotFoundError(f"Исходное аудио для Whisper не найдено: {audio_path}")
+    ffmpeg = os.path.abspath(find_ffmpeg())
+    cmd = [
+        ffmpeg, "-nostdin", "-threads", "0", "-i", os.fspath(audio_path),
+        "-f", "s16le", "-ac", "1", "-acodec", "pcm_s16le",
+        "-ar", str(WHISPER_SAMPLE_RATE), "-",
+    ]
+    try:
+        completed = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, check=True, timeout=600,
+            creationflags=no_console_creationflags(),
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"Не удалось запустить FFmpeg для Whisper: {ffmpeg}") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or b"").decode("utf-8", "replace")[-2000:]
+        raise RuntimeError(f"FFmpeg не смог декодировать аудио для Whisper (код {exc.returncode}): {detail}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Превышено время декодирования аудио для Whisper") from exc
+    if not completed.stdout or len(completed.stdout) % 2:
+        raise RuntimeError("FFmpeg вернул пустой или неполный PCM-поток для Whisper")
+    return np.frombuffer(completed.stdout, dtype="<i2").astype(np.float32) / 32768.0
 
 
 def looks_like_russian_text(text: str, *, min_cyrillic_letters: int = 6, min_ratio: float = 0.45) -> bool:
@@ -403,7 +431,10 @@ def transcribe_video(
     # Unit/compatibility callers often provide a synthetic path. Keep their old
     # one-call contract; production always has the extracted WAV on disk.
     if cancel_event is None or not os.path.isfile(audio_path):
-        result = call_transcribe(audio_path)
+        # A real path always uses our explicit decoder, including direct callers.
+        # Keep synthetic-path compatibility for existing mock-based callers.
+        audio = _load_whisper_audio(audio_path) if os.path.isfile(audio_path) else audio_path
+        result = call_transcribe(audio)
         check_cancel()
         return result, features(chunked=False)
 

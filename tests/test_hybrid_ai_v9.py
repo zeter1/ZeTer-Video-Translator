@@ -1171,12 +1171,13 @@ class MarianInstallDiskUsageTests(unittest.TestCase):
                 manager._install_marian(item)
 
             self.assertTrue(calls)
+            self.assertTrue(all(call.get("revision") == item["model_revision"] for call in calls))
             staging_dirs = {call.get("local_dir") for call in calls}
             self.assertEqual(len(staging_dirs), 1)
             staging_dir = next(iter(staging_dirs))
             self.assertNotEqual(staging_dir, str(final_dir))
             self.assertEqual(Path(staging_dir).parent, final_dir.parent)
-            self.assertTrue((final_dir / "pytorch_model.bin").is_file())
+            self.assertTrue((final_dir / "model.safetensors").is_file())
             self.assertTrue((final_dir / "config.json").is_file())
             self.assertFalse(Path(staging_dir).exists())
 
@@ -1188,7 +1189,7 @@ class MarianInstallDiskUsageTests(unittest.TestCase):
             local = Path(kwargs["local_dir"])
             local.mkdir(parents=True, exist_ok=True)
             target = local / kwargs["filename"]
-            if kwargs["filename"] == "pytorch_model.bin":
+            if kwargs["filename"] == "model.safetensors":
                 raise OSError("hub disconnected")
             target.write_bytes(b"{}" if kwargs["filename"].endswith(".json") else b"x")
             return str(target)

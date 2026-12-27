@@ -51,7 +51,9 @@ class MarianEngine:
         enable_sentencepiece_unicode_paths()
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
         self._tokenizer = AutoTokenizer.from_pretrained(str(self.model_path), local_files_only=True)
-        self._model = AutoModelForSeq2SeqLM.from_pretrained(str(self.model_path), local_files_only=True)
+        self._model = AutoModelForSeq2SeqLM.from_pretrained(
+            str(self.model_path), local_files_only=True, use_safetensors=True,
+        )
         try:
             self._model.eval()
         except Exception:

@@ -1,5 +1,8 @@
 """Offline guards for the CUDA FP16 NaN failure; no model or GPU is loaded."""
 
+import os
+import struct
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -74,6 +77,36 @@ class WhisperPrecisionRegressionTests(unittest.TestCase):
                         cancel_event=cancel, chunk_seconds=1.0,
                     )
         self.assertEqual(model.completed, 1)
+
+    def test_audio_decoder_uses_explicit_ffmpeg_and_normalizes_pcm(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as directory:
+            audio_path = Path(directory) / "аудио с пробелами.wav"
+            audio_path.write_bytes(b"fixture")
+            ffmpeg = str(Path(directory) / "bundle" / "ffmpeg.exe")
+            result = subprocess.CompletedProcess([], 0, struct.pack("<5h", -32768, -16384, 0, 16384, 32767), b"")
+            with mock.patch("videotranslator.media.process.find_ffmpeg", return_value=ffmpeg), \
+                 mock.patch.object(whisper_module.subprocess, "run", return_value=result) as run, \
+                 mock.patch.dict(os.environ, {"PATH": ""}):
+                decoded = whisper_module._load_whisper_audio(str(audio_path))
+            command = run.call_args.args[0]
+            self.assertEqual(command[0], os.path.abspath(ffmpeg))
+            self.assertIn(str(audio_path), command)
+            self.assertIn("16000", command)
+            self.assertTrue(run.call_args.kwargs["check"])
+            self.assertEqual(decoded.dtype, np.float32)
+            np.testing.assert_array_equal(decoded, np.array([-1, -.5, 0, .5, 32767/32768], dtype=np.float32))
+
+    def test_real_path_without_cancel_event_uses_explicit_decoder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audio.wav"
+            path.write_bytes(b"fixture")
+            with mock.patch.object(whisper_module, "_load_whisper_audio", return_value=[0.0]) as load:
+                model = self.HalfPrecisionBrokenModel()
+                result, features = whisper_module.transcribe_video(model, str(path), use_cuda=False)
+            load.assert_called_once_with(str(path))
+            self.assertEqual(result["text"], "first")
+            self.assertFalse(features["cancellable_chunks"])
 
     def test_unrelated_decoder_failure_is_not_hidden(self):
         class BrokenModel:

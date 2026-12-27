@@ -25,7 +25,7 @@ def configure_probe_environment():
         os.environ[name] = str(root / subdir)
     # Force CPU, test clean configuration, no existing user model can satisfy the gate.
     os.environ["ARGOS_DEVICE_TYPE"] = "cpu"
-    os.environ["ARGOS_CHUNK_TYPE"] = "DEFAULT"
+    os.environ["ARGOS_CHUNK_TYPE"] = "NONE"
     return root
 
 

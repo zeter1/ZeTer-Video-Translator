@@ -34,6 +34,7 @@ COLLECT_ALL = (
     "piper",
     "transformers",
     "sentencepiece",
+    "safetensors",
     "huggingface_hub",
 )
 

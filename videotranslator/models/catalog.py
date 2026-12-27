@@ -17,7 +17,7 @@ PIPER_VOICE_BASE = f"https://huggingface.co/rhasspy/piper-voices/resolve/{PIPER_
 # installer/integrity manager and runtime adapter import this tuple so their
 # definition of a complete model cannot silently drift apart.
 MARIAN_MODEL_FILES = (
-    "config.json", "generation_config.json", "pytorch_model.bin", "source.spm",
+    "config.json", "generation_config.json", "model.safetensors", "source.spm",
     "target.spm", "tokenizer_config.json", "vocab.json",
 )
 
@@ -54,6 +54,9 @@ MODELS = [
         "recommended": True,
         "license_note": "Apache-2.0 (модель Helsinki-NLP)",
         "model_repo": "Helsinki-NLP/opus-mt-en-ru",
+        # Verified SFconvertbot conversion commit in the upstream repository.
+        # Never deserialize the legacy pickle checkpoint in the application.
+        "model_revision": "cd80d4414addb42379be7c8a75c72940372fa6c2",
     },
     {
         "id": "piper-engine",
