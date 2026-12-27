@@ -88,6 +88,8 @@ class RuntimeModelManager:
         try:
             with self._process_store_lock():
                 self._recover_interrupted_transactions()
+                from videotranslator.models.local_packages import recover_interrupted
+                recover_interrupted(self)
         except RuntimeError:
             # Another running application owns the store right now. Its active
             # transaction remains authoritative; this instance must not interfere.

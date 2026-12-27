@@ -14,6 +14,51 @@ from videotranslator.tts.local_contract import LocalTTSError
 
 _VERSIONS = {'silero': 'v5_6_ru', 'xtts': 'v2.0.2',
              'f5': '4b9fcb51e68b0b7e96dbc8c9df3d80b4a835b914'}
+_CONSENT_FILE = '.license-consent.json'
+_CONSENT_LIMIT = 8192
+
+
+def _license_terms(item):
+    if item['engine'] == 'silero':
+        manifest = get_local_manifest('silero', item['source_revision'])
+        return [[manifest.license_id, manifest.license_url]]
+    if item['engine'] == 'xtts':
+        return [['CPML-1.0.0', 'https://huggingface.co/coqui/XTTS-v2/blob/6b5c4844e7dcd49d8c160fcd3c9a6e87de213fbe/LICENSE.txt']]
+    return [['CC-BY-NC-SA-4.0', 'https://huggingface.co/hotstone228/F5-TTS-Russian/tree/4b9fcb51e68b0b7e96dbc8c9df3d80b4a835b914'],
+            ['MIT', 'https://huggingface.co/charactr/vocos-mel-24khz/tree/0feb3fdd929bcd6649e0e7c5a688cf7dd012ef21']]
+
+
+def _consent_bytes(item):
+    # Deterministic receipt binds an explicit choice to this package identity and
+    # declared terms. It is local state, not signed proof of a user's legal rights.
+    return json.dumps({'schema': 1, 'accepted': True, 'engine': item['engine'],
+                       'version': item['source_revision'], 'package_sha256': item['sha256'],
+                       'terms': _license_terms(item)}, sort_keys=True,
+                      separators=(',', ':')).encode('utf-8')
+
+
+def _consent_valid(directory, item):
+    receipt = directory / _CONSENT_FILE
+    try:
+        if not _guard(receipt, stat.S_ISREG, missing=True):
+            return False
+        with receipt.open('rb') as stream:
+            return stream.read(_CONSENT_LIMIT + 1) == _consent_bytes(item)
+    except (OSError, LocalTTSError):
+        return False
+
+
+def _write_consent(staging, item):
+    part = staging / (_CONSENT_FILE + '.part')
+    part.unlink(missing_ok=True)
+    try:
+        with part.open('xb') as stream:
+            stream.write(_consent_bytes(item))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(part, staging / _CONSENT_FILE)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def package_records(engine, version):
@@ -51,7 +96,7 @@ def _paths(manager, item, records):
     for path in (manager.root, manager.root / 'local_tts', target.parent):
         _guard(path, stat.S_ISDIR, missing=True)
     paths = (target, manager._transaction_staging_path(item), manager._transaction_backup_path(item))
-    allowed = {r.name for r in records} | {r.name + '.part' for r in records} | {'.staging_manifest.json'}
+    allowed = {r.name for r in records} | {r.name + '.part' for r in records} | {'.staging_manifest.json', _CONSENT_FILE, _CONSENT_FILE + '.part'}
     for directory in paths:
         if _guard(directory, stat.S_ISDIR, missing=True):
             for path in directory.iterdir():
@@ -121,7 +166,39 @@ def _copy(record, staging, source_dir, cancelled, progress):
         part.unlink(missing_ok=True)
 
 
-def _status(target, records, cancelled):
+def _recover_one(manager, item, records):
+    target, _, backup = _paths(manager, item, records)
+    marker = target / '.staging_manifest.json'
+    if backup.exists():
+        if not target.exists():
+            if all(verify_model_file(backup / r.name, r) for r in records):
+                os.replace(backup, target)
+            else:
+                return
+        elif all(verify_model_file(target / r.name, r) for r in records) and _consent_valid(target, item):
+            shutil.rmtree(backup)
+        else:
+            # Keep both copies. Do not silently discard a possible last good copy.
+            return
+    if marker.exists() and all(verify_model_file(target / r.name, r) for r in records):
+        marker.unlink(missing_ok=True)
+
+
+def recover_interrupted(manager):
+    """Called under the existing manager lock; preserve ambiguous paths on startup."""
+    for engine, version in _VERSIONS.items():
+        parent = manager.root / 'local_tts' / engine
+        if not parent.exists() and not parent.is_symlink():
+            continue
+        try:
+            item, records = _item(engine, version)
+            _recover_one(manager, item, records)
+        except (OSError, LocalTTSError):
+            # Unsafe/locked paths remain untouched; explicit status exposes the error.
+            continue
+
+
+def _status(target, item, records, cancelled):
     _cancel(cancelled)
     if not target.is_dir():
         state = 'missing'
@@ -130,14 +207,16 @@ def _status(target, records, cancelled):
         _cancel(cancelled)
         state = 'verified' if valid else 'invalid'
     return {'model_files': state, 'runtime': 'unverified', 'ready': False,
-            'size_bytes': sum(r.size_bytes for r in records)}
+            'size_bytes': sum(r.size_bytes for r in records),
+            'license_accepted': state == 'verified' and _consent_valid(target, item),
+            'license_terms': _license_terms(item)}
 
 
 def status(manager, engine, version, *, cancelled=lambda: False):
     item, records = _item(engine, version)
     with manager._exclusive_model_operation():
         target, _, _ = _paths(manager, item, records)
-        return _status(target, records, cancelled)
+        return _status(target, item, records, cancelled)
 
 
 def prepare(manager, engine, version, *, source_dir=None, license_accepted=False,
@@ -158,24 +237,31 @@ def prepare(manager, engine, version, *, source_dir=None, license_accepted=False
     def build(staging):
         for record in records:
             _copy(record, staging, source_dir, cancelled, progress)
+        _cancel(cancelled)
+        _write_consent(staging, item)
 
     def validate(staging):
         if not all(verify_model_file(staging / r.name, r, cancelled=cancelled) for r in records):
             _cancel(cancelled)
             raise LocalTTSError('MODEL_INTEGRITY', 'Не удалось проверить подготовленные файлы модели')
+        if not _consent_valid(staging, item):
+            raise LocalTTSError('LICENSE_REQUIRED', 'Не удалось сохранить согласие на условия модели')
         _cancel(cancelled)
 
     try:
         with manager._exclusive_model_operation():
             target, staging, backup = _paths(manager, item, records)
             _cancel(cancelled)
+            _recover_one(manager, item, records)
+            if backup.exists():
+                raise LocalTTSError('MODEL_INTEGRITY', 'Сохранена предыдущая копия модели; требуется явное удаление или восстановление')
             if source_dir is not None and any(source_dir.resolve() == p.resolve() for p in (target, staging, backup)):
                 raise LocalTTSError('MODEL_INTEGRITY', 'Выберите внешнюю папку импорта')
             if shutil.disk_usage(manager.root).free < total + 1024 * 1024:
                 raise LocalTTSError('OUTPUT_FAILED', 'Недостаточно места для установки модели')
             manager._transactional_directory_install(item, build, validate)
             # Publication is the commit point; do not report cancellation after it.
-            return _status(target, records, lambda: False)
+            return _status(target, item, records, lambda: False)
     except OSError:
         raise LocalTTSError('OUTPUT_FAILED', 'Не удалось подготовить файлы модели') from None
 
