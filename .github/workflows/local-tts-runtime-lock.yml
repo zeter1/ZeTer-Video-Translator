@@ -47,16 +47,49 @@ jobs:
           $evidence = Join-Path $root 'evidence'
           New-Item -ItemType Directory -Path $cpu,$wheels,$evidence | Out-Null
           git rev-parse HEAD | Out-File (Join-Path $evidence 'checkout.txt') -Encoding utf8
-          python -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple 'packaging==25.0'
+          # Keep the runner's preinstalled tools unchanged. Build only the two
+          # explicitly reviewed source distributions; never allow arbitrary sdists.
+          python -m venv (Join-Path $root 'tooling')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $toolPython = Join-Path $root 'tooling/Scripts/python.exe'
+          $toolLock = Join-Path $evidence 'build-tools-lock.txt'
+          @'
+          packaging==25.0 --hash=sha256:29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484
+          setuptools==80.9.0 --hash=sha256:062d34222ad13e0cc312a4c02d73f059e86a4acbfbdea8f8f76b28c99f306922
+          wheel==0.45.1 --hash=sha256:708e7481cc80179af0e556bbf0cc00b8444c7321e2700b8d8580231d13017248
+          '@ | Set-Content -Encoding ascii $toolLock
+          & $toolPython -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes --index-url https://pypi.org/simple -r $toolLock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:ENGINE_ID -eq 'xtts') {
+            $sourceUrl = 'https://files.pythonhosted.org/packages/a2/55/8f8cab2afd404cf578136ef2cc5dfb50baa1761b68c9da1fb1e4eed343c9/docopt-0.6.2.tar.gz'
+            $sourceSha = '49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491'
+          } elseif ($env:ENGINE_ID -eq 'f5') {
+            $sourceUrl = 'https://files.pythonhosted.org/packages/42/c2/65f13aec253100e1916e9bd7965fe17bde796ebabeb1265f45191ab4ddc0/transformers-stream-generator-0.0.5.tar.gz'
+            $sourceSha = '271deace0abf9c0f83b36db472c8ba61fdc7b04d1bf89d845644acac2795ed57'
+          } else { throw 'Unknown source build engine' }
+          $archive = Join-Path $root ($sourceUrl.Split('/')[-1])
+          $built = Join-Path $root 'built'
+          New-Item -ItemType Directory -Path $built | Out-Null
+          curl.exe --fail --location --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 1048576 --output $archive $sourceUrl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant() -ne $sourceSha) { throw 'Source archive hash mismatch' }
+          "$sourceSha  $sourceUrl" | Set-Content -Encoding ascii (Join-Path $evidence 'source-build.txt')
+          # A pinned source build executes package build code on this disposable CI runner.
+          # No credentials are persisted, no build dependencies are fetched by pip.
+          & $toolPython -m pip --isolated wheel --disable-pip-version-check --no-index --no-deps --no-build-isolation --wheel-dir $built $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $builtWheels = @(Get-ChildItem $built -Filter '*.whl' | ForEach-Object FullName)
+          if ($builtWheels.Count -ne 1) { throw 'Expected one explicit source-built wheel' }
+          $builtHash = (Get-FileHash -Algorithm SHA256 $builtWheels[0]).Hash.ToLowerInvariant()
+          "$builtHash  $([IO.Path]::GetFileName($builtWheels[0]))" | Add-Content -Encoding ascii (Join-Path $evidence 'source-build.txt')
           # Explicit local wheel paths prevent PyPI from silently selecting another Torch build.
-          python -m pip --isolated download --disable-pip-version-check --no-cache-dir --only-binary=:all: --no-deps --index-url https://download.pytorch.org/whl/cpu --dest $cpu 'torch==2.11.0' 'torchaudio==2.11.0' 'torchvision==0.26.0'
+          & $toolPython -m pip --isolated download --disable-pip-version-check --no-cache-dir --only-binary=:all: --no-deps --index-url https://download.pytorch.org/whl/cpu --dest $cpu 'torch==2.11.0' 'torchaudio==2.11.0' 'torchvision==0.26.0'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $cpuWheels = @(Get-ChildItem $cpu -Filter '*.whl' | ForEach-Object FullName)
           if ($cpuWheels.Count -ne 3) { throw 'Expected three explicit CPU wheels' }
-          python -m pip --isolated download --disable-pip-version-check --no-cache-dir --only-binary=:all: --index-url https://pypi.org/simple --dest $wheels @cpuWheels $env:ENGINE_SPEC 'torchcodec==0.11.1'
+          & $toolPython -m pip --isolated download --disable-pip-version-check --no-cache-dir --only-binary=:all: --index-url https://pypi.org/simple --dest $wheels @cpuWheels @builtWheels $env:ENGINE_SPEC 'torchcodec==0.11.1'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/lock_local_tts_runtime.py --wheelhouse $wheels --output $evidence
+          & $toolPython tools/lock_local_tts_runtime.py --wheelhouse $wheels --output $evidence
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Reinstall exclusively from locked local wheels and check imports
         shell: pwsh
@@ -98,6 +131,8 @@ jobs:
           name: local-tts-runtime-lock-${{ matrix.engine }}
           path: |
             ${{ runner.temp }}/tts-lock-${{ matrix.engine }}/evidence/checkout.txt
+            ${{ runner.temp }}/tts-lock-${{ matrix.engine }}/evidence/build-tools-lock.txt
+            ${{ runner.temp }}/tts-lock-${{ matrix.engine }}/evidence/source-build.txt
             ${{ runner.temp }}/tts-lock-${{ matrix.engine }}/evidence/requirements-lock.txt
             ${{ runner.temp }}/tts-lock-${{ matrix.engine }}/evidence/wheel-metadata.json
           if-no-files-found: warn
