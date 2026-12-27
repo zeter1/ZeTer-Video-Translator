@@ -1,0 +1,67 @@
+name: Local TTS model acquisition evidence
+
+# Deliberate one-off developer evidence, not the normal PR regression path.
+# No other branch, artifact upload, releases, or executable model import.
+on:
+  push:
+    branches:
+      - feature/local-tts-engines
+    paths:
+      - '.github/workflows/local-tts-model-evidence.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  silero-source-digest:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - name: Observe official Silero package digest (no execution)
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import urllib.parse
+          import urllib.request
+
+          source = "https://models.silero.ai/models/tts/ru/v5_6_ru.pt"
+          limit = 1024 * 1024 * 1024
+
+          class RestrictedRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  parts = urllib.parse.urlsplit(newurl)
+                  if (parts.scheme != "https" or parts.hostname != "models.silero.ai"
+                          or parts.username or parts.password or parts.port not in (None, 443)):
+                      raise RuntimeError("Unexpected upstream redirect")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          opener = urllib.request.build_opener(RestrictedRedirect())
+          req = urllib.request.Request(source, headers={"Accept-Encoding": "identity"})
+          digest = hashlib.sha256()
+          size = 0
+          prefix = b""
+          with opener.open(req, timeout=30) as response:
+              if response.status != 200:
+                  raise RuntimeError("Upstream did not return a full package")
+              raw_length = response.headers.get("Content-Length")
+              expected = int(raw_length) if raw_length is not None else None
+              if expected is not None and not 0 < expected <= limit:
+                  raise RuntimeError("Unexpected upstream package length")
+              if response.headers.get("Content-Encoding", "identity") != "identity":
+                  raise RuntimeError("Unexpected content encoding")
+              final = response.geturl()
+              while chunk := response.read(1024 * 1024):
+                  if size == 0:
+                      prefix = chunk[:4]
+                  size += len(chunk)
+                  if size > limit:
+                      raise RuntimeError("Package exceeds acquisition limit")
+                  digest.update(chunk)
+              if expected is not None and size != expected:
+                  raise RuntimeError("Truncated download")
+          if size < 1024 * 1024 or prefix != b"PK\x03\x04":
+              raise RuntimeError("Unexpected package format/size")
+          print(json.dumps({"source": source, "final_url": final,
+                            "sha256": digest.hexdigest(), "size_bytes": size,
+                            "provenance": "GitHub Actions official HTTPS acquisition; not vendor-signed"}))

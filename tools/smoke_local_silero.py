@@ -68,7 +68,7 @@ def main():
                         raise RuntimeError("Silent PCM")
                 results.append({"voice": voice, "duration": result.duration,
                                 "seconds": elapsed, "rtf": elapsed / result.duration,
-                                "sha256_wav": hashlib.sha256(data).hexdigest(),
+                                "sha256_pcm": hashlib.sha256(data).hexdigest(),
                                 "device": result.device})
         finally:
             adapter.close()
