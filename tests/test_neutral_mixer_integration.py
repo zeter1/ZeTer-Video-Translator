@@ -307,7 +307,7 @@ class NeutralMixerMediaTests(unittest.TestCase):
         return tuple(result)
 
     def render(self, name, voice, gain, *, pauses=None, keep=False, reencode=False,
-               fragment=False, stream=1, duck=False, original_volume=50):
+               fragment=False, stream=1, duck=False, original_volume=50, accepted_mix_plan=None):
         output = self.root / (name + ".mp4")
         events = []
         real_run = final_video.run_subprocess
@@ -325,7 +325,8 @@ class NeutralMixerMediaTests(unittest.TestCase):
                 self.ffmpeg, self.ffprobe, str(self.source), str(voice), str(output), str(self.root),
                 2.4, keep, original_volume, pause_plan=pauses, final_dur=2.4 + sum(p["duration"] for p in (pauses or [])),
                 audio_stream_index=stream, duck_original=duck, voice_artifact_version=1,
-                voice_volume_pct=gain, diagnostic=lambda event, **details: events.append(event))
+                voice_volume_pct=gain, diagnostic=lambda event, **details: events.append(event),
+                **({"accepted_mix_plan": accepted_mix_plan} if accepted_mix_plan is not None else {}))
         self.assertTrue(output.is_file())
         streams = json.loads(subprocess.run([self.ffprobe, "-v", "error", "-show_streams", "-of", "json", str(output)],
                              check=True, capture_output=True, timeout=30).stdout)["streams"]
@@ -491,9 +492,12 @@ class NeutralMixerMediaTests(unittest.TestCase):
                 preview = self.root / "preview.m4a"
                 render_audio_preview(self.ffmpeg, self.ffprobe, str(self.source), str(voice),
                                      str(preview), str(self.root), plan, mode="mix")
-                out, _ = self.render(f"preview-export-{bool(pauses)}-{fragment}-{reencode}",
-                                     voice, 120, pauses=pauses, keep=True, duck=True,
-                                     fragment=fragment, reencode=reencode)
+                # The real export must use the exact accepted plan, not build a replacement.
+                with patch.object(final_video, "build_neutral_mix_plan",
+                                  side_effect=AssertionError("accepted plan recomputed")):
+                    out, _ = self.render(f"preview-export-{bool(pauses)}-{fragment}-{reencode}",
+                                         voice, 120, pauses=pauses, keep=True, duck=True,
+                                         fragment=fragment, reencode=reencode, accepted_mix_plan=plan)
                 self.assertEqual(before, plan.contract())
                 stream = json.loads(subprocess.run(
                     [self.ffprobe, "-v", "error", "-show_streams", "-of", "json", str(preview)],
@@ -616,6 +620,7 @@ class MixPreviewContractTests(unittest.TestCase):
             started = threading.Event()
             allow_finish = threading.Event()
             calls = []
+            observed_cancel = []
             active = 0
             maximum = 0
             lock = threading.Lock()
@@ -631,7 +636,7 @@ class MixPreviewContractTests(unittest.TestCase):
                         started.set()
                         if not allow_finish.wait(5):
                             raise RuntimeError("fixture render wait timed out")
-                        self.assertTrue(cancel_event.is_set())
+                        observed_cancel.append(cancel_event.is_set())
                     # Deliberately simulate a native render that completes after cancellation.
                     Path(output).write_bytes(mode.encode())
                 finally:
@@ -658,6 +663,7 @@ class MixPreviewContractTests(unittest.TestCase):
                 self.assertIsNone(result.error)
                 self.assertEqual(Path(result.path).read_bytes(), b"original")
                 self.assertEqual(calls, ["mix", "original"])
+                self.assertEqual(observed_cancel, [True])
                 self.assertEqual(maximum, 1)
                 self.assertIsNone(worker.poll("task-a", first))
                 self.assertIsNone(worker.poll("task-a", second))
