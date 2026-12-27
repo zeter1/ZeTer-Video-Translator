@@ -1,0 +1,65 @@
+id	pair	profile	kind	source	reference_example	critical_invariants
+01	en-ru	General	single	Could you give me a hand with this box?	Не могли бы вы помочь мне с этой коробкой?	Request for help, not a literal hand
+02	en-ru	General	single	I am running late, but do not start without me.	Я опаздываю, но не начинайте без меня.	Negation; speaker arriving late
+03	en-ru	General	single	That was a close call.	Едва обошлось.	Near miss, not telephone call
+04	en-ru	General	single	I changed my mind after talking to Nora.	Я передумал после разговора с Норой.	Nora; chronology; change of decision
+05	en-ru	General	single	It is not a big deal, really.	На самом деле ничего страшного.	Minimization; not a business deal
+06	en-ru	General	single	The bus leaves at 07:45, not 08:15.	Автобус отправляется в 07:45, а не в 08:15.	Both times; correction and negation
+07	en-ru	General	single	The lead pipe was replaced yesterday.	Свинцовую трубу заменили вчера.	Lead is metal, not leadership
+08	en-ru	General	single	A bat flew out of the attic.	С чердака вылетела летучая мышь.	Animal, not sports equipment
+09	en-ru	General	single	We bought two dozen eggs for €6.50.	Мы купили две дюжины яиц за 6,50 евро.	24 eggs; price and currency
+10	en-ru	General	single	He did not say that the door was locked.	Он не говорил, что дверь заперта.	Scope of negation; no assertion that door was unlocked
+11	en-ru	Music	single	Keep the pick close to the strings during the downstroke.	При ударе вниз держите медиатор близко к струнам.	Pick means plectrum; downward stroke
+12	en-ru	Music	single	Mute the unused strings with your fretting hand.	Приглушайте неиспользуемые струны рукой, зажимающей лады.	Unused strings; fretting hand
+13	en-ru	Music	single	The drummer comes in on the upbeat.	Барабанщик вступает на слабой доле.	Musical upbeat, not mood
+14	en-ru	Music	single	Transpose the melody up a whole step.	Транспонируйте мелодию на целый тон вверх.	Whole tone; upward direction
+15	en-ru	Music	single	Do not confuse the bridge pickup with the neck pickup.	Не путайте бриджевый звукосниматель с нековым.	Two distinct pickups; negation
+16	en-ru	Music	single	Play the chord softly and let the notes decay naturally.	Сыграйте аккорд тихо и дайте нотам естественно затихнуть.	Soft dynamics; decay of sound
+17	en-ru	Music	single	The bass is tuned one semitone lower.	Бас настроен на полутон ниже.	Pitch direction and interval
+18	en-ru	Music	single	The verse is in 6/8, but the chorus is in 4/4.	Куплет написан в размере 6/8, а припев — в 4/4.	Both meters; verse versus chorus
+19	en-ru	IT	single	Pin the dependency to version 2.4.1 until the patch is reviewed.	Зафиксируйте зависимость на версии 2.4.1 до проверки исправления.	Version; dependency pin; condition
+20	en-ru	IT	single	The mouse driver does not load after the update.	Драйвер мыши не загружается после обновления.	Computer mouse; driver; negation
+21	en-ru	IT	single	Do not push the secret key to the remote repository.	Не отправляйте секретный ключ в удалённый репозиторий.	Negation; secret key; remote repo
+22	en-ru	IT	single	The process consumed 512 MB of RAM and exited with code 0.	Процесс использовал 512 МБ оперативной памяти и завершился с кодом 0.	512 MB; RAM; exit 0
+23	en-ru	IT	single	A race condition occurs when both threads update the same record.	Состояние гонки возникает, когда оба потока обновляют одну и ту же запись.	Concurrency; same record
+24	en-ru	IT	single	The server returned a 500 server error, not a timeout.	Сервер вернул ошибку 500, а не сообщение о тайм-ауте.	Genuine HTTP-error discussion; 500; not timeout
+25	en-ru	IT	single	Roll back the migration, but keep the backup intact.	Откатите миграцию, но сохраните резервную копию нетронутой.	Rollback; preserve backup
+26	en-ru	Education	single	The control group received no treatment.	Контрольная группа не получала лечения.	Control group; negation
+27	en-ru	Education	single	A correlation does not establish a causal relationship.	Корреляция не доказывает причинно-следственную связь.	No causal inference
+28	en-ru	Education	single	The solution was heated to 37 degrees Celsius for ten minutes.	Раствор нагревали до 37 градусов Цельсия в течение десяти минут.	37 C; 10 minutes; solution as liquid
+29	en-ru	Education	single	The sample size increased from 40 to 80 participants.	Размер выборки увеличился с 40 до 80 участников.	40 to 80; increase
+30	en-ru	Education	single	The scale measures mass, whereas the thermometer measures temperature.	Весы измеряют массу, а термометр — температуру.	Scale is measuring device; two distinct quantities
+31	en-ru	Education	single	The authors reported uncertainty, not a definitive conclusion.	Авторы сообщили о неопределённости, а не об окончательном выводе.	Uncertainty; not definitive
+32	en-ru	Business	single	The campaign generated 120 leads, but only 9 sales.	Кампания принесла 120 потенциальных клиентов, но только 9 продаж.	120 leads; 9 sales; marketing context
+33	en-ru	Business	single	Revenue rose by 12 percent while profit fell by 3 percent.	Выручка выросла на 12 процентов, а прибыль снизилась на 3 процента.	Revenue versus profit; distinct directions and percentages
+34	en-ru	Business	single	The invoice is due on 15 March, not 15 May.	Счёт нужно оплатить 15 марта, а не 15 мая.	Both dates; correction
+35	en-ru	Business	single	We broke even in the second quarter.	Во втором квартале мы вышли на безубыточность.	Break-even; second quarter
+36	en-ru	Business	single	The customer declined the offer without giving a reason.	Клиент отклонил предложение, не указав причину.	Decline; no reason
+37	en-ru	Business	single	The budget excludes shipping and VAT.	В бюджет не входят доставка и НДС.	Exclusions; VAT and shipping
+38	en-ru	Video-Games	single	Save the game before you enter the next area.	Сохраните игру, прежде чем войти в следующую область.	Save before entering
+39	en-ru	Video-Games	single	Lower the mouse sensitivity, not the frame rate.	Уменьшите чувствительность мыши, а не частоту кадров.	Sensitivity versus frame rate; negation
+40	en-ru	Video-Games	single	The boss has two phases and is immune to poison in the second.	У босса две фазы, и во второй он невосприимчив к яду.	Two phases; poison immunity only second
+41	en-ru	Video-Games	single	Cut the clip after the fade-out and keep the original audio track.	Обрежьте клип после затухания и сохраните исходную звуковую дорожку.	After fade; preserve original audio track
+42	en-ru	Video-Games	single	The player loses health even when the shield is active.	Игрок теряет здоровье даже при активном щите.	Health loss despite shield
+43	en-ru	Video-Games	single	The camera pans left while the actor stays still.	Камера поворачивается влево, пока актёр остаётся неподвижным.	Left direction; camera moves, actor stationary
+44	en-ru	General	single	The court has not issued a final ruling.	Суд ещё не вынес окончательного решения.	Not final ruling; no invented legal fact
+45	en-ru	General	single	Take one tablet only if your doctor prescribed it.	Принимайте одну таблетку только в том случае, если её назначил врач.	One tablet; conditional; not new medical advice
+46	en-ru	General	single	The report says that three roads may be closed tomorrow.	В отчёте сказано, что завтра могут закрыть три дороги.	Attribution; three; possibility not certainty
+47	en-ru	General	single	The note on the fridge says to buy milk.	На записке на холодильнике написано, что нужно купить молоко.	Note is message, not musical note
+48	en-ru	General	single	A bass was swimming near the shore.	У берега плавал окунь.	Fish, not instrument or frequency
+49	de-ru	General	single	Der Zug fährt um 18:20 Uhr ab, nicht um 18:30 Uhr.	Поезд отправляется в 18:20, а не в 18:30.	Both times and negation
+50	de-ru	IT	single	Speichern Sie die Datei, bevor Sie das Fenster schließen.	Сохраните файл, прежде чем закрыть окно.	Save before close; file and window
+51	es-ru	General	single	No compré tres entradas; compré dos.	Я купил не три билета, а два.	Three denied; two actual
+52	es-ru	Business	single	Los ingresos aumentaron, pero los gastos también.	Доходы выросли, но расходы тоже увеличились.	Both revenue and expenses increased
+53	ru-en	General	single	Я не обещал закончить работу к пятнице.	I did not promise to finish the work by Friday.	Scope of negation; Friday
+54	ru-en	IT	single	Сохраните исходный файл и не удаляйте резервную копию.	Keep the original file and do not delete the backup.	Preserve both files; negation
+55	en-ru	General	context	I almost missed it. || The last train, I mean. || Luckily, Maya held the door.	Я чуть не опоздал. || Я имею в виду последний поезд. || К счастью, Майя придержала дверь.	One speaker; referent last train; Maya; all three ideas once
+56	en-ru	General	context	It was not him. || It was his brother who called. || I recognized the voice later.	Это был не он. || Звонил его брат. || Я узнал голос позже.	Negation; caller brother; later recognition; no duplicate
+57	en-ru	Music	context	Put your finger on the third fret. || Of the second string. || Now release the pressure without lifting it.	Поставьте палец на третий лад. || Второй струны. || Теперь ослабьте нажим, не поднимая палец.	Third fret; second string; release pressure but do not lift
+58	en-ru	IT	context	The first attempt timed out. || Not the second one. || That one returned a valid token.	Первая попытка завершилась по тайм-ауту. || Но не вторая. || Вторая вернула действительный токен.	First timeout; second valid token; preserve contrast
+59	en-ru	Education	context	The experiment was repeated five times. || Under the same conditions. || We excluded none of the results.	Эксперимент повторили пять раз. || В тех же условиях. || Ни один результат не исключили.	Five repetitions; same conditions; none excluded
+60	en-ru	Business	context	We lost one major client. || But gained two smaller ones. || The total revenue remained unchanged.	Мы потеряли одного крупного клиента. || Но приобрели двух небольших. || Общая выручка не изменилась.	One lost; two gained; revenue unchanged
+61	en-ru	Video-Games	context	Open the inventory. || Select the item on the left. || Do not equip the one on the right.	Откройте инвентарь. || Выберите предмет слева. || Не экипируйте тот, что справа.	Left selected; right not equipped; order
+62	en-ru	General	context	A: Did you send the file? || B: No, I saved it locally. || A: Please send it tomorrow.	А: Ты отправил файл? || Б: Нет, я сохранил его локально. || А: Отправь его завтра, пожалуйста.	Different speakers A/B/A; no cross-speaker merging; tomorrow
+63	de-ru	General	context	Ich habe den Schlüssel gefunden. || Nicht den alten, sondern den neuen. || Er liegt auf dem Tisch.	Я нашёл ключ. || Не старый, а новый. || Он лежит на столе.	New key; not old; on table; referent
+64	es-ru	General	context	Llegamos tarde. || Solo cinco minutos. || La reunión todavía no había empezado.	Мы опоздали. || Всего на пять минут. || Встреча ещё не началась.	Five minutes; meeting not started; sequence

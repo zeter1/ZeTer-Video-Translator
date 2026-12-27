@@ -1,0 +1,969 @@
+{
+  "version": 1,
+  "corpus_sha256": "c714526b4a6bdf340c05418f1eedf14c0719a2fb14060dd1b5cf557ea319ce97",
+  "notes": "Synthetic timings, independent case per task. Speaker labels in case 62 are metadata, not utterance text; no cross-case context. Expected profile is evaluation metadata, not an automatic classification input.",
+  "cases": [
+    {
+      "id": "01",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Could you give me a hand with this box?"
+        }
+      ]
+    },
+    {
+      "id": "02",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "I am running late, but do not start without me."
+        }
+      ]
+    },
+    {
+      "id": "03",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "That was a close call."
+        }
+      ]
+    },
+    {
+      "id": "04",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "I changed my mind after talking to Nora."
+        }
+      ]
+    },
+    {
+      "id": "05",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "It is not a big deal, really."
+        }
+      ]
+    },
+    {
+      "id": "06",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The bus leaves at 07:45, not 08:15."
+        }
+      ]
+    },
+    {
+      "id": "07",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The lead pipe was replaced yesterday."
+        }
+      ]
+    },
+    {
+      "id": "08",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "A bat flew out of the attic."
+        }
+      ]
+    },
+    {
+      "id": "09",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "We bought two dozen eggs for €6.50."
+        }
+      ]
+    },
+    {
+      "id": "10",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "He did not say that the door was locked."
+        }
+      ]
+    },
+    {
+      "id": "11",
+      "pair": "en-ru",
+      "expected_profile": "Music",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Keep the pick close to the strings during the downstroke."
+        }
+      ]
+    },
+    {
+      "id": "12",
+      "pair": "en-ru",
+      "expected_profile": "Music",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Mute the unused strings with your fretting hand."
+        }
+      ]
+    },
+    {
+      "id": "13",
+      "pair": "en-ru",
+      "expected_profile": "Music",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The drummer comes in on the upbeat."
+        }
+      ]
+    },
+    {
+      "id": "14",
+      "pair": "en-ru",
+      "expected_profile": "Music",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Transpose the melody up a whole step."
+        }
+      ]
+    },
+    {
+      "id": "15",
+      "pair": "en-ru",
+      "expected_profile": "Music",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Do not confuse the bridge pickup with the neck pickup."
+        }
+      ]
+    },
+    {
+      "id": "16",
+      "pair": "en-ru",
+      "expected_profile": "Music",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Play the chord softly and let the notes decay naturally."
+        }
+      ]
+    },
+    {
+      "id": "17",
+      "pair": "en-ru",
+      "expected_profile": "Music",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The bass is tuned one semitone lower."
+        }
+      ]
+    },
+    {
+      "id": "18",
+      "pair": "en-ru",
+      "expected_profile": "Music",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The verse is in 6/8, but the chorus is in 4/4."
+        }
+      ]
+    },
+    {
+      "id": "19",
+      "pair": "en-ru",
+      "expected_profile": "IT",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Pin the dependency to version 2.4.1 until the patch is reviewed."
+        }
+      ]
+    },
+    {
+      "id": "20",
+      "pair": "en-ru",
+      "expected_profile": "IT",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The mouse driver does not load after the update."
+        }
+      ]
+    },
+    {
+      "id": "21",
+      "pair": "en-ru",
+      "expected_profile": "IT",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Do not push the secret key to the remote repository."
+        }
+      ]
+    },
+    {
+      "id": "22",
+      "pair": "en-ru",
+      "expected_profile": "IT",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The process consumed 512 MB of RAM and exited with code 0."
+        }
+      ]
+    },
+    {
+      "id": "23",
+      "pair": "en-ru",
+      "expected_profile": "IT",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "A race condition occurs when both threads update the same record."
+        }
+      ]
+    },
+    {
+      "id": "24",
+      "pair": "en-ru",
+      "expected_profile": "IT",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The server returned a 500 server error, not a timeout."
+        }
+      ]
+    },
+    {
+      "id": "25",
+      "pair": "en-ru",
+      "expected_profile": "IT",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Roll back the migration, but keep the backup intact."
+        }
+      ]
+    },
+    {
+      "id": "26",
+      "pair": "en-ru",
+      "expected_profile": "Education",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The control group received no treatment."
+        }
+      ]
+    },
+    {
+      "id": "27",
+      "pair": "en-ru",
+      "expected_profile": "Education",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "A correlation does not establish a causal relationship."
+        }
+      ]
+    },
+    {
+      "id": "28",
+      "pair": "en-ru",
+      "expected_profile": "Education",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The solution was heated to 37 degrees Celsius for ten minutes."
+        }
+      ]
+    },
+    {
+      "id": "29",
+      "pair": "en-ru",
+      "expected_profile": "Education",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The sample size increased from 40 to 80 participants."
+        }
+      ]
+    },
+    {
+      "id": "30",
+      "pair": "en-ru",
+      "expected_profile": "Education",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The scale measures mass, whereas the thermometer measures temperature."
+        }
+      ]
+    },
+    {
+      "id": "31",
+      "pair": "en-ru",
+      "expected_profile": "Education",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The authors reported uncertainty, not a definitive conclusion."
+        }
+      ]
+    },
+    {
+      "id": "32",
+      "pair": "en-ru",
+      "expected_profile": "Business",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The campaign generated 120 leads, but only 9 sales."
+        }
+      ]
+    },
+    {
+      "id": "33",
+      "pair": "en-ru",
+      "expected_profile": "Business",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Revenue rose by 12 percent while profit fell by 3 percent."
+        }
+      ]
+    },
+    {
+      "id": "34",
+      "pair": "en-ru",
+      "expected_profile": "Business",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The invoice is due on 15 March, not 15 May."
+        }
+      ]
+    },
+    {
+      "id": "35",
+      "pair": "en-ru",
+      "expected_profile": "Business",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "We broke even in the second quarter."
+        }
+      ]
+    },
+    {
+      "id": "36",
+      "pair": "en-ru",
+      "expected_profile": "Business",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The customer declined the offer without giving a reason."
+        }
+      ]
+    },
+    {
+      "id": "37",
+      "pair": "en-ru",
+      "expected_profile": "Business",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The budget excludes shipping and VAT."
+        }
+      ]
+    },
+    {
+      "id": "38",
+      "pair": "en-ru",
+      "expected_profile": "Video-Games",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Save the game before you enter the next area."
+        }
+      ]
+    },
+    {
+      "id": "39",
+      "pair": "en-ru",
+      "expected_profile": "Video-Games",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Lower the mouse sensitivity, not the frame rate."
+        }
+      ]
+    },
+    {
+      "id": "40",
+      "pair": "en-ru",
+      "expected_profile": "Video-Games",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The boss has two phases and is immune to poison in the second."
+        }
+      ]
+    },
+    {
+      "id": "41",
+      "pair": "en-ru",
+      "expected_profile": "Video-Games",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Cut the clip after the fade-out and keep the original audio track."
+        }
+      ]
+    },
+    {
+      "id": "42",
+      "pair": "en-ru",
+      "expected_profile": "Video-Games",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The player loses health even when the shield is active."
+        }
+      ]
+    },
+    {
+      "id": "43",
+      "pair": "en-ru",
+      "expected_profile": "Video-Games",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The camera pans left while the actor stays still."
+        }
+      ]
+    },
+    {
+      "id": "44",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The court has not issued a final ruling."
+        }
+      ]
+    },
+    {
+      "id": "45",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Take one tablet only if your doctor prescribed it."
+        }
+      ]
+    },
+    {
+      "id": "46",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The report says that three roads may be closed tomorrow."
+        }
+      ]
+    },
+    {
+      "id": "47",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The note on the fridge says to buy milk."
+        }
+      ]
+    },
+    {
+      "id": "48",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "A bass was swimming near the shore."
+        }
+      ]
+    },
+    {
+      "id": "49",
+      "pair": "de-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Der Zug fährt um 18:20 Uhr ab, nicht um 18:30 Uhr."
+        }
+      ]
+    },
+    {
+      "id": "50",
+      "pair": "de-ru",
+      "expected_profile": "IT",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Speichern Sie die Datei, bevor Sie das Fenster schließen."
+        }
+      ]
+    },
+    {
+      "id": "51",
+      "pair": "es-ru",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "No compré tres entradas; compré dos."
+        }
+      ]
+    },
+    {
+      "id": "52",
+      "pair": "es-ru",
+      "expected_profile": "Business",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Los ingresos aumentaron, pero los gastos también."
+        }
+      ]
+    },
+    {
+      "id": "53",
+      "pair": "ru-en",
+      "expected_profile": "General",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Я не обещал закончить работу к пятнице."
+        }
+      ]
+    },
+    {
+      "id": "54",
+      "pair": "ru-en",
+      "expected_profile": "IT",
+      "kind": "single",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Сохраните исходный файл и не удаляйте резервную копию."
+        }
+      ]
+    },
+    {
+      "id": "55",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "context",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "I almost missed it.",
+          "speaker": "A"
+        },
+        {
+          "start": 4.2,
+          "end": 8.2,
+          "text": "The last train, I mean.",
+          "speaker": "A"
+        },
+        {
+          "start": 8.4,
+          "end": 12.4,
+          "text": "Luckily, Maya held the door.",
+          "speaker": "A"
+        }
+      ]
+    },
+    {
+      "id": "56",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "context",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "It was not him.",
+          "speaker": "A"
+        },
+        {
+          "start": 4.2,
+          "end": 8.2,
+          "text": "It was his brother who called.",
+          "speaker": "A"
+        },
+        {
+          "start": 8.4,
+          "end": 12.4,
+          "text": "I recognized the voice later.",
+          "speaker": "A"
+        }
+      ]
+    },
+    {
+      "id": "57",
+      "pair": "en-ru",
+      "expected_profile": "Music",
+      "kind": "context",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Put your finger on the third fret.",
+          "speaker": "A"
+        },
+        {
+          "start": 4.2,
+          "end": 8.2,
+          "text": "Of the second string.",
+          "speaker": "A"
+        },
+        {
+          "start": 8.4,
+          "end": 12.4,
+          "text": "Now release the pressure without lifting it.",
+          "speaker": "A"
+        }
+      ]
+    },
+    {
+      "id": "58",
+      "pair": "en-ru",
+      "expected_profile": "IT",
+      "kind": "context",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The first attempt timed out.",
+          "speaker": "A"
+        },
+        {
+          "start": 4.2,
+          "end": 8.2,
+          "text": "Not the second one.",
+          "speaker": "A"
+        },
+        {
+          "start": 8.4,
+          "end": 12.4,
+          "text": "That one returned a valid token.",
+          "speaker": "A"
+        }
+      ]
+    },
+    {
+      "id": "59",
+      "pair": "en-ru",
+      "expected_profile": "Education",
+      "kind": "context",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "The experiment was repeated five times.",
+          "speaker": "A"
+        },
+        {
+          "start": 4.2,
+          "end": 8.2,
+          "text": "Under the same conditions.",
+          "speaker": "A"
+        },
+        {
+          "start": 8.4,
+          "end": 12.4,
+          "text": "We excluded none of the results.",
+          "speaker": "A"
+        }
+      ]
+    },
+    {
+      "id": "60",
+      "pair": "en-ru",
+      "expected_profile": "Business",
+      "kind": "context",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "We lost one major client.",
+          "speaker": "A"
+        },
+        {
+          "start": 4.2,
+          "end": 8.2,
+          "text": "But gained two smaller ones.",
+          "speaker": "A"
+        },
+        {
+          "start": 8.4,
+          "end": 12.4,
+          "text": "The total revenue remained unchanged.",
+          "speaker": "A"
+        }
+      ]
+    },
+    {
+      "id": "61",
+      "pair": "en-ru",
+      "expected_profile": "Video-Games",
+      "kind": "context",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Open the inventory.",
+          "speaker": "A"
+        },
+        {
+          "start": 4.2,
+          "end": 8.2,
+          "text": "Select the item on the left.",
+          "speaker": "A"
+        },
+        {
+          "start": 8.4,
+          "end": 12.4,
+          "text": "Do not equip the one on the right.",
+          "speaker": "A"
+        }
+      ]
+    },
+    {
+      "id": "62",
+      "pair": "en-ru",
+      "expected_profile": "General",
+      "kind": "context",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Did you send the file?",
+          "speaker": "A"
+        },
+        {
+          "start": 4.2,
+          "end": 8.2,
+          "text": "No, I saved it locally.",
+          "speaker": "B"
+        },
+        {
+          "start": 8.4,
+          "end": 12.4,
+          "text": "Please send it tomorrow.",
+          "speaker": "A"
+        }
+      ]
+    },
+    {
+      "id": "63",
+      "pair": "de-ru",
+      "expected_profile": "General",
+      "kind": "context",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Ich habe den Schlüssel gefunden.",
+          "speaker": "A"
+        },
+        {
+          "start": 4.2,
+          "end": 8.2,
+          "text": "Nicht den alten, sondern den neuen.",
+          "speaker": "A"
+        },
+        {
+          "start": 8.4,
+          "end": 12.4,
+          "text": "Er liegt auf dem Tisch.",
+          "speaker": "A"
+        }
+      ]
+    },
+    {
+      "id": "64",
+      "pair": "es-ru",
+      "expected_profile": "General",
+      "kind": "context",
+      "segments": [
+        {
+          "start": 0.0,
+          "end": 4.0,
+          "text": "Llegamos tarde.",
+          "speaker": "A"
+        },
+        {
+          "start": 4.2,
+          "end": 8.2,
+          "text": "Solo cinco minutos.",
+          "speaker": "A"
+        },
+        {
+          "start": 8.4,
+          "end": 12.4,
+          "text": "La reunión todavía no había empezado.",
+          "speaker": "A"
+        }
+      ]
+    }
+  ]
+}

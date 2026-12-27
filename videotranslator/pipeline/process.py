@@ -30,9 +30,10 @@ from videotranslator.recovery.translation import load_translation_checkpoint, tr
 from videotranslator.reports.output import write_subtitle_files as _legacy_write_subtitle_files, write_translated_text_file as _legacy_write_translated_text_file, write_translation_report as _legacy_write_translation_report
 from videotranslator.speech.whisper import get_whisper_model as _legacy_get_whisper_model, is_cuda_available, looks_like_russian_text, summarize_transcription_quality, transcribe_video
 from videotranslator.sync.pause import merge_short_segments
-from videotranslator.translation.batching import split_translation_batches
+from videotranslator.translation.batching import split_translation_batches, context_window_metadata
 from videotranslator.translation.glossary import Glossary
-from videotranslator.translation.context import detect_topic, join_sentences, subtitle_segments, polish_course
+from videotranslator.translation.context import (detect_topic, join_sentences, subtitle_segments, polish_course,
+                                                   resolve_topic_profile, legacy_topic_for_profile)
 from videotranslator.translation.quality_checker import review_flags
 from videotranslator.translation.quality import inspect_translation_response
 
@@ -197,9 +198,13 @@ class ProcessMixin:
                 self.log(f"   Автоматический выбор распознавания — Whisper {model_size}")
             if automatic:
                 review_before_tts = False
+            translation_quality = self.audio_settings.get("translation_quality", "fast")
+            context_online_consent = (translation_quality == "smart"
+                                      and self.audio_settings.get("translation_context_online_consent") is True)
             self.hybrid_translation_settings = {
-                "local_first": bool(self.audio_settings.get("hybrid_local_first", True)),
-                "auto_install_argos_pairs": bool(self.audio_settings.get("auto_install_argos_pairs", True)),
+                "quality_mode": translation_quality,
+                "local_first": translation_quality != "fast" or bool(self.audio_settings.get("hybrid_local_first", True)),
+                "auto_install_argos_pairs": translation_quality != "offline" and bool(self.audio_settings.get("auto_install_argos_pairs", True)),
                 "local_piper_fallback": bool(self.audio_settings.get("local_piper_fallback", True)),
                 "preferred_piper_voice": str(self.audio_settings.get("preferred_piper_voice") or "piper-dmitri-ru"),
             }
@@ -609,11 +614,22 @@ class ProcessMixin:
             self.course_topic = ""
             self._local_backends = ()
             self._alternate_offered = False
+            self.translation_profile = "general"
+            if translation_quality != "fast":
+                requested_profile = self.audio_settings.get("translation_profile", "auto")
+                self.translation_profile = resolve_topic_profile(full_text, self.source_language, requested_profile)
+                self.course_topic = legacy_topic_for_profile(self.translation_profile, self.source_language, target_code)
+                self._problem("translation_profile_selected", requested_profile=requested_profile,
+                              resolved_profile=self.translation_profile,
+                              source_language=self.source_language, target_language=target_code)
             if self.source_language == "en" and target_code == "ru":
-                self.course_topic = detect_topic(full_text)
+                if translation_quality == "fast":
+                    self.course_topic = detect_topic(full_text)
                 segs = join_sentences(segs, translation_segment_key, checkpoint_cache)
                 self.log(f"   Смысловых групп {len(segs)}. Тема — {self.course_topic or 'общая'}.")
             subtitle_groups = {(s["start"],s["end"]): s["_pieces"] for s in segs if s.get("_pieces")}
+            context_metadata = (context_window_metadata(segs, segs_raw)
+                                if translation_quality in ("smart", "max") else None)
             translated = []
             failed_records = []
             pending_records = []
@@ -671,7 +687,11 @@ class ProcessMixin:
             # Enable interruption saving only after the complete cached plan exists.
             # Cancelling during plan construction must not truncate an old checkpoint.
             checkpoint_segments = translated
-            batches = split_translation_batches(pending_records)
+            # Keep stable checkpoint IDs and timing. Context windows only change
+            # request grouping, never the translated/subtitle row boundaries.
+            batches = (split_translation_batches(pending_records, context_segments=context_metadata)
+                       if translation_quality in ("smart", "max")
+                       else split_translation_batches(pending_records))
             self.log(
                 f"   📦 Новых запросов: {len(pending_records)} сегм. в {len(batches)} пачках "
                 f"по ≤{TRANSLATION_BATCH_MAX_SEGMENTS}; кэш: {cache_hits}; "
@@ -714,8 +734,9 @@ class ProcessMixin:
                                       model_id="argos-route", language=self.source_language)
                     if has_route:
                         self.log(
-                            "   🧠 Hybrid AI: основной перевод локальный; Google будет вызван только "
-                            "для подозрительных фрагментов."
+                            "   Локальный перевод текста; онлайн-перевод запрещён." if translation_quality == "offline"
+                            else "   Hybrid AI: сравнение локального и онлайн-перевода." if translation_quality == "max"
+                            else "   🧠 Hybrid AI: основной перевод локальный; Google будет вызван только для подозрительных фрагментов."
                         )
                         self._problem(
                             "local_translation_route_ready",
@@ -725,14 +746,14 @@ class ProcessMixin:
                             backends=backends,
                         )
                     else:
-                        self.log("   ⚠️ Локального маршрута нет; для этого видео используется Google Translate.")
+                        self.log("   ⚠️ Локальный маршрут не найден." if translation_quality == "offline" else "   ⚠️ Локального маршрута нет; для этого видео используется Google Translate.")
                 except Exception as exc:
                     self._local_translation_route_available = False
                     self.log(f"   ⚠️ Подготовка локального перевода не удалась: {compact_exception(exc)}")
                     self._problem(
                         "local_translation_setup_failed",
                         level="warning",
-                        message="Локальный перевод недоступен; сохранён online fallback.",
+                        message="Локальный перевод недоступен." if translation_quality == "offline" else "Локальный перевод недоступен; сохранён online fallback.",
                         source_language=self.source_language,
                         target_language=target_code,
                         exception={
@@ -742,6 +763,10 @@ class ProcessMixin:
                             "chain": exception_chain(exc),
                         },
                     )
+
+            if (translation_quality == "offline" and pending_records and self.source_language != target_code
+                    and not self._local_translation_route_available):
+                raise RuntimeError("Локальный режим: установите модель перевода для выбранной языковой пары. Текст не отправлен онлайн.")
 
 # CODEX-PHASE VT3B BATCH_TRANSLATE — execute bounded translation batches and periodic checkpoints
             processed = cache_hits
@@ -756,7 +781,10 @@ class ProcessMixin:
                     30 + int(processed / max(1, total_segments) * 22),
                     f"Перевод пачки {batch_no}/{len(batches)} (сегменты {first_index}-{last_index})...",
                 )
-                results, batch_failures = self.translate_records_batch(batch, attempts=2)
+                if context_online_consent:
+                    results, batch_failures = self.translate_records_batch(batch, attempts=2, context_window=True)
+                else:
+                    results, batch_failures = self.translate_records_batch(batch, attempts=2)
                 for idx, record in batch:
                     value = (results.get(idx) or "").strip()
                     if value:
@@ -852,7 +880,7 @@ class ProcessMixin:
                 self.log(f"   ♻️ Восстановлено из контрольной точки: {cache_hits} сегментов")
 
 # CODEX-PHASE VT3C DEFERRED_RETRY — second pass for network-deferred translation segments
-            if failed_records:
+            if failed_records and translation_quality != "offline":
                 failed_records = list({
                     idx: (idx, record, exc) for idx, record, exc in failed_records
                 }.values())
@@ -888,9 +916,10 @@ class ProcessMixin:
                 except Exception:
                     pass
 
-                retry_batches = split_translation_batches([
-                    (idx, record) for idx, record, _exc in failed_records
-                ])
+                retry_records = [(idx, record) for idx, record, _exc in failed_records]
+                retry_batches = (split_translation_batches(retry_records, context_segments=context_metadata)
+                                 if translation_quality in ("smart", "max")
+                                 else split_translation_batches(retry_records))
                 still_failed = []
                 retry_provider_failure_streak = 0
                 for retry_batch_no, retry_batch in enumerate(retry_batches, 1):
@@ -902,7 +931,10 @@ class ProcessMixin:
                         f"Повтор перевода пачки {retry_batch_no}/{len(retry_batches)} "
                         f"(сегменты {first_index}-{last_index})...",
                     )
-                    results, retry_failures = self.translate_records_batch(retry_batch, attempts=2)
+                    if context_online_consent:
+                        results, retry_failures = self.translate_records_batch(retry_batch, attempts=2, context_window=True)
+                    else:
+                        results, retry_failures = self.translate_records_batch(retry_batch, attempts=2)
                     for idx, record in retry_batch:
                         value = (results.get(idx) or "").strip()
                         if value:
@@ -963,7 +995,8 @@ class ProcessMixin:
                 self._problem(
                     "translation_segments_failed",
                     level="error",
-                    message="Часть сегментов не переведена после двух проходов; неполный текст не будет передан в озвучку.",
+                    message=("Часть сегментов не переведена локально; неполный текст не будет передан в озвучку." if translation_quality == "offline"
+                             else "Часть сегментов не переведена после двух проходов; неполный текст не будет передан в озвучку."),
                     failed_count=len(failed_indices),
                     allowed_missing=0,
                     failed_indices=failed_indices,
@@ -999,7 +1032,8 @@ class ProcessMixin:
             polished = 0
             for row in translated:
                 if translation_segment_key(row["start"], row["end"], row["source"]) not in checkpoint_cache:
-                    corrected = polish_course(row["source"], row["translated"], self.course_topic)
+                    corrected = polish_course(row["source"], row["translated"], self.course_topic,
+                                              strict=translation_quality != "fast")
                     if corrected != row["translated"]:
                         row["translated"] = corrected
                         polished += 1

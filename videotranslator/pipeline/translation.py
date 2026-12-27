@@ -17,10 +17,32 @@ from videotranslator.translation.local.manager import LocalTranslationManager
 from videotranslator.translation.quality import InvalidTranslationResponseError, ensure_valid_translation_response
 from videotranslator.translation.quality_checker import inspect as inspect_local_translation, prefer_repair
 from videotranslator.translation.context import polish_course
+from videotranslator.translation.semantic import inspect_contextual, prefer_contextual, polish_local_fallback
 
 
 class TranslationMixin:
     """Hybrid local-first translation with selective Google repair."""
+
+    def _quality_mode(self):
+        mode = (getattr(self, "hybrid_translation_settings", {}) or {}).get("quality_mode", "fast")
+        return mode if mode in ("offline", "fast", "smart", "max") else "fast"
+
+    def _inspect_candidate(self, source, translated, source_lang, target_lang):
+        if self._quality_mode() == "fast":
+            return inspect_local_translation(source, translated, source_lang, target_lang)
+        return inspect_contextual(source, translated, source_lang, target_lang,
+                                  mode=self._quality_mode(), topic=getattr(self, "course_topic", ""))
+
+    def _prefer_candidate(self, local, online):
+        if self._quality_mode() == "fast":
+            return prefer_repair(local, online)
+        return prefer_contextual(local, online, mode=self._quality_mode())
+
+    def _local_fallback_candidate(self, source, translated, source_lang, target_lang):
+        if self._quality_mode() == "fast":
+            return translated
+        return polish_local_fallback(source, translated, source_lang, target_lang,
+                                     topic=getattr(self, "course_topic", ""))
 
     _TEMPORARY_PROVIDER_CATEGORIES = frozenset({
         "rate_limit", "network_timeout", "network_connection", "timeout"
@@ -119,6 +141,8 @@ class TranslationMixin:
             circuit.mark_success()
 
     def _translate_google_segment(self, text: str, index: int = 0, attempts: int = 3) -> str:
+        if self._quality_mode() == "offline":
+            raise RuntimeError("Локальный режим запрещает онлайн-перевод.")
         text = (text or "").strip()
         if not text:
             return ""
@@ -244,7 +268,8 @@ class TranslationMixin:
             # unnecessary online translation round-trip that can alter names,
             # punctuation or technical terms for text that needs no translation.
             return text
-        local_first = bool(settings.get("local_first", True)) and source and source != target
+        mode = self._quality_mode()
+        local_first = (mode != "fast" or bool(settings.get("local_first", True))) and source and source != target
         local_candidate = ""
         local_engine = ""
         manager = None
@@ -277,21 +302,31 @@ class TranslationMixin:
             try:
                 local = manager.translate(text, source, target)
                 local_candidate, local_engine = local.text.strip(), local.engine
-                local_candidate = polish_course(text, local_candidate, getattr(self, "course_topic", ""))
-                inspection = inspect_local_translation(text, local_candidate, source, target)
+                local_candidate = polish_course(text, local_candidate, getattr(self, "course_topic", ""), strict=mode != "fast")
+                if mode != "fast":
+                    local_candidate = ensure_valid_translation_response(local_candidate, source_text=text)
+                inspection = self._inspect_candidate(text, local_candidate, source, target)
                 self._problem(
                     "local_translation_completed", message="Сегмент переведён локальным движком.",
                     segment_index=index, local_engine=local_engine, source_language=source,
                     target_language=target, google_repair_needed=not inspection["ok"],
                     quality_reasons=inspection.get("reasons") or [],
                 )
-                if inspection["ok"]:
+                if mode == "offline":
+                    return self._local_fallback_candidate(text, local_candidate, source, target)
+                if inspection["ok"] and mode != "max":
                     return local_candidate
                 self.log(
                     f"      🧩 [{index}] {local_engine}: нужна точечная Google-проверка "
                     f"({', '.join(inspection.get('reasons') or ['quality'])})"
                 )
+            except CancelledError:
+                raise
             except Exception as exc:
+                if mode == "offline":
+                    raise
+                if mode != "fast":
+                    local_candidate = ""
                 self._problem(
                     "local_translation_unavailable", level="warning",
                     message="Локальный переводчик недоступен для сегмента; online fallback выбран автоматически.",
@@ -299,17 +334,21 @@ class TranslationMixin:
                     exception={"type": type(exc).__name__, "message": compact_exception(exc, max_len=800)},
                 )
 
+        if mode == "offline":
+            raise RuntimeError("Локальный режим: нет доступной модели перевода.")
         try:
             repaired = self._translate_google_segment(text, index=index, attempts=attempts)
             if local_candidate:
-                repaired = polish_course(text, repaired, getattr(self, "course_topic", ""))
-                if not prefer_repair(inspection, inspect_local_translation(text, repaired, source, target)):
-                    return local_candidate
+                repaired = polish_course(text, repaired, getattr(self, "course_topic", ""), strict=mode != "fast")
+                if not self._prefer_candidate(inspection, self._inspect_candidate(text, repaired, source, target)):
+                    return self._local_fallback_candidate(text, local_candidate, source, target)
                 self._problem(
                     "translation_google_repair_applied", message="Google использован только для проблемного локального сегмента.",
                     segment_index=index, local_engine=local_engine, source_language=source, target_language=target,
                 )
             return repaired
+        except CancelledError:
+            raise
         except Exception as exc:
             if local_candidate:
                 self._problem(
@@ -318,19 +357,23 @@ class TranslationMixin:
                     segment_index=index, local_engine=local_engine,
                     exception={"type": type(exc).__name__, "category": classify_exception(exc), "message": compact_exception(exc, max_len=1000)},
                 )
-                return local_candidate
+                return self._local_fallback_candidate(text, local_candidate, source, target)
             raise
 
     def _translate_google_records_batch(self, records: list[tuple[int, dict]], attempts: int = 2,
-                                        segment_func=None
+                                        segment_func=None, *, validate_rows: bool = False
                                         ) -> tuple[dict[int, str], list[tuple[int, dict, Exception]]]:
         if not records:
             return {}, []
+        if self._quality_mode() == "offline":
+            raise RuntimeError("Локальный режим запрещает онлайн-перевод.")
         segment_func = segment_func or self.translate_segment
         if len(records) == 1:
             index, record = records[0]
             try:
                 value = segment_func(record["source"], index, attempts=attempts)
+                if validate_rows:
+                    value = ensure_valid_translation_response(value, source_text=record["source"])
                 record["translated"] = value
                 return {index: value}, []
             except CancelledError:
@@ -345,7 +388,7 @@ class TranslationMixin:
         fallback_reason = ""
         try:
             translated_payload = segment_func(payload, index=batch_label, attempts=attempts)
-            return parse_translation_batch(translated_payload, markers), []
+            parsed = parse_translation_batch(translated_payload, markers)
         except CancelledError:
             raise
         except ValueError as exc:
@@ -380,20 +423,87 @@ class TranslationMixin:
                     recovery_action="cooldown_then_retry_batch",
                 )
                 return {}, [(index, record, exc) for index, record in records]
+        else:
+            if not validate_rows:
+                return parsed, []
+            # A structurally valid batch can still contain an error in one row.
+            # Keep its valid siblings and defer only rejected rows to the caller.
+            results, failures = {}, []
+            for index, record in records:
+                try:
+                    value = ensure_valid_translation_response(parsed[index], source_text=record["source"])
+                except InvalidTranslationResponseError as exc:
+                    failures.append((index, record, exc))
+                    continue
+                results[index] = record["translated"] = value
+            return results, failures
 
         self.log(f"      ↩️ Google Repair пачки {batch_label} не принят ({fallback_reason}); проверяю по одному")
         results, failures = {}, []
         for index, record in records:
             try:
-                results[index] = segment_func(record["source"], index, attempts=attempts)
-                record["translated"] = results[index]
+                value = segment_func(record["source"], index, attempts=attempts)
+                if validate_rows:
+                    value = ensure_valid_translation_response(value, source_text=record["source"])
+                results[index] = record["translated"] = value
             except CancelledError:
                 raise
             except Exception as exc:
                 failures.append((index, record, exc))
         return results, failures
 
-    def translate_records_batch(self, records: list[tuple[int, dict]], attempts: int = 2
+    def _translate_contextual_repairs(self, records, repair_records, accepted, attempts):
+        """One bounded marked request with immediate neighbors as read-only context.
+
+        Caller supplies a prevalidated contiguous window. No translated context
+        row is ever adopted, checkpointed again or retried individually. A
+        provider's preservation of markers is structural evidence only.
+        """
+        targets = {index for index, _ in repair_records}
+        context = {index for index, row in records
+                   if index in accepted and index not in targets
+                   and not row.get("manual") and not row.get("skip_tts")
+                   and (index - 1 in targets or index + 1 in targets)}
+        if not context:
+            return self._translate_google_records_batch(
+                repair_records, attempts=attempts, segment_func=self._translate_google_segment)
+        items = [(index, str(row.get("source") or "")) for index, row in records
+                 if index in targets or index in context]
+        if len(items) != len(targets | context):
+            raise ValueError("Повторяющиеся индексы контекстного окна")
+        payload, markers = build_translation_batch(items)
+        # A long singleton must use the existing long-segment route; never
+        # exceed the original batch character/segment budgets with context.
+        from videotranslator.config import TRANSLATION_BATCH_MAX_CHARS, TRANSLATION_BATCH_MAX_SEGMENTS
+        if len(payload) > TRANSLATION_BATCH_MAX_CHARS or len(items) > TRANSLATION_BATCH_MAX_SEGMENTS:
+            return self._translate_google_records_batch(
+                repair_records, attempts=attempts, segment_func=self._translate_google_segment)
+        self._check_cancel()
+        try:
+            response = self._translate_google_segment(
+                payload, index=f"context-{items[0][0]}-{items[-1][0]}", attempts=attempts)
+            parsed = parse_translation_batch(response, markers)
+            for index, source_text in items:
+                ensure_valid_translation_response(parsed[index], source_text=source_text)
+            self._problem("translation_context_window_accepted",
+                          message="Контекстный пакет прошёл структурную проверку.",
+                          target_segments=len(targets), context_segments=len(context))
+            return {index: parsed[index] for index in targets}, []
+        except CancelledError:
+            raise
+        except Exception as exc:
+            self._problem("translation_context_window_rejected", level="warning",
+                          message="Контекстный пакет отклонён; соседние переводы сохранены.",
+                          failure_kind=classify_exception(exc), target_segments=len(targets))
+            if self._is_temporary_provider_error(exc):
+                return {}, [(index, row, exc) for index, row in repair_records]
+        # At most one extra contextual attempt. Existing repair handles only
+        # originally doubtful rows, never the extra neighbors.
+        return self._translate_google_records_batch(
+            repair_records, attempts=attempts, segment_func=self._translate_google_segment)
+
+    def translate_records_batch(self, records: list[tuple[int, dict]], attempts: int = 2,
+                                *, context_window: bool = False
                                 ) -> tuple[dict[int, str], list[tuple[int, dict, Exception]]]:
         """Local batch first, then one bounded Google request for suspicious local results only."""
         if not records:
@@ -408,9 +518,16 @@ class TranslationMixin:
                 record["translated"] = value
                 results[index] = value
             return results, []
-        local_requested = bool(settings.get("local_first", True)) and source and source != target
+        mode = self._quality_mode()
+        if mode == "offline" and not source:
+            raise RuntimeError("Локальный режим: не определён исходный язык.")
+        local_requested = (mode != "fast" or bool(settings.get("local_first", True))) and source and source != target
+        # Preserve the legacy fast call signature; validate direct online rows
+        # before accepting them in the opt-in quality modes.
+        online_options = {"validate_rows": True} if mode in ("smart", "max") else {}
         if not local_requested:
-            return self._translate_google_records_batch(records, attempts=attempts, segment_func=self.translate_segment)
+            return self._translate_google_records_batch(
+                records, attempts=attempts, segment_func=self.translate_segment, **online_options)
 
         manager = self._get_local_translation_manager()
         route_hint = getattr(self, "_local_translation_route_available", None)
@@ -418,7 +535,10 @@ class TranslationMixin:
             route_hint = manager.has_local_route(source, target)
         local_enabled = bool(route_hint)
         if not local_enabled:
-            return self._translate_google_records_batch(records, attempts=attempts, segment_func=self.translate_segment)
+            if mode == "offline":
+                raise RuntimeError("Локальный режим: нет доступной модели перевода.")
+            return self._translate_google_records_batch(
+                records, attempts=attempts, segment_func=self.translate_segment, **online_options)
 
         results: dict[int, str] = {}
         repair_records: list[tuple[int, dict]] = []
@@ -439,6 +559,8 @@ class TranslationMixin:
                     raise RuntimeError(
                         f"Локальный batch вернул {len(local_batch_results)} результатов для {len(records)} сегментов"
                     )
+            except CancelledError:
+                raise
             except Exception as exc:
                 local_batch_results = None
                 self._problem(
@@ -454,21 +576,30 @@ class TranslationMixin:
             text = str(record.get("source") or "").strip()
             try:
                 local = local_batch_results[position] if local_batch_results is not None else manager.translate(text, source, target)
-                candidate = polish_course(text, local.text, getattr(self, "course_topic", ""))
-                inspection = inspect_local_translation(text, candidate, source, target)
+                candidate = polish_course(text, local.text, getattr(self, "course_topic", ""), strict=mode != "fast")
+                if mode != "fast":
+                    candidate = ensure_valid_translation_response(candidate, source_text=text)
+                inspection = self._inspect_candidate(text, candidate, source, target)
                 local_candidates[index] = (candidate, local.engine, inspection)
-                if inspection["ok"]:
+                if mode == "offline" or (inspection["ok"] and mode != "max"):
+                    if mode == "offline":
+                        candidate = self._local_fallback_candidate(text, candidate, source, target)
                     results[index] = candidate
                     record["translated"] = candidate
                 else:
                     repair_records.append((index, record))
+            except CancelledError:
+                raise
             except Exception as exc:
                 local_failures.append((index, record, exc))
                 repair_records.append((index, record))
 
+        if mode == "offline":
+            return results, local_failures
+
         # Check only doubtful rows with the other installed local model.
         # A local alternative can resolve the warning without sending text online.
-        if (repair_records and getattr(self, "audio_settings", {}).get("auto_ru") and source == "en" and target == "ru"
+        if (mode != "max" and repair_records and (mode == "smart" or getattr(self, "audio_settings", {}).get("auto_ru")) and source == "en" and target == "ru"
                 and "marian" in getattr(self, "_local_backends", ())):
             alternate = [(i, row) for i, row in repair_records
                          if i in local_candidates and local_candidates[i][1] == "marian"]
@@ -489,9 +620,14 @@ class TranslationMixin:
                 else:
                     for (i, row), item in zip(alternate, other):
                         self._check_cancel()
-                        candidate = polish_course(row["source"], item.text, getattr(self, "course_topic", ""))
-                        check = inspect_local_translation(row["source"], candidate, source, target)
-                        if candidate.strip() and prefer_repair(local_candidates[i][2], check):
+                        candidate = polish_course(row["source"], item.text, getattr(self, "course_topic", ""), strict=mode != "fast")
+                        if mode != "fast":
+                            try:
+                                candidate = ensure_valid_translation_response(candidate, source_text=row["source"])
+                            except InvalidTranslationResponseError:
+                                continue
+                        check = self._inspect_candidate(row["source"], candidate, source, target)
+                        if candidate.strip() and self._prefer_candidate(local_candidates[i][2], check):
                             local_candidates[i] = (candidate, item.engine, check)
                             if check["ok"]:
                                 results[i] = row["translated"] = candidate
@@ -500,15 +636,33 @@ class TranslationMixin:
                 self._alternate_offered = True
                 self._problem("local_model_suggested", message="Есть фразы для проверки в Argos.",
                               model_id="argos-en-ru")
-        repaired, repair_failures = self._translate_google_records_batch(
-            repair_records, attempts=attempts, segment_func=self._translate_google_segment
-        ) if repair_records else ({}, [])
+        # The legacy helper writes individual provider replies immediately.
+        # For opt-in quality modes these are provisional until validation and
+        # comparison finish; isolate the writes from recoverable records.
+        provider_records = (repair_records if mode == "fast" else
+                            [(index, dict(row)) for index, row in repair_records])
+        if mode == "smart" and context_window and provider_records:
+            repaired, repair_failures = self._translate_contextual_repairs(
+                records, provider_records, results, attempts)
+        else:
+            repaired, repair_failures = self._translate_google_records_batch(
+                provider_records, attempts=attempts, segment_func=self._translate_google_segment
+            ) if provider_records else ({}, [])
         by_index = dict(repair_records)
+        repair_failures = [(index, by_index[index], exc)
+                           for index, _row, exc in repair_failures]
         for index, value in list(repaired.items()):
             original = by_index[index]["source"]
-            value = polish_course(original, value, getattr(self, "course_topic", ""))
-            check = inspect_local_translation(original, value, source, target)
-            if index in local_candidates and local_candidates[index][0].strip() and not prefer_repair(
+            if mode != "fast":
+                try:
+                    value = ensure_valid_translation_response(value, source_text=original)
+                except InvalidTranslationResponseError as exc:
+                    repaired.pop(index)
+                    repair_failures.append((index, by_index[index], exc))
+                    continue
+            value = polish_course(original, value, getattr(self, "course_topic", ""), strict=mode != "fast")
+            check = self._inspect_candidate(original, value, source, target)
+            if index in local_candidates and local_candidates[index][0].strip() and not self._prefer_candidate(
                     local_candidates[index][2], check):
                 repaired.pop(index)
                 repair_failures.append((index, by_index[index], ValueError("Повторный перевод не улучшил результат")))
@@ -526,7 +680,7 @@ class TranslationMixin:
                 continue
             candidate = local_candidates.get(index)
             if candidate and candidate[0].strip():
-                results[index] = candidate[0].strip()
+                results[index] = self._local_fallback_candidate(record["source"], candidate[0].strip(), source, target)
                 record["translated"] = results[index]
                 _record, exc = failed_by_index.get(index, (record, RuntimeError("Google Repair skipped")))
                 self._problem(

@@ -226,7 +226,7 @@ WHISPER_WORD_TIMESTAMPS = True
 WHISPER_HALLUCINATION_SILENCE_THRESHOLD_SEC = 2.0
 
 
-APP_DIAGNOSTIC_VERSION = "2026.12.27.27"
+APP_DIAGNOSTIC_VERSION = "2026.12.27.28"
 
 
 BATCH_RECOVERY_SCHEMA_VERSION = 1
@@ -245,6 +245,18 @@ def normalize_audio_settings(settings: dict | None = None) -> dict:
             value = default
         return max(minimum, min(maximum, value))
 
+    # Keep historical fast-mode snapshots byte-compatible; only persist opt-in modes.
+    if data.get("translation_quality") not in ("offline", "smart", "max"):
+        data.pop("translation_quality", None)
+    # Manual profiles are opt-in and saved with the task; auto is implicit.
+    from videotranslator.translation.context import TOPIC_PROFILES
+    if (data.get("translation_quality") is None
+            or data.get("translation_profile") not in TOPIC_PROFILES[1:]):
+        data.pop("translation_profile", None)
+    # Neighboring locally accepted text may be sent only with explicit smart-mode consent.
+    if (data.get("translation_quality") != "smart"
+            or data.get("translation_context_online_consent") is not True):
+        data.pop("translation_context_online_consent", None)
     if data.get("voice_mode") not in ("piper", "edge"):
         data.pop("voice_mode", None)
     if not isinstance(data.get("pronunciation"), str) or not data["pronunciation"].strip():

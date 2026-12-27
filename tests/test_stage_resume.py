@@ -191,6 +191,222 @@ class PipelineResumeTests(unittest.TestCase):
             self.assertFalse(list((root / "stages").rglob("*.wav")))
 
 
+    def test_quality_modes_partial_checkpoint_resume_preserves_manual_and_timing(self):
+        import json
+        import threading
+        import types
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        import video_translator as vt
+        from videotranslator.translation.batching import build_translation_batch
+        neutral = ('We are ready.', 'Please continue.', 'Мы готовы.', 'Продолжайте.')
+        music = ('The guitar and metronome are ready.', 'Please continue.',
+                 'Гитара и метроном готовы.', 'Продолжайте.')
+        mixed = (music[0], 'Check the compiler and pull request.',
+                 music[2], 'Проверьте компилятор и запрос на слияние.')
+        legacy_it = ('Python code is ready.', neutral[1],
+                     'Код Python готов.', neutral[3])
+        cases = [
+            ('smart', None, neutral, 'general', ''),
+            ('max', None, neutral, 'general', ''),
+            ('fast', None, neutral, 'general', ''),
+            ('smart', 'general', music, 'general', ''),
+            ('max', 'music', neutral, 'music', 'Музыка'),
+            ('smart', 'auto', mixed, 'general', ''),
+            ('fast', 'music', legacy_it, 'general', 'Программирование'),
+        ]
+        cases = [(mode, requested, phrases, resolved, topic, None)
+                 for mode, requested, phrases, resolved, topic in cases]
+        cases += [('smart', None, neutral, 'general', '', consent)
+                  for consent in (True, False, "true", 1)]
+        for mode, requested, phrases, resolved, topic, consent in cases:
+            with self.subTest(mode=mode, requested=requested, phrases=phrases), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                root = Path(directory)
+                source, target = root / 'source.mp4', root / 'out.mp4'
+                checkpoint = root / 'translations.json'
+                source.write_bytes(b'synthetic source')
+                raw = [
+                    {'start': 0.0, 'end': 2.0, 'text': phrases[0]},
+                    {'start': 2.2, 'end': 4.2, 'text': 'Wait for the signal.'},
+                    {'start': 4.4, 'end': 6.4, 'text': phrases[1]},
+                ]
+                expected = [phrases[2], 'Ждите сигнала.', phrases[3]]
+                stack.enter_context(patch('videotranslator.tts.cache.get_tts_cache_dir', return_value=root / 'cache'))
+                stack.enter_context(patch('videotranslator.pipeline.process.get_translation_checkpoints_dir', return_value=root / 'stages'))
+                stack.enter_context(patch('videotranslator.pipeline.process.get_translation_glossary_path', return_value=root / 'glossary.json'))
+                stack.enter_context(patch('videotranslator.pipeline.process.is_cuda_available', return_value=False))
+                stack.enter_context(patch('videotranslator.pipeline.process.select_audio_stream', return_value=1))
+                subtitles = stack.enter_context(patch('videotranslator.pipeline.process.write_subtitle_files', return_value={}))
+                stack.enter_context(patch('videotranslator.pipeline.process.write_translation_report'))
+                stack.enter_context(patch('videotranslator.pipeline.process.write_translated_text_file'))
+                model = types.SimpleNamespace(transcribe=lambda *a, **k: {
+                    'language': 'en', 'text': ' '.join(s['text'] for s in raw),
+                    'segments': [dict(s) for s in raw],
+                })
+                mocks = {}
+                for name, value in {
+                    'find_ffmpeg': 'ffmpeg', 'find_ffprobe': 'ffprobe',
+                    'get_media_duration': 6.4, 'extract_audio_for_whisper': True,
+                    'get_whisper_model': model, 'translation_checkpoint_path': checkpoint,
+                }.items():
+                    mocks[name] = stack.enter_context(patch.object(vt, name, return_value=value))
+                vt.save_translation_checkpoint(checkpoint, str(source), 'en', 'ru', [
+                    {'start': 2.2, 'end': 4.2, 'source': raw[1]['text'],
+                     'translated': expected[1], 'manual': True, 'skip_tts': True},
+                ])
+                logs, plans, profiles = [], [], []
+                def on_problem(event, **details):
+                    if event == 'translation_profile_selected':
+                        profiles.append((details['requested_profile'], details['resolved_profile']))
+                    if event == 'translation_batch_plan':
+                        plans.append((details['pending_segments'], details['checkpoint_hits'], details['batches']))
+                def make_translator():
+                    t = vt.VideoTranslator(logs.append, cancel_event=threading.Event(), problem_cb=on_problem)
+                    t._get_local_translation_manager = Mock(return_value=Mock(has_local_route=Mock(return_value=False)))
+                    t._sleep_or_cancel = Mock()
+                    t.translate_records_batch = Mock(wraps=t.translate_records_batch)
+                    return t
+                def check_rows(rows, translations):
+                    self.assertEqual([(r['start'], r['end'], r['source']) for r in rows],
+                                     [(s['start'], s['end'], s['text']) for s in raw])
+                    self.assertEqual([r['translated'] for r in rows], translations)
+                    self.assertTrue(rows[1]['manual'])
+                    self.assertTrue(rows[1]['skip_tts'])
+                args = (str(source), str(target), 'ru-RU-DmitryNeural', 'small', False, 0)
+                settings = {'translation_quality': mode, 'hybrid_local_first': True,
+                            'auto_install_argos_pairs': False}
+                if requested is not None:
+                    settings['translation_profile'] = requested
+                if consent is not None:
+                    settings['translation_context_online_consent'] = consent
+                first = make_translator()
+                first.build_timeline = Mock(side_effect=AssertionError('TTS before complete translation'))
+                def initial_online(payload, *args, **kwargs):
+                    self.assertNotIn(raw[1]['text'], payload)
+                    if mode == 'fast':
+                        # Fast may use its old non-contiguous marked batch; the
+                        # existing final integrity gate must still block bad output.
+                        return payload.replace(raw[0]['text'], expected[0]).replace(raw[2]['text'], '500 server error')
+                    return {raw[0]['text']: expected[0], raw[2]['text']: '500 server error'}[payload]
+                first._translate_google_segment = Mock(side_effect=initial_online)
+                with patch.object(vt, 'assemble_final_video') as assemble:
+                    self.assertFalse(first.process(*args, audio_settings=settings), '\n'.join(logs))
+                    assemble.assert_not_called()
+                first.build_timeline.assert_not_called()
+                self.assertTrue(first.translate_records_batch.call_args_list)
+                self.assertEqual(
+                    [c.kwargs.get('context_window', False) for c in first.translate_records_batch.call_args_list],
+                    [mode == 'smart' and consent is True] * first.translate_records_batch.call_count)
+                self.assertEqual((first.translation_profile, first.course_topic), (resolved, topic))
+                subtitles.assert_not_called()
+                self.assertEqual(plans, [(2, 1, 1 if mode == 'fast' else 2)])
+                if mode == 'fast':
+                    payload, _ = build_translation_batch([(1, raw[0]['text']), (3, raw[2]['text'])])
+                    self.assertEqual([c.args[0] for c in first._translate_google_segment.call_args_list], [payload])
+                else:
+                    self.assertEqual([c.args[0] for c in first._translate_google_segment.call_args_list],
+                                     [raw[0]['text'], raw[2]['text'], raw[2]['text']])
+                check_rows(json.loads(checkpoint.read_text(encoding='utf-8-sig'))['segments'],
+                           [expected[0], expected[1], ''])
+                self.assertFalse(target.exists())
+                second = make_translator()
+                second._translate_google_segment = Mock(return_value=expected[2])
+                def build(rows, duration, voice):
+                    check_rows(rows, expected)
+                    self.assertAlmostEqual(duration, 6.4)
+                    voice_path = Path(second.temp_dir) / 'voice.wav'
+                    with wave.open(str(voice_path), 'wb') as w:
+                        w.setparams((1, 2, 8000, 0, 'NONE', 'not compressed'))
+                        w.writeframes(b'\x00\x01' * 51200)
+                    return str(voice_path), [], 6.4
+                second.build_timeline = Mock(side_effect=build)
+                def assemble(*args, **kwargs):
+                    self.assertTrue(Path(args[3]).is_file())
+                    target.write_bytes(b'fixture published by mocked assembler')
+                    return str(target)
+                with patch.object(vt, 'assemble_final_video', side_effect=assemble):
+                    self.assertTrue(second.process(*args, audio_settings=settings), '\n'.join(logs))
+                self.assertEqual(plans[-1], (1, 2, 1))
+                self.assertEqual([c.args[0] for c in second._translate_google_segment.call_args_list], [raw[2]['text']])
+                second.build_timeline.assert_called_once()
+                self.assertEqual([c.kwargs.get('context_window', False) for c in second.translate_records_batch.call_args_list],
+                                 [mode == 'smart' and consent is True])
+                self.assertEqual((second.translation_profile, second.course_topic), (resolved, topic))
+                self.assertEqual(profiles, [] if mode == 'fast' else [(requested or 'auto', resolved)] * 2)
+                self.assertEqual(mocks['get_whisper_model'].call_count, 1)
+                self.assertEqual(mocks['extract_audio_for_whisper'].call_count, 1)
+                subtitles.assert_called_once()
+                check_rows(subtitles.call_args.args[1], expected)
+                self.assertEqual(source.read_bytes(), b'synthetic source')
+
+    def test_automatic_profile_snapshot_survives_queue_roundtrip(self):
+        from types import SimpleNamespace
+        from videotranslator.config import MODELS_MAP, normalize_audio_settings
+        from videotranslator.ui.batch_start import UIBatchStartMixin
+        from videotranslator.recovery.batch import create_batch_recovery_state
+        from videotranslator.recovery.tasks import (
+            create_task_queue_state, create_translation_task,
+            save_task_queue_state, load_task_queue_state,
+        )
+
+        def var(value):
+            return SimpleNamespace(get=lambda: value)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'source.mp4'
+            source.write_bytes(b'synthetic source')
+            state = create_task_queue_state()
+            for mode, profile in [('smart', 'music'), ('max', 'general'),
+                                  ('offline', 'it'), ('smart', None), ('fast', 'music')]:
+                with self.subTest(mode=mode, profile=profile):
+                    chosen = {'translation_quality': mode, 'translation_context_online_consent': True}
+                    if profile is not None:
+                        chosen['translation_profile'] = profile
+                    form = SimpleNamespace(
+                        var_auto_ru=var(True), combo_voice=var(''),
+                        combo_model=var(next(iter(MODELS_MAP))),
+                        var_keep=var(True), var_volume=var(30), var_review=var(True),
+                        _get_audio_settings=lambda: normalize_audio_settings(chosen),
+                    )
+                    settings, runtime = UIBatchStartMixin._snapshot_batch_settings(form)
+                    self.assertEqual(settings['audio'], runtime['audio_settings'])
+                    self.assertEqual(settings['model'], 'auto')
+                    self.assertEqual(settings['audio'].get('translation_quality'), None if mode == 'fast' else mode)
+                    self.assertEqual(settings['audio'].get('translation_context_online_consent'), True if mode == 'smart' else None)
+                    self.assertEqual(settings['audio'].get('translation_profile'), None if mode == 'fast' else profile)
+                    batch = create_batch_recovery_state([str(source)], str(root), settings)
+                    task = create_translation_task(batch)
+                    state['tasks'].append(task)
+                    settings['audio']['translation_profile'] = 'education'
+                    chosen['translation_profile'] = 'business'
+                    chosen['translation_context_online_consent'] = False
+            path = root / 'queue.json'
+            save_task_queue_state(state, path)
+            restored = load_task_queue_state(path)
+            self.assertEqual(len(restored['tasks']), 5)
+            self.assertEqual([normalize_audio_settings(task['batch_state']['settings']['audio']).get('translation_context_online_consent')
+                              for task in restored['tasks']], [True, None, None, True, None])
+            self.assertEqual(
+                [(audio.get('translation_quality'), audio.get('translation_profile'))
+                 for task in restored['tasks']
+                 for audio in [normalize_audio_settings(task['batch_state']['settings']['audio'])]],
+                [('smart', 'music'), ('max', 'general'), ('offline', 'it'), ('smart', None), (None, None)],
+            )
+            self.assertEqual(source.read_bytes(), b'synthetic source')
+
+    def test_legacy_subtitle_projection_preserves_windows_and_words(self):
+        from videotranslator.translation.context import subtitle_segments
+        rows = [{'start': 0.0, 'end': 4.2, 'source': 'Wait here until I return.',
+                 'translated': 'Ждите здесь пока я вернусь.'}]
+        groups = {(0.0, 4.2): [(0.0, 2.0, 'Wait here'), (2.2, 4.2, 'until I return.')]}
+        before = [dict(r) for r in rows]
+        projected = subtitle_segments(rows, groups)
+        self.assertEqual([(r['start'], r['end'], r['source']) for r in projected], groups[(0.0, 4.2)])
+        self.assertEqual(' '.join(r['translated'] for r in projected), rows[0]['translated'])
+        self.assertEqual(rows, before)
+
+
 class ProgressWatchdogTests(unittest.TestCase):
     def test_stalled_process_is_terminated(self):
         import subprocess

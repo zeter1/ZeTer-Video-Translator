@@ -9,6 +9,7 @@ from videotranslator.core.diagnostics import classify_exception, compact_excepti
 from videotranslator.core.io import backup_corrupt_file
 from videotranslator.recovery.batch import save_batch_recovery_state
 from videotranslator.core.settings_io import atomic_write_json, read_json
+from videotranslator.translation.context import TOPIC_PROFILES
 
 
 class UISettingsMixin:
@@ -71,6 +72,12 @@ class UISettingsMixin:
                 "loudness": int(self.var_loudness.get()),
                 "speed_limit": float(self.combo_speed.get() or TOTAL_MAX_SPEECH_SPEED),
                 "hybrid_local_first": bool(getattr(self, "var_hybrid_local_first", None).get()) if hasattr(self, "var_hybrid_local_first") else True,
+                "translation_quality": self.var_translation_quality.get() if hasattr(self, "var_translation_quality") else "fast",
+                "translation_profile": self.var_translation_profile.get() if hasattr(self, "var_translation_profile") else "auto",
+                "translation_context_online_consent": (hasattr(self, "var_translation_quality")
+                    and self.var_translation_quality.get() == "smart"
+                    and hasattr(self, "var_translation_context_online_consent")
+                    and self.var_translation_context_online_consent.get() is True),
                 "auto_install_argos_pairs": bool(getattr(self, "var_auto_install_argos", None).get()) if hasattr(self, "var_auto_install_argos") else True,
                 "local_piper_fallback": bool(getattr(self, "var_local_piper_fallback", None).get()) if hasattr(self, "var_local_piper_fallback") else True,
                 "auto_update_local_ai": bool(getattr(self, "var_auto_update_local_ai", None).get()) if hasattr(self, "var_auto_update_local_ai") else True,
@@ -149,6 +156,16 @@ class UISettingsMixin:
             self.var_denoise.set(bool(data.get("denoise", False)))
             self.var_loudness.set(loudness)
             self.combo_speed.set(f"{speed_limit:.2f}")
+            if hasattr(self, "var_translation_quality"):
+                mode = data.get("translation_quality", "fast")
+                self.var_translation_quality.set(mode if mode in ("offline", "fast", "smart", "max") else "fast")
+            if hasattr(self, "var_translation_profile"):
+                profile = data.get("translation_profile", "auto")
+                self.var_translation_profile.set(profile if profile in TOPIC_PROFILES else "auto")
+            if hasattr(self, "var_translation_context_online_consent"):
+                self.var_translation_context_online_consent.set(
+                    data.get("translation_quality") == "smart"
+                    and data.get("translation_context_online_consent") is True)
             if hasattr(self, "var_hybrid_local_first"):
                 self.var_hybrid_local_first.set(bool(data.get("hybrid_local_first", True)))
             if hasattr(self, "var_auto_install_argos"):
