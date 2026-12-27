@@ -613,14 +613,21 @@ class TranslationMixin:
                 self._alternate_offered = True
                 self._problem("local_model_suggested", message="Есть фразы для проверки в Argos.",
                               model_id="argos-en-ru")
-        if mode == "smart" and context_window and repair_records:
+        # The legacy helper writes individual provider replies immediately.
+        # For opt-in quality modes these are provisional until validation and
+        # comparison finish; isolate the writes from recoverable records.
+        provider_records = (repair_records if mode == "fast" else
+                            [(index, dict(row)) for index, row in repair_records])
+        if mode == "smart" and context_window and provider_records:
             repaired, repair_failures = self._translate_contextual_repairs(
-                records, repair_records, results, attempts)
+                records, provider_records, results, attempts)
         else:
             repaired, repair_failures = self._translate_google_records_batch(
-                repair_records, attempts=attempts, segment_func=self._translate_google_segment
-            ) if repair_records else ({}, [])
+                provider_records, attempts=attempts, segment_func=self._translate_google_segment
+            ) if provider_records else ({}, [])
         by_index = dict(repair_records)
+        repair_failures = [(index, by_index[index], exc)
+                           for index, _row, exc in repair_failures]
         for index, value in list(repaired.items()):
             original = by_index[index]["source"]
             if mode != "fast":
