@@ -65,3 +65,9 @@
 ## CHECKPOINT 11 — R4 targeted settings gates
 
 CI 52094804054, verify 161081779592: SUCCESS, 476 tests / 28 skipped / 448 passed, 0 failures/errors; package-windows skipped. Consent normalization and process/resume/queue integration passed. Added headless tests for real desktop read_form/set_option, Tk Tcl variable trace, real save/load and normalized task snapshots, legacy harness/settings, strict booleans and revocation when leaving smart. Extracted the existing Tk trace binding unchanged into a testable helper; no Windows widget rendering claimed. New tests are pending CI. R5 full project gate and synthetic FFmpeg/MP4 remain; R6 separate candidate workflow, no stable publication. No owner PC, main, README or frozen corpus changes.
+
+## CHECKPOINT 12 — R4 technical GREEN / R5–R6 candidate gates
+
+CI 52095314631, job 161083424523: completed SUCCESS, 480 tests in 24.935s, OK (skipped=28), 452 passed, 0 failures/errors. All four targeted settings tests passed. R4 technical PASS; native Windows UI acceptance pending. R2/R3 live quality remains HOLD, no new speculative changes.
+
+Candidate version 2026.12.27.28. Separate push-only branch workflow uses read-only repository permissions, exact checkout SHA, UTF-8, real FFmpeg/ffprobe and libx264, JS syntax, full verify_project with synthetic media, existing onefile build and packaged self/model tests. Generated navigation documents are retained as evidence and tracked checkout restored before packaging. Upload verified candidate with checksum and manifest only on successful gates; preserve diagnostics even on failure. No release/tag/merge/main changes and no publishing workflow dispatch. Candidate CI is not yet a PASS. External acceptance remains separate; no access to owner PC.
