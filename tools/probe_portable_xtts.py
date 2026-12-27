@@ -12,6 +12,8 @@ import urllib.request
 import zipfile
 
 from videotranslator.models.local_runtime import _CANDIDATE_METADATA, _read_lock
+from videotranslator.models.runtime_archive import (
+    RuntimeArchivePin, _install_verified_archive, runtime_tree_digest)
 from tools.lock_local_tts_runtime import build_lock
 from videotranslator.tts.local_worker import private_runtime_env
 
@@ -119,6 +121,36 @@ def verify_rebuilt(rows, actual):
     return found['docopt'][2] != expected['docopt'][2]
 
 
+def wheel_license_inventory(wheels):
+    """Actual wheel member texts/digests, not license clearance or a native audit."""
+    result = []
+    budget = 16 * 1024 * 1024
+    for path in sorted(wheels.glob('*.whl')):
+        notices, native = [], []
+        with zipfile.ZipFile(path) as wheel:
+            for item in wheel.infolist():
+                if item.is_dir():
+                    continue
+                leaf = Path(item.filename).name.upper()
+                if (leaf.startswith(('LICENSE', 'LICENCE', 'COPYING', 'NOTICE', 'COPYRIGHT'))
+                        or '.dist-info/licenses/' in item.filename.lower()):
+                    with wheel.open(item) as stream:
+                        sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+                    record = {'path': item.filename, 'bytes': item.file_size, 'sha256': sha}
+                    if item.file_size <= min(budget, 256 * 1024):
+                        record['text'] = wheel.read(item).decode('utf-8', errors='replace')
+                        budget -= item.file_size
+                    else:
+                        record['text_omitted'] = True
+                    notices.append(record)
+                if leaf.endswith(('.DLL', '.PYD', '.EXE')):
+                    with wheel.open(item) as stream:
+                        native.append({'path': item.filename, 'bytes': item.file_size,
+                                       'sha256': hashlib.file_digest(stream, 'sha256').hexdigest()})
+        result.append({'wheel': path.name, 'notices': notices, 'native': native})
+    return result
+
+
 PROBE = r'''
 import importlib.metadata as md, json, pathlib, sys, struct
 root = pathlib.Path(sys.executable).resolve().parent
@@ -157,6 +189,8 @@ def build(metadata, evidence):
             'license_review': 'pending', 'real_inference': 'not_run'}, indent=2), encoding='utf-8')
         lock_path = evidence / 'portable-requirements.txt'
         lock_path.write_text(lock, encoding='utf-8')
+        (evidence / 'wheel-license-inventory.json').write_text(json.dumps(
+            wheel_license_inventory(wheels), ensure_ascii=False, indent=2), encoding='utf-8')
         archive = root / 'python.zip'
         fetch(PYTHON_URL, archive, PYTHON_SHA, 12 * 1024 * 1024)
         initial = root / 'runtime'
@@ -170,6 +204,25 @@ def build(metadata, evidence):
         home.mkdir()
         env = private_runtime_env(relocated, home, os.environ)
         run([relocated / 'python.exe', '-I', '-B', '-c', PROBE, candidate.resolve()], env=env, cwd=home, timeout=180)
+        # Exercise the actual archive installer on the candidate, without distributing it.
+        # The pin here belongs only to this disposable, trusted build; not production approval.
+        bundle = root / 'candidate-runtime.zip'
+        tree_sha = runtime_tree_digest(relocated)
+        with zipfile.ZipFile(bundle, 'w', compression=zipfile.ZIP_STORED) as out:
+            for path in sorted(relocated.rglob('*')):
+                if path.is_file():
+                    out.write(path, path.relative_to(relocated).as_posix())
+        pin = RuntimeArchivePin(digest(bundle), tree_sha)
+        def self_test(runtime):
+            run([runtime / 'python.exe', '-I', '-B', '-c', PROBE, candidate.resolve()],
+                env=private_runtime_env(runtime, home, os.environ), cwd=home, timeout=180)
+        installed = _install_verified_archive(bundle, root / 'Installed runtime', pin, self_test)
+        self_test(installed)
+        assert runtime_tree_digest(installed) == tree_sha
+        (evidence / 'runtime-install-result.json').write_text(json.dumps({
+            'archive_sha256': pin.archive_sha256, 'tree_sha256': tree_sha,
+            'archive_install': 'pass', 'published_import': 'pass',
+            'distribution_approved': False}, indent=2), encoding='utf-8')
         (evidence / 'portable-result.json').write_text(json.dumps({'interpreter_sha256': PYTHON_SHA,
             'candidate_metadata_sha256': digest(candidate), 'docopt_rebuilt_changed': changed,
             'relocated_import': 'pass', 'native_offline': 'not_run', 'real_inference': 'not_run',

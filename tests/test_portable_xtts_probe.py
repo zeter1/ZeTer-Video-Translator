@@ -56,3 +56,17 @@ class PortableXTTSProbeTests(unittest.TestCase):
             self.assertEqual(env['HF_HOME'], str(home / 'hf'))
             self.assertNotIn('HF_TOKEN', env)
             self.assertNotIn('PYTHONPATH', env)
+
+    def test_inventory_reads_actual_notice_and_native_bytes(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with zipfile.ZipFile(root / 'fixture.whl', 'w') as archive:
+                archive.writestr('fixture.dist-info/licenses/LICENSE', 'MIT fixture')
+                archive.writestr('fixture/native.dll', b'native fixture')
+                archive.writestr('fixture/code.py', 'not evidence')
+            row, = probe.wheel_license_inventory(root)
+            notice, = row['notices']
+            dll, = row['native']
+            self.assertEqual(notice['text'], 'MIT fixture')
+            self.assertEqual(dll['sha256'], hashlib.sha256(b'native fixture').hexdigest())

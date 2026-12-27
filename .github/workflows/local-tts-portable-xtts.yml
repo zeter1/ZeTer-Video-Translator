@@ -6,6 +6,7 @@ on:
       - '.github/workflows/local-tts-portable-xtts.yml'
       - 'tools/probe_portable_xtts.py'
       - 'videotranslator/models/local_runtime.py'
+      - 'videotranslator/models/runtime_archive.py'
 permissions:
   contents: read
   actions: read
@@ -52,6 +53,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $tool -m unittest discover -s tests -p test_portable_xtts_probe.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $tool -m unittest discover -s tests -p test_runtime_archive.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $tool -m tools.probe_portable_xtts (Join-Path $original 'wheel-metadata.json') $evidence
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve metadata only, never runtime or model weights
@@ -65,5 +68,7 @@ jobs:
             ${{ runner.temp }}/xtts-portable-evidence/portable-wheel-metadata.json
             ${{ runner.temp }}/xtts-portable-evidence/portable-requirements.txt
             ${{ runner.temp }}/xtts-portable-evidence/portable-result.json
+            ${{ runner.temp }}/xtts-portable-evidence/runtime-install-result.json
+            ${{ runner.temp }}/xtts-portable-evidence/wheel-license-inventory.json
           retention-days: 7
           if-no-files-found: warn
