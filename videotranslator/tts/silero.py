@@ -1,0 +1,139 @@
+"""Local Silero v5.6 adapter. No automatic downloads or cloud fallback."""
+from __future__ import annotations
+
+from array import array
+from dataclasses import dataclass
+import hashlib
+import importlib
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import wave
+
+from videotranslator.tts.local_contract import LocalTTSError, LocalTTSRequest
+
+
+@dataclass(frozen=True)
+class SileroResult:
+    path: Path
+    sample_rate: int
+    duration: float
+    device: str
+
+
+def _check_cancel(cancelled):
+    if cancelled():
+        raise LocalTTSError("CANCELLED", "Озвучивание отменено")
+
+
+class SileroAdapter:
+    """The trusted digest must come from the verified model catalog, not user input.
+
+    Call close() when the task is finished. Inference itself is synchronous;
+    hard cancellation during native inference belongs to the worker layer.
+    """
+
+    def __init__(self, model_path: Path, trusted_sha256: str):
+        self._path = Path(model_path)
+        self._sha = trusted_sha256
+        self._lock = threading.RLock()
+        self._model = self._package = self._torch = None
+
+    def close(self):
+        with self._lock:
+            self._model = None
+            if self._package is not None:
+                self._package.close()
+                self._package = None
+            self._torch = None
+
+    def _get_model(self, request, cancelled):
+        if self._model is None:
+            # Hash exactly the private copy passed to the executable package importer.
+            package = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+            try:
+                digest = hashlib.sha256()
+                with self._path.open("rb") as source:
+                    while chunk := source.read(1024 * 1024):
+                        _check_cancel(cancelled)
+                        digest.update(chunk)
+                        package.write(chunk)
+                if digest.hexdigest() != self._sha:
+                    raise LocalTTSError("MODEL_INTEGRITY", "Контрольная сумма Silero не совпадает")
+                package.seek(0)
+                torch = importlib.import_module("torch")
+                self._model = torch.package.PackageImporter(package).load_pickle("tts_models", "model")
+                self._torch = torch
+                self._package = package
+            except LocalTTSError:
+                package.close()
+                raise
+            except FileNotFoundError:
+                package.close()
+                raise LocalTTSError("MODEL_MISSING", "Модель Silero не установлена") from None
+            except ImportError:
+                package.close()
+                raise LocalTTSError("RUNTIME_MISSING", "PyTorch недоступен") from None
+            except Exception:
+                package.close()
+                raise LocalTTSError("MODEL_LOAD_FAILED", "Не удалось загрузить модель Silero") from None
+        device = "cuda" if request.device == "cuda" else "cpu"
+        if device == "cuda" and not self._torch.cuda.is_available():
+            raise LocalTTSError("DEVICE_UNAVAILABLE", "CUDA недоступна")
+        self._model.to(device)
+        return self._model, device
+
+    def synthesize(self, request: LocalTTSRequest, output: Path, cancelled=lambda: False) -> SileroResult:
+        request.validate()
+        if request.engine != "silero" or request.model_sha256 != self._sha:
+            raise LocalTTSError("MODEL_INTEGRITY", "Модель не соответствует доверенному каталогу")
+        output = Path(output)
+        with self._lock:
+            _check_cancel(cancelled)
+            try:
+                model, device = self._get_model(request, cancelled)
+                _check_cancel(cancelled)
+                with self._torch.inference_mode():
+                    audio = model.apply_tts(text=request.text, speaker=request.voice, sample_rate=request.sample_rate)
+                values = audio.detach().cpu().tolist()
+            except LocalTTSError:
+                raise
+            except Exception as exc:
+                oom = getattr(self._torch, "OutOfMemoryError", ())
+                code = "OUT_OF_MEMORY" if isinstance(exc, oom) else "SYNTHESIS_FAILED"
+                raise LocalTTSError(code, "Не удалось синтезировать речь Silero") from None
+            _check_cancel(cancelled)
+            if not isinstance(values, list) or not values or not all(isinstance(x, (int, float)) and math.isfinite(x) for x in values):
+                raise LocalTTSError("INVALID_AUDIO", "Silero вернул некорректный звук")
+            peak = max(abs(x) for x in values)
+            if peak == 0:
+                raise LocalTTSError("INVALID_AUDIO", "Silero вернул тишину")
+            scale = 32767 / max(1.0, peak)
+            pcm = array("h", (round(x * scale) for x in values))
+            if not any(pcm):
+                raise LocalTTSError("INVALID_AUDIO", "Звук Silero слишком тихий")
+            if sys.byteorder != "little":
+                pcm.byteswap()
+            temp = None
+            try:
+                fd, temp = tempfile.mkstemp(prefix=".silero-", suffix=".wav", dir=output.parent)
+                os.close(fd)
+                with wave.open(temp, "wb") as stream:
+                    stream.setnchannels(1)
+                    stream.setsampwidth(2)
+                    stream.setframerate(request.sample_rate)
+                    stream.writeframes(pcm.tobytes())
+                _check_cancel(cancelled)
+                os.replace(temp, output)
+            except OSError:
+                raise LocalTTSError("OUTPUT_FAILED", "Не удалось сохранить звук Silero") from None
+            finally:
+                if temp is not None:
+                    try:
+                        Path(temp).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            return SileroResult(output, request.sample_rate, len(pcm) / request.sample_rate, device)

@@ -1,0 +1,98 @@
+"""Silero adapter boundary tests; fake tensor/model, never real inference."""
+import hashlib
+from contextlib import nullcontext
+from types import SimpleNamespace
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import wave
+from dataclasses import replace
+
+from videotranslator.tts.local_contract import LocalTTSRequest, LocalTTSError, SILERO_VOICES
+from videotranslator.tts.silero import SileroAdapter
+
+
+class FakeTensor:
+    def __init__(self, values):
+        self.values = values
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def tolist(self):
+        return self.values
+
+
+class FakeModel:
+    def __init__(self):
+        self.values = [0.0, 0.25, -0.5] * 100
+        self.calls = []
+
+    def apply_tts(self, **kw):
+        self.calls.append(kw)
+        return FakeTensor(self.values)
+
+
+class SileroAdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.path = self.root / "model.pt"
+        self.path.write_bytes(b"synthetic-model")
+        self.sha = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        self.request = LocalTTSRequest("Ёжик, 12 яблок.", "ru", "silero", "aidar",
+                                       self.sha, "v5_6_ru", license_accepted=True)
+        self.output = self.root / "output.wav"
+        self.model = FakeModel()
+
+    def test_all_voices_write_valid_pcm(self):
+        adapter = SileroAdapter(self.path, self.sha)
+        with patch.object(adapter, "_torch", SimpleNamespace(inference_mode=nullcontext)), \
+                patch.object(adapter, "_get_model", return_value=(self.model, "cpu")):
+            for voice in SILERO_VOICES:
+                request = replace(self.request, voice=voice)
+                result = adapter.synthesize(request, self.output)
+                with wave.open(str(self.output), "rb") as stream:
+                    self.assertEqual((stream.getnchannels(), stream.getsampwidth(), stream.getframerate()), (1, 2, 24000))
+                    self.assertEqual(stream.getnframes(), 300)
+                self.assertEqual(result.device, "cpu")
+                self.assertEqual(result.duration, 300 / 24000)
+        self.assertEqual([x["speaker"] for x in self.model.calls], list(SILERO_VOICES))
+
+    def test_bad_model_hash_refused_before_runtime_import(self):
+        self.path.write_bytes(b"corrupt")
+        adapter = SileroAdapter(self.path, self.sha)
+        with patch("videotranslator.tts.silero.importlib.import_module") as importer:
+            with self.assertRaises(LocalTTSError) as exc:
+                adapter.synthesize(self.request, self.output)
+        self.assertEqual(exc.exception.code, "MODEL_INTEGRITY")
+        importer.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_cancel_does_not_replace_destination(self):
+        self.output.write_bytes(b"keep")
+        adapter = SileroAdapter(self.path, self.sha)
+        with patch.object(adapter, "_torch", SimpleNamespace(inference_mode=nullcontext)), \
+                patch.object(adapter, "_get_model", return_value=(self.model, "cpu")):
+            with self.assertRaises(LocalTTSError) as exc:
+                adapter.synthesize(self.request, self.output, cancelled=lambda: True)
+        self.assertEqual(exc.exception.code, "CANCELLED")
+        self.assertEqual(self.output.read_bytes(), b"keep")
+        self.assertFalse(self.model.calls)
+
+    def test_bad_audio_does_not_replace_destination(self):
+        self.output.write_bytes(b"keep")
+        adapter = SileroAdapter(self.path, self.sha)
+        with patch.object(adapter, "_torch", SimpleNamespace(inference_mode=nullcontext)), \
+                patch.object(adapter, "_get_model", return_value=(self.model, "cpu")):
+            for values in ([], [0.0], [float("nan")], [float("inf")]):
+                self.model.values = values
+                with self.assertRaises(LocalTTSError) as exc:
+                    adapter.synthesize(self.request, self.output)
+                self.assertEqual(exc.exception.code, "INVALID_AUDIO")
+                self.assertEqual(self.output.read_bytes(), b"keep")
