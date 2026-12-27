@@ -768,7 +768,10 @@ class ProcessMixin:
                     30 + int(processed / max(1, total_segments) * 22),
                     f"Перевод пачки {batch_no}/{len(batches)} (сегменты {first_index}-{last_index})...",
                 )
-                results, batch_failures = self.translate_records_batch(batch, attempts=2)
+                if translation_quality == "smart":
+                    results, batch_failures = self.translate_records_batch(batch, attempts=2, context_window=True)
+                else:
+                    results, batch_failures = self.translate_records_batch(batch, attempts=2)
                 for idx, record in batch:
                     value = (results.get(idx) or "").strip()
                     if value:
@@ -900,9 +903,10 @@ class ProcessMixin:
                 except Exception:
                     pass
 
-                retry_batches = split_translation_batches([
-                    (idx, record) for idx, record, _exc in failed_records
-                ])
+                retry_records = [(idx, record) for idx, record, _exc in failed_records]
+                retry_batches = (split_translation_batches(retry_records, context_segments=segs)
+                                 if translation_quality in ("smart", "max")
+                                 else split_translation_batches(retry_records))
                 still_failed = []
                 retry_provider_failure_streak = 0
                 for retry_batch_no, retry_batch in enumerate(retry_batches, 1):
@@ -914,7 +918,10 @@ class ProcessMixin:
                         f"Повтор перевода пачки {retry_batch_no}/{len(retry_batches)} "
                         f"(сегменты {first_index}-{last_index})...",
                     )
-                    results, retry_failures = self.translate_records_batch(retry_batch, attempts=2)
+                    if translation_quality == "smart":
+                        results, retry_failures = self.translate_records_batch(retry_batch, attempts=2, context_window=True)
+                    else:
+                        results, retry_failures = self.translate_records_batch(retry_batch, attempts=2)
                     for idx, record in retry_batch:
                         value = (results.get(idx) or "").strip()
                         if value:
