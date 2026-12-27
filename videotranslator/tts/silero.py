@@ -7,6 +7,7 @@ import hashlib
 import importlib
 import math
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -27,6 +28,44 @@ class SileroResult:
 def _check_cancel(cancelled):
     if cancelled():
         raise LocalTTSError("CANCELLED", "Озвучивание отменено")
+
+
+
+# Conservative initial character limit; real model/quality validation is pending.
+_MAX_SEGMENT_CHARS = 400
+
+
+def _segments(text):
+    """Prefer sentence boundaries, then word boundaries; never discard text."""
+    while len(text) > _MAX_SEGMENT_CHARS:
+        window = text[:_MAX_SEGMENT_CHARS + 1]
+        boundaries = [m.start() for m in re.finditer(r"\s+", window)
+                      if 0 < m.start() <= _MAX_SEGMENT_CHARS]
+        sentences = [i for i in boundaries if window[i - 1] in ".!?…"
+                     and i >= _MAX_SEGMENT_CHARS // 2]
+        cut = (sentences or boundaries or [_MAX_SEGMENT_CHARS])[-1]
+        chunk = text[:cut].strip()
+        if chunk:
+            yield chunk
+        text = text[cut:].lstrip()
+    if text.strip():
+        yield text.strip()
+
+
+def _to_pcm(values):
+    if not isinstance(values, list) or not values or not all(
+            isinstance(x, (int, float)) and math.isfinite(x) for x in values):
+        raise LocalTTSError("INVALID_AUDIO", "Silero вернул некорректный звук")
+    peak = max(abs(x) for x in values)
+    if peak == 0:
+        raise LocalTTSError("INVALID_AUDIO", "Silero вернул тишину")
+    scale = 32767 / max(1.0, peak)
+    pcm = array("h", (round(x * scale) for x in values))
+    if not any(pcm):
+        raise LocalTTSError("INVALID_AUDIO", "Звук Silero слишком тихий")
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    return pcm
 
 
 class SileroAdapter:
@@ -93,47 +132,44 @@ class SileroAdapter:
         output = Path(output)
         with self._lock:
             _check_cancel(cancelled)
+            temp = None
+            frames = 0
             try:
                 model, device = self._get_model(request, cancelled)
                 _check_cancel(cancelled)
-                with self._torch.inference_mode():
-                    audio = model.apply_tts(text=request.normalized_text, speaker=request.voice, sample_rate=request.sample_rate)
-                values = audio.detach().cpu().tolist()
-            except LocalTTSError:
-                raise
-            except Exception as exc:
-                oom = getattr(self._torch, "OutOfMemoryError", ())
-                code = "OUT_OF_MEMORY" if isinstance(exc, oom) else "SYNTHESIS_FAILED"
-                raise LocalTTSError(code, "Не удалось синтезировать речь Silero") from None
-            _check_cancel(cancelled)
-            if not isinstance(values, list) or not values or not all(isinstance(x, (int, float)) and math.isfinite(x) for x in values):
-                raise LocalTTSError("INVALID_AUDIO", "Silero вернул некорректный звук")
-            peak = max(abs(x) for x in values)
-            if peak == 0:
-                raise LocalTTSError("INVALID_AUDIO", "Silero вернул тишину")
-            scale = 32767 / max(1.0, peak)
-            pcm = array("h", (round(x * scale) for x in values))
-            if not any(pcm):
-                raise LocalTTSError("INVALID_AUDIO", "Звук Silero слишком тихий")
-            if sys.byteorder != "little":
-                pcm.byteswap()
-            temp = None
-            try:
                 fd, temp = tempfile.mkstemp(prefix=".silero-", suffix=".wav", dir=output.parent)
                 os.close(fd)
                 with wave.open(temp, "wb") as stream:
                     stream.setnchannels(1)
                     stream.setsampwidth(2)
                     stream.setframerate(request.sample_rate)
-                    stream.writeframes(pcm.tobytes())
+                    for chunk in _segments(request.normalized_text):
+                        _check_cancel(cancelled)
+                        with self._torch.inference_mode():
+                            audio = model.apply_tts(text=chunk, speaker=request.voice,
+                                                    sample_rate=request.sample_rate)
+                        _check_cancel(cancelled)
+                        pcm = _to_pcm(audio.detach().cpu().tolist())
+                        del audio
+                        stream.writeframesraw(pcm.tobytes())
+                        frames += len(pcm)
+                        del pcm
+                if not frames:
+                    raise LocalTTSError("INVALID_AUDIO", "Silero вернул некорректный звук")
                 _check_cancel(cancelled)
                 os.replace(temp, output)
+            except LocalTTSError:
+                raise
             except OSError:
                 raise LocalTTSError("OUTPUT_FAILED", "Не удалось сохранить звук Silero") from None
+            except Exception as exc:
+                oom = getattr(self._torch, "OutOfMemoryError", ())
+                code = "OUT_OF_MEMORY" if isinstance(exc, MemoryError) or isinstance(exc, oom) else "SYNTHESIS_FAILED"
+                raise LocalTTSError(code, "Не удалось синтезировать речь Silero") from None
             finally:
                 if temp is not None:
                     try:
                         Path(temp).unlink(missing_ok=True)
                     except OSError:
                         pass
-            return SileroResult(output, request.sample_rate, len(pcm) / request.sample_rate, device)
+            return SileroResult(output, request.sample_rate, frames / request.sample_rate, device)
