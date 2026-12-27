@@ -39,9 +39,9 @@ class MixReviewController:
             raise ValueError("inactive mix review")
         if mode not in ("mix", "original", "voice"):
             raise ValueError("invalid monitor mode")
+        self.ready = None
         if changes:
             self.session.revise(self.token, **changes)
-        self.ready = None
         self.ticket = self.worker.request(self.token, mode, playback_format=self.format)
         return self.ticket
 
@@ -70,6 +70,7 @@ class DesktopMixReview:
         self.controller = MixReviewController(desktop.app, session, done, result, "m4a")
         self.handle = None
         self.mode = "mix"
+        self.request_id = 0
         desktop.media.begin_audio_task(self.controller.token, self.controller.worker.directory)
 
     def start(self):
@@ -87,7 +88,7 @@ class DesktopMixReview:
         c = self.controller
         ticket = c.request(mode, changes)
         self.desktop.post("mixState", dict(token=c.token, ticket=ticket,
-                          mode=mode, **c.settings()))
+                          requestId=self.request_id, mode=mode, **c.settings()))
 
     def apply(self, obj):
         c = self.controller
@@ -97,6 +98,9 @@ class DesktopMixReview:
         if action == "cancel":
             self.end()
         elif action == "render":
+            request_id = obj.get("requestId")
+            if type(request_id) is not int or request_id <= self.request_id:
+                raise ValueError("stale render request")
             choices = obj.get("choices")
             if not isinstance(choices, dict) or set(choices) != {"keep", "original", "voice", "duck"}:
                 raise ValueError("invalid mix controls")
@@ -104,11 +108,16 @@ class DesktopMixReview:
                            voice_volume_pct=choices["voice"])
             if choices["duck"] is not None:
                 changes["requested_ducking"] = choices["duck"]
+            self.request_id = request_id
             try:
                 self.request(obj.get("mode"), changes)
             except (ValueError, OSError) as exc:
-                self.desktop.post("mixError", dict(token=c.token, message=str(exc)))
+                c.ready = None
+                c.ticket = None
+                self.desktop.post("mixError", dict(token=c.token, requestId=self.request_id, message=str(exc)))
         elif action == "accept":
+            if not self.handle or obj.get("requestId") != self.request_id:
+                raise ValueError("preview playback is not registered")
             plan = c.accept(obj.get("ticket"))
             self.end(plan)
         else:
@@ -123,14 +132,15 @@ class DesktopMixReview:
         if result is None:
             return
         if result.error:
-            self.desktop.post("mixError", dict(token=c.token, message=result.error))
+            self.desktop.post("mixError", dict(token=c.token, requestId=self.request_id, message=result.error))
             return
         try:
             self.handle = self.desktop.media.register_audio(c.token, result.path)
             self.desktop.post("mixReady", dict(token=c.token, ticket=result.ticket,
-                              id=self.handle, mode=result.mode))
+                              requestId=self.request_id, id=self.handle, mode=result.mode))
         except (ValueError, OSError) as exc:
-            self.desktop.post("mixError", dict(token=c.token, message=str(exc)))
+            c.ready = None
+            self.desktop.post("mixError", dict(token=c.token, requestId=self.request_id, message=str(exc)))
 
     def end(self, plan=None, reopen=False):
         c = self.controller
