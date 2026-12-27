@@ -133,6 +133,39 @@ class Media:
         stat = path.stat()
         return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
+    @staticmethod
+    def _opened_audio_identity(stream):
+        """Check the actual Windows handle, not a path that can change after stat."""
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.DuplicateHandle.argtypes = (
+            wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+            ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, wintypes.BOOL,
+            wintypes.DWORD)
+        kernel.DuplicateHandle.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        process = kernel.GetCurrentProcess()
+        handle = stream.SafeFileHandle.DangerousGetHandle().ToInt64()
+        duplicate = wintypes.HANDLE()
+        if not kernel.DuplicateHandle(process, handle, process, ctypes.byref(duplicate),
+                                      0, False, 2):  # DUPLICATE_SAME_ACCESS
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            fd = msvcrt.open_osfhandle(duplicate.value, os.O_RDONLY | os.O_BINARY)
+        except Exception:
+            kernel.CloseHandle(duplicate)
+            raise
+        try:
+            stat = os.fstat(fd)
+            return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+        finally:
+            os.close(fd)
+
     def register_audio(self, task_id, path):
         with self._audio_lock:
             if self.stop.is_set() or task_id != self._audio_task or self._audio_directory is None:
@@ -251,6 +284,8 @@ class Media:
             from System import Array, Byte
             video = FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)
             try:
+                if audio is not None and self._opened_audio_identity(video) != identity:
+                    return None
                 size = video.Length
                 raw = str(request.Headers.GetHeader("Range")) if request.Headers.Contains("Range") else ""
                 bounds = video_range(raw, size)
