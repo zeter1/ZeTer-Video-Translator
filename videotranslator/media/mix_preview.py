@@ -136,9 +136,11 @@ class MixPreviewSession:
                     value = changes[key]
                     if type(value) is not int or not low <= value <= high:
                         raise ValueError("invalid mix volume")
-            for key in ("keep_original", "requested_ducking"):
-                if key in changes and type(changes[key]) is not bool:
-                    raise ValueError("invalid mix switch")
+            if "keep_original" in changes and type(changes["keep_original"]) is not bool:
+                raise ValueError("invalid mix switch")
+            if ("requested_ducking" in changes and changes["requested_ducking"] is not None
+                    and type(changes["requested_ducking"]) is not bool):
+                raise ValueError("invalid ducking switch")
             candidate = replace(self._plan, **changes)
             if candidate.keep_original and candidate.audio_stream_index is None:
                 raise ValueError("original audio stream unavailable")
@@ -151,6 +153,10 @@ class MixPreviewSession:
             else:
                 raise ValueError("ducking capability has not been resolved")
             candidate = replace(candidate, effective_ducking=effective)
+            # Monitoring the same choices must preserve the accepted-plan identity;
+            # the worker independently cancels and tickets superseded renders.
+            if candidate == self._plan:
+                return self._generation
             self._cancel.set()
             self._generation += 1
             self._cancel = _RenderCancellation(self._parent_cancel)
