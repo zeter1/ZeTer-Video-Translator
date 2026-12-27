@@ -1,0 +1,104 @@
+name: Local TTS CPU runtime candidate locks
+
+on:
+  push:
+    branches: [feature/local-tts-engines]
+    paths:
+      - '.github/workflows/local-tts-runtime-lock.yml'
+      - 'tools/lock_local_tts_runtime.py'
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: xtts
+            package: coqui-tts==0.29.0
+            module: TTS.tts.models.xtts
+          - engine: f5
+            package: f5-tts==1.2.1
+            module: f5_tts.infer.utils_infer
+    env:
+      PYTHONUTF8: '1'
+      ENGINE_SPEC: ${{ matrix.package }}
+      ENGINE_MODULE: ${{ matrix.module }}
+      ENGINE_ID: ${{ matrix.engine }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Resolve Windows x64 CPU wheels without model downloads
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP "tts-lock-$env:ENGINE_ID"
+          $cpu = Join-Path $root 'cpu'
+          $wheels = Join-Path $root 'wheelhouse'
+          $evidence = Join-Path $root 'evidence'
+          New-Item -ItemType Directory -Path $cpu,$wheels,$evidence | Out-Null
+          git rev-parse HEAD | Out-File (Join-Path $evidence 'checkout.txt') -Encoding utf8
+          python -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple 'packaging==25.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Explicit local wheel paths prevent PyPI from silently selecting another Torch build.
+          python -m pip --isolated download --disable-pip-version-check --no-cache-dir --only-binary=:all: --no-deps --index-url https://download.pytorch.org/whl/cpu --dest $cpu 'torch==2.11.0' 'torchaudio==2.11.0' 'torchvision==0.26.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cpuWheels = @(Get-ChildItem $cpu -Filter '*.whl' | ForEach-Object FullName)
+          if ($cpuWheels.Count -ne 3) { throw 'Expected three explicit CPU wheels' }
+          python -m pip --isolated download --disable-pip-version-check --no-cache-dir --only-binary=:all: --index-url https://pypi.org/simple --dest $wheels @cpuWheels $env:ENGINE_SPEC 'torchcodec==0.11.1'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/lock_local_tts_runtime.py --wheelhouse $wheels --output $evidence
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Reinstall exclusively from locked local wheels and check imports
+        shell: pwsh
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          HF_DATASETS_OFFLINE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP "tts-lock-$env:ENGINE_ID"
+          $wheels = Join-Path $root 'wheelhouse'
+          $evidence = Join-Path $root 'evidence'
+          python -m venv (Join-Path $root 'venv')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = Join-Path $root 'venv/Scripts/python.exe'
+          & $python -m pip --isolated install --disable-pip-version-check --no-index --find-links $wheels --require-hashes -r (Join-Path $evidence 'requirements-lock.txt')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:HF_HOME = Join-Path $root 'empty-hf-home'
+          @'
+          import importlib, importlib.metadata, os, sys
+          def guard(event, args):
+              if event in ('socket.connect', 'socket.getaddrinfo', 'socket.gethostbyname', 'socket.gethostbyname_ex'):
+                  raise RuntimeError('Python network access denied during import probe')
+          sys.addaudithook(guard)
+          import torch, torchaudio
+          assert torch.version.cuda is None and not torch.cuda.is_available()
+          assert torch.ones(3, device='cpu').sum().item() == 3
+          importlib.import_module(os.environ['ENGINE_MODULE'])
+          print('IMPORT_OK', os.environ['ENGINE_SPEC'], torch.__version__, torchaudio.__version__)
+          print('No weights, no inference; Python network guard is not native offline proof.')
+          '@ | & $python -I -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Keep candidate lock metadata only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: local-tts-runtime-lock-${{ matrix.engine }}
+          path: |
+            ${{ runner.temp }}/tts-lock-${{ matrix.engine }}/evidence/checkout.txt
+            ${{ runner.temp }}/tts-lock-${{ matrix.engine }}/evidence/requirements-lock.txt
+            ${{ runner.temp }}/tts-lock-${{ matrix.engine }}/evidence/wheel-metadata.json
+          if-no-files-found: warn
+          retention-days: 30

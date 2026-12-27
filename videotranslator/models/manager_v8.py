@@ -477,6 +477,8 @@ class RuntimeModelManager:
                 raise ModelChecksumError(config_path, item["config_sha256"], actual, url=item.get("config_url", ""))
 
     def _item_path(self, item: dict) -> Path:
+        if item.get("type") == "local_tts":
+            return self.root / "local_tts" / item["engine"] / item["source_revision"]
         if item.get("type") == "voice":
             return self.root / "piper" / "voices" / item["id"]
         if item.get("id") == "piper-engine":
@@ -1190,6 +1192,22 @@ class RuntimeModelManager:
                         shutil.rmtree(transient)
                         removed = True
             return removed
+
+    def prepare_local_package(self, engine, version, **kwargs):
+        """Internal model-file preparation; runtime readiness is separate."""
+        from videotranslator.models.local_packages import prepare
+
+        return prepare(self, engine, version, **kwargs)
+
+    def local_package_status(self, engine, version, **kwargs):
+        from videotranslator.models.local_packages import status
+
+        return status(self, engine, version, **kwargs)
+
+    def remove_local_package(self, engine, version):
+        from videotranslator.models.local_packages import remove
+
+        return remove(self, engine, version)
 
     def resolve_installed_silero(self, voice: str, *, license_accepted=False, cancelled=lambda: False):
         """Internal source-preview path; not an installation or public catalog entry."""
