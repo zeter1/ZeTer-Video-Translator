@@ -7,7 +7,7 @@ from pathlib import Path
 import wave
 
 from videotranslator.config import SAMPLE_RATE, normalize_audio_settings
-from videotranslator.media.audio import neutral_voice_gain_filter
+from videotranslator.media.audio import neutral_voice_gain_filter, build_original_voice_mix_tail
 from videotranslator.recovery.stages import _identity, _check_audio
 from videotranslator.sync.pause import sanitize_pause_plan, pause_frame_counts
 
@@ -90,3 +90,25 @@ def build_neutral_mix_plan(source, voice, *, timing, audio_stream_index, video_d
         normalize_audio_settings({"voice_volume_pct": voice_volume_pct})["voice_volume_pct"],
         requested_ducking, bool(effective_ducking),
     )
+
+
+
+def ordinary_audio_graph(original_audio, keep_original, orig_vol_pct, voice_filter, duck_original):
+    """One continuous ordinary audio graph shared by preview and export."""
+    if keep_original:
+        original_volume = max(0.0, min(1.0, float(orig_vol_pct) / 100.0))
+        filter_complex = (
+            f"{original_audio}volume={original_volume:.4f},"
+            f"aresample={SAMPLE_RATE}:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo[orig];"
+            f"[1:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"{voice_filter}[ru];"
+            + build_original_voice_mix_tail(
+                "[orig]", "[ru]", duck_original=duck_original, label_prefix="final_duck"
+            )
+        )
+    else:
+        filter_complex = (
+            f"[1:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"{voice_filter}[aout]"
+        )
+    return filter_complex
