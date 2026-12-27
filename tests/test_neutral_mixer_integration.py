@@ -209,11 +209,18 @@ class NeutralMixerRoutingTests(unittest.TestCase):
                       "audio": {"index": 1, "start_time": 0.0, "duration": 2.0}}
             stack.enter_context(patch.object(final_video, "probe_media_timing", return_value=timing))
             stack.enter_context(patch.object(final_video, "ffmpeg_has_filter", return_value=True))
+            from videotranslator.media.mix_preview import MixTaskSnapshot
+            entry = {}
+            persist = Mock(return_value=True)
+            state = MixTaskSnapshot("durable-task", 1, entry, persist)
             cancelled_review = Mock(return_value=None)
             with patch.object(vt, "assemble_final_video") as initial:
-                self.assertFalse(first.process(*args, audio_settings=settings, mix_preview=cancelled_review))
+                self.assertFalse(first.process(*args, audio_settings=settings, mix_preview=cancelled_review,
+                                               mix_preview_state=state))
                 cancelled_review.assert_called_once()
                 initial.assert_not_called()
+            self.assertNotIn("accepted_mix", entry)
+            persist.assert_not_called()
             first.build_timeline.assert_called_once()
             second = translator()
             second.build_timeline = Mock(side_effect=AssertionError("repeated TTS"))
@@ -225,16 +232,35 @@ class NeutralMixerRoutingTests(unittest.TestCase):
                 accepted.append(plan)
                 return plan
             def assemble(*args, **kwargs):
-                self.assertEqual(len(accepted), 1)
-                self.assertIs(kwargs["accepted_mix_plan"], accepted[0])
-                self.assertEqual(accepted[0].voice_volume_pct, 150)
-                self.assertEqual(accepted[0].original_volume_pct, 60)
-                accepted[0].assert_current(args[2], args[3])
+                self.assertIs(kwargs["accepted_mix_plan"], accepted[-1])
+                self.assertEqual(accepted[-1].voice_volume_pct, 150)
+                self.assertEqual(accepted[-1].original_volume_pct, 60)
+                accepted[-1].assert_current(args[2], args[3])
+                self.assertIn("accepted_mix", entry)
+                self.assertEqual(persist.call_count, len(accepted))
+                if len(accepted) == 1:
+                    raise vt.CancelledError()
                 target.write_bytes(b"fixture publication")
                 return str(target)
             with patch.object(vt, "assemble_final_video", side_effect=assemble):
-                self.assertTrue(second.process(*args, audio_settings=settings, mix_preview=review))
+                self.assertFalse(second.process(*args, audio_settings=settings, mix_preview=review,
+                                                mix_preview_state=state))
             second.build_timeline.assert_not_called()
+            self.assertFalse(target.exists())
+            # JSON round trip models a new process and durable task reload.
+            restored_entry = json.loads(json.dumps(entry))
+            third = translator()
+            third.build_timeline = Mock(side_effect=AssertionError("repeated TTS on accepted-mix recovery"))
+            def restored_review(session):
+                generation, plan, _ = session.snapshot(session.task_id)
+                self.assertEqual((plan.original_volume_pct, plan.voice_volume_pct), (60, 150))
+                accepted.append(session.accept(session.task_id, generation))
+                return accepted[-1]
+            restored_state = MixTaskSnapshot("durable-task", 1, restored_entry, persist)
+            with patch.object(vt, "assemble_final_video", side_effect=assemble):
+                self.assertTrue(third.process(*args, audio_settings=settings, mix_preview=restored_review,
+                                              mix_preview_state=restored_state))
+            third.build_timeline.assert_not_called()
             self.assertEqual(mocks["get_whisper_model"].call_count, 1)
             self.assertEqual(mocks["extract_audio_for_whisper"].call_count, 1)
             self.assertIn("voice_checkpoint_restored", events)
@@ -420,6 +446,20 @@ class NeutralMixerMediaTests(unittest.TestCase):
                 voice = self.voice(2.4 + sum(p["duration"] for p in inserted))
                 out, _ = self.render(name, voice, 100, keep=True, stream=2,
                                      reencode=reencode, pauses=inserted, fragment=fragment)
+                from videotranslator.media.mix_plan import build_neutral_mix_plan
+                from videotranslator.media.mix_preview import render_audio_preview
+                plan = build_neutral_mix_plan(
+                    self.source, voice, timing=timing, audio_stream_index=2,
+                    video_duration=2.4, final_duration=2.4 + sum(p["duration"] for p in inserted),
+                    pauses=inserted, keep_original=True, original_volume_pct=50,
+                    voice_volume_pct=100, requested_ducking=False, effective_ducking=False)
+                preview = self.root / (name + "-preview.m4a")
+                render_audio_preview(self.ffmpeg, self.ffprobe, self.source, voice, preview,
+                                     self.root, plan)
+                for at in (0.12, 0.65, 1.1, 1.82):
+                    for actual, expected in zip(self.amplitudes(preview, at, 0.10, background_freq=880),
+                                                self.amplitudes(out, at, 0.10, background_freq=880)):
+                        self.assertAlmostEqual(actual, expected, delta=0.012)
                 early = self.amplitudes(out, 0.12, background_freq=880)
                 later = self.amplitudes(out, 1.1, background_freq=880)
                 self.assertLess(early[0], 0.008)
@@ -554,6 +594,84 @@ class NeutralMixerMediaTests(unittest.TestCase):
         self.assertFalse(output.exists())
 
 
+    def test_preview_pcm_parity_and_cancellation_during_publication(self):
+        from videotranslator.media import mix_preview
+        from videotranslator.media.mix_plan import build_neutral_mix_plan
+        from videotranslator.core.cancel import CancelledError
+        voice = self.voice(2.4)
+        plan = build_neutral_mix_plan(
+            self.source, voice, timing=final_video.probe_media_timing(
+                self.ffprobe, str(self.source), audio_stream_index=1, first_audio=True),
+            audio_stream_index=1, video_duration=2.4, final_duration=2.4, pauses=[],
+            keep_original=True, original_volume_pct=50, voice_volume_pct=100,
+            requested_ducking=False, effective_ducking=False)
+        wav = self.root / "classic.wav"
+        mix_preview.render_audio_preview(self.ffmpeg, self.ffprobe, self.source, voice, wav, self.root, plan)
+        with wave.open(str(wav), "rb") as audio:
+            self.assertEqual((audio.getnchannels(), audio.getsampwidth(), audio.getframerate()), (2, 2, 44100))
+            self.assertAlmostEqual(audio.getnframes() / audio.getframerate(), 2.4, delta=0.002)
+        out, _ = self.render("classic-compare", voice, 100, keep=True)
+        for actual, expected in zip(self.amplitudes(wav, 1.0), self.amplitudes(out, 1.0)):
+            self.assertAlmostEqual(actual, expected, delta=0.012)
+        cancel = threading.Event()
+        output = self.root / "cancel-rename.m4a"
+        real_replace = os.replace
+        def replace_and_cancel(src, dst):
+            real_replace(src, dst)
+            if Path(dst) == output:
+                cancel.set()
+        with patch.object(mix_preview.os, "replace", side_effect=replace_and_cancel):
+            with self.assertRaises(CancelledError):
+                mix_preview.render_audio_preview(self.ffmpeg, self.ffprobe, self.source, voice,
+                                                 output, self.root, plan, cancel_event=cancel)
+        self.assertFalse(output.exists())
+        self.assertFalse(list(self.root.glob(".mix-preview-*")))
+
+    def test_preview_cancels_running_ffmpeg_and_cleans_candidate(self):
+        from videotranslator.media import mix_preview
+        from videotranslator.media.mix_plan import build_neutral_mix_plan
+        from videotranslator.core.cancel import CancelledError
+        voice = self.voice(2.4)
+        plan = build_neutral_mix_plan(
+            self.source, voice, timing=final_video.probe_media_timing(
+                self.ffprobe, str(self.source), audio_stream_index=1, first_audio=True),
+            audio_stream_index=1, video_duration=2.4, final_duration=2.4, pauses=[],
+            keep_original=True, original_volume_pct=50, voice_volume_pct=100,
+            requested_ducking=False, effective_ducking=False)
+        cancel = threading.Event()
+        output = self.root / "cancel-running.m4a"
+        real_run = mix_preview.run_subprocess
+        real_popen = subprocess.Popen
+        started = []
+        timers = []
+        def slow(cmd, **kwargs):
+            if "-filter_complex" in cmd:
+                cmd = list(cmd)
+                cmd.insert(cmd.index("-i"), "-re")
+            return real_run(cmd, **kwargs)
+        def popen(cmd, *args, **kwargs):
+            child = real_popen(cmd, *args, **kwargs)
+            if "-re" in cmd:
+                def stop():
+                    started.append(child.poll() is None)
+                    cancel.set()
+                timer = threading.Timer(0.35, stop)
+                timers.append(timer)
+                timer.start()
+            return child
+        try:
+            with patch.object(mix_preview, "run_subprocess", side_effect=slow), patch.object(subprocess, "Popen", side_effect=popen):
+                with self.assertRaises(CancelledError):
+                    mix_preview.render_audio_preview(self.ffmpeg, self.ffprobe, self.source, voice,
+                                                     output, self.root, plan, cancel_event=cancel)
+        finally:
+            for timer in timers:
+                timer.join(5)
+        self.assertEqual(started, [True])
+        self.assertFalse(output.exists())
+        self.assertFalse(list(self.root.glob(".mix-preview-*")))
+
+
 class MixPreviewContractTests(unittest.TestCase):
     def plan(self):
         from videotranslator.media.mix_plan import NeutralMixPlan
@@ -677,6 +795,86 @@ class MixPreviewContractTests(unittest.TestCase):
                 session.close()
                 worker.close()
             self.assertFalse(worker.directory.exists())
+
+    def test_durable_mix_snapshot_rejects_cross_task_file_and_changed_proof(self):
+        from dataclasses import replace
+        from videotranslator.media.mix_preview import MixTaskSnapshot
+        from videotranslator.recovery.stages import _digest
+        entry = {}
+        save = Mock(return_value=True)
+        state = MixTaskSnapshot("durable-task", 1, entry, save)
+        plan = self.plan()
+        proof = {"manifest": "a", "source_sha256": "b", "voice_sha256": "c"}
+        accepted = replace(plan, original_volume_pct=77, voice_volume_pct=130)
+        state.commit(accepted, proof)
+        save.assert_called_once()
+        loaded = json.loads(json.dumps(entry))
+        fresh = MixTaskSnapshot("durable-task", 1, loaded, save)
+        # A recovered voice can have a different inode, but must have the same digest.
+        self.assertEqual(fresh.restore(replace(plan, voice_identity=("recovered", 5)), proof),
+                         dict(keep_original=True, original_volume_pct=77, voice_volume_pct=130,
+                              requested_ducking=False))
+        for task, index in (("other", 1), ("durable-task", 2)):
+            self.assertIsNone(MixTaskSnapshot(task, index, loaded, save).restore(plan, proof))
+        for key in proof:
+            self.assertIsNone(fresh.restore(plan, dict(proof, **{key: "changed"})))
+        self.assertIsNone(fresh.restore(replace(plan, final_duration=3.0), proof))
+        self.assertIsNone(fresh.restore(replace(plan, source_identity=("other",)), proof))
+        loaded["accepted_mix"]["payload"]["choices"]["voice_volume_pct"] = 999
+        self.assertIsNone(fresh.restore(plan, proof))
+        loaded["accepted_mix"]["hash"] = _digest(loaded["accepted_mix"]["payload"])
+        self.assertIsNone(fresh.restore(plan, proof))  # hash alone does not validate values
+        previous = json.loads(json.dumps(entry))
+        save.return_value = False
+        with self.assertRaises(OSError):
+            state.commit(replace(accepted, voice_volume_pct=100), proof)
+        self.assertEqual(entry, previous)
+
+    def test_controller_rejects_stale_solo_and_cross_task_acceptance(self):
+        from videotranslator.media.mix_preview import MixPreviewSession, PreviewResult
+        from videotranslator.ui.mix_review import MixReviewController
+        app = SimpleNamespace(_active_task_id="task", _closing=False, _cancel_event=threading.Event())
+        session = MixPreviewSession("capability", self.plan())
+        self.addCleanup(session.close)
+        worker = Mock()
+        worker.request.side_effect = [1, 2, 3]
+        session.worker = Mock(return_value=worker)
+        controller = MixReviewController(app, session, threading.Event(), {}, "m4a")
+        controller.request("mix")
+        with self.assertRaises(ValueError):
+            controller.accept(1)
+        worker.poll.return_value = PreviewResult(1, 0, "mix", path="fixture.m4a")
+        controller.poll()
+        controller.request("voice", {"voice_volume_pct": 150})
+        with self.assertRaises(ValueError):
+            controller.accept(1)
+        worker.poll.return_value = PreviewResult(2, 1, "voice", path="fixture.m4a")
+        controller.poll()
+        with self.assertRaises(ValueError):
+            controller.accept(2)
+        controller.request("mix")
+        worker.poll.return_value = PreviewResult(3, 1, "mix", path="fixture.m4a")
+        controller.poll()
+        app._active_task_id = "other"
+        with self.assertRaises(ValueError):
+            controller.accept(3)
+        app._active_task_id = "task"
+        self.assertEqual(controller.accept(3).voice_volume_pct, 150)
+
+    def test_windows_wave_player_seek_and_pause_commands(self):
+        from videotranslator.ui.mix_review import WavePlayer
+        player = WavePlayer()
+        player.opened = True
+        player._command = Mock(side_effect=["playing", "2400", "", "", "playing", "", ""])
+        player.seek(1200)
+        player.toggle()
+        player.close()
+        commands = [item.args[0] for item in player._command.call_args_list]
+        self.assertEqual(commands, [
+            f"status {player.alias} mode", f"status {player.alias} length",
+            f"seek {player.alias} to 1200", f"play {player.alias}",
+            f"status {player.alias} mode", f"pause {player.alias}", f"close {player.alias}"])
+        self.assertFalse(player.opened)
 
     def test_audio_registration_rejects_replaced_artifact(self):
         from videotranslator.ui.desktop.preview import Media, ORIGIN
