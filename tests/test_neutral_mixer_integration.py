@@ -187,30 +187,46 @@ class NeutralMixerMediaTests(unittest.TestCase):
         return subprocess.run([self.ffmpeg, "-v", "error", "-nostdin", "-y", *map(str, args)],
                               check=True, capture_output=True, timeout=60).stdout
 
-    def voice(self, duration):
+    def voice(self, duration, *, peak=0.06, active=None):
         path = self.root / "neutral.wav"
         # PCM32, storage scale 0.5. Expected output peak at 100% is 0.12.
         data = array.array("i")
         for i in range(round(44100 * duration)):
-            sample = round(0.06 * (2**31 - 1) * math.sin(2 * math.pi * 660 * i / 44100))
+            enabled = active is None or active[0] <= i / 44100 < active[1]
+            sample = round(peak * (2**31 - 1) * math.sin(2 * math.pi * 660 * i / 44100)) if enabled else 0
             data.extend((sample, sample))
         with wave.open(str(path), "wb") as w:
             w.setparams((2, 4, 44100, 0, "NONE", "not compressed"))
             w.writeframes(data.tobytes())
         return path
 
-    def amplitudes(self, output, start, duration=0.16):
+    def stereo_samples(self, output, start, duration):
+        # Keep the actual stereo channels. FFmpeg's implicit -ac 1 downmix
+        # adds 3 dB to correlated dual-mono signals; it is not a channel peak.
         pcm = self.ff("-i", output, "-ss", str(start), "-t", str(duration),
-                      "-map", "0:a:0", "-ar", "44100", "-ac", "1", "-f", "f32le", "-")
+                      "-map", "0:a:0", "-ar", "44100", "-ac", "2", "-f", "f32le", "-")
         samples = array.array("f", pcm)
-        self.assertGreaterEqual(len(samples), round(44100 * duration) - 32)
-        def amplitude(freq):
+        self.assertEqual(len(samples) % 2, 0)
+        self.assertGreaterEqual(len(samples) // 2, round(44100 * duration) - 32)
+        return samples[::2], samples[1::2]
+
+    def amplitudes(self, output, start, duration=0.16, *, background_freq=440):
+        left, right = self.stereo_samples(output, start, duration)
+        def amplitude(samples, freq):
             return 2 * abs(sum(s * complex(math.cos(2*math.pi*freq*i/44100),
                                            math.sin(2*math.pi*freq*i/44100))
                                for i, s in enumerate(samples))) / len(samples)
-        return amplitude(440), amplitude(660)
+        result = []
+        for freq in (background_freq, 660):
+            l, r = amplitude(left, freq), amplitude(right, freq)
+            # All fixtures are centered mono or dual mono. Check both channels,
+            # rather than permitting a missing or amplified channel to pass.
+            self.assertAlmostEqual(l, r, delta=0.004)
+            result.append((l + r) / 2)
+        return tuple(result)
 
-    def render(self, name, voice, gain, *, pauses=None, keep=False, reencode=False, fragment=False):
+    def render(self, name, voice, gain, *, pauses=None, keep=False, reencode=False,
+               fragment=False, stream=1, duck=False, original_volume=50):
         output = self.root / (name + ".mp4")
         events = []
         real_run = final_video.run_subprocess
@@ -226,8 +242,8 @@ class NeutralMixerMediaTests(unittest.TestCase):
                    return_value=self.root / "checkpoints"):
             final_video.assemble_final_video(
                 self.ffmpeg, self.ffprobe, str(self.source), str(voice), str(output), str(self.root),
-                2.4, keep, 50, pause_plan=pauses, final_dur=2.4 + sum(p["duration"] for p in (pauses or [])),
-                audio_stream_index=1, duck_original=False, voice_artifact_version=1,
+                2.4, keep, original_volume, pause_plan=pauses, final_dur=2.4 + sum(p["duration"] for p in (pauses or [])),
+                audio_stream_index=stream, duck_original=duck, voice_artifact_version=1,
                 voice_volume_pct=gain, diagnostic=lambda event, **details: events.append(event))
         self.assertTrue(output.is_file())
         streams = json.loads(subprocess.run([self.ffprobe, "-v", "error", "-show_streams", "-of", "json", str(output)],
@@ -236,6 +252,8 @@ class NeutralMixerMediaTests(unittest.TestCase):
         for kind in ("video", "audio"):
             selected = next(s for s in streams if s["codec_type"] == kind)
             self.assertAlmostEqual(float(selected["duration"]), expected, delta=0.07)
+            if kind == "audio":
+                self.assertEqual(selected["channels"], 2)
         if fragment:
             self.assertIn("fragment_path_selected", events)
             self.assertNotIn("fragment_fallback", events)
@@ -289,6 +307,78 @@ class NeutralMixerMediaTests(unittest.TestCase):
         self.assertNotIn("fragment_reused", changed_events)
         self.assertAlmostEqual(self.amplitudes(changed, 0.72)[1] /
                                self.amplitudes(fragments, 0.72)[1], 1.5, delta=0.15)
+
+    def test_stereo_meter_calibrated_against_known_pcm(self):
+        voice = self.voice(2.4)
+        bg, level = self.amplitudes(voice, 1.0)
+        self.assertLess(bg, 0.002)
+        self.assertAlmostEqual(level, 0.06, delta=0.001)
+
+    def test_selected_delayed_stream_in_all_neutral_mux_paths(self):
+        self.source = self.root / "multi-offset.mp4"
+        self.ff("-f", "lavfi", "-i", "testsrc2=size=256x144:rate=25:duration=2.4",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.4",
+                "-itsoffset", "0.6", "-f", "lavfi", "-i",
+                "sine=frequency=880:sample_rate=48000:duration=1.8",
+                "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
+                "-disposition:a:0", "default", "-disposition:a:1", "0",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "15", "-bf", "2",
+                "-threads", "1", "-c:a", "aac", "-t", "2.4", self.source)
+        timing = final_video.probe_media_timing(
+            self.ffprobe, str(self.source), audio_stream_index=2, first_audio=True)
+        self.assertEqual(timing["audio"]["index"], 2)
+        self.assertAlmostEqual(timing["audio"]["start_time"] -
+                               timing["format_start_time"], 0.6, delta=0.04)
+        pauses = [{"at": 0.4, "duration": 0.2}, {"at": 1.6, "duration": 0.2}]
+        for name, reencode, inserted, fragment in (
+            ("copy", False, [], False), ("reencode", True, [], False),
+            ("pause", False, pauses, False), ("fragment", False, pauses, True),
+        ):
+            with self.subTest(path=name):
+                voice = self.voice(2.4 + sum(p["duration"] for p in inserted))
+                out, _ = self.render(name, voice, 100, keep=True, stream=2,
+                                     reencode=reencode, pauses=inserted, fragment=fragment)
+                early = self.amplitudes(out, 0.12, background_freq=880)
+                later = self.amplitudes(out, 1.1, background_freq=880)
+                self.assertLess(early[0], 0.008)
+                self.assertGreater(later[0], 0.025)
+                self.assertLess(self.amplitudes(out, 1.1)[0], 0.008)
+                self.assertGreater(early[1], 0.09)
+                self.assertGreater(later[1], 0.09)
+                if inserted:
+                    self.assertLess(self.amplitudes(out, 0.65, 0.10, background_freq=880)[0], 0.008)
+                    self.assertLess(self.amplitudes(out, 1.82, background_freq=880)[0], 0.012)
+
+    def test_neutral_ducking_reduces_background_and_recovers(self):
+        voice = self.voice(2.4, peak=0.25, active=(0.6, 1.4))
+        fixed, _ = self.render("duck-off", voice, 100, keep=True, duck=False)
+        ducked, _ = self.render("duck-on", voice, 100, keep=True, duck=True)
+        before = self.amplitudes(fixed, 0.2)
+        during = self.amplitudes(fixed, 1.0)
+        after = self.amplitudes(fixed, 2.05)
+        actual_before = self.amplitudes(ducked, 0.2)
+        actual_during = self.amplitudes(ducked, 1.0)
+        actual_after = self.amplitudes(ducked, 2.05)
+        self.assertGreater(during[0], 0.025)
+        self.assertAlmostEqual(actual_before[0], before[0], delta=0.008)
+        self.assertLess(actual_during[0], during[0] * 0.7)
+        self.assertAlmostEqual(actual_during[1], during[1], delta=0.035)
+        self.assertGreater(actual_after[0], after[0] * 0.8)
+
+    def test_neutral_limiter_and_incomplete_master(self):
+        voice = self.voice(2.4, peak=0.48)
+        out, _ = self.render("limited", voice, 150)
+        for channel in self.stereo_samples(out, 0.4, 1.5):
+            peak = max(map(abs, channel))
+            # AAC may overshoot slightly; a hard-clipped flat signal is not
+            # acceptable either. Check preserved dynamics as well as peak.
+            self.assertLess(peak, 1.04)
+            self.assertGreater(peak, 0.8)
+            self.assertLess(sum(abs(x) >= 0.995 for x in channel) / len(channel), 0.01)
+        incomplete = self.voice(2.2)
+        with self.assertRaises(ValueError):
+            self.render("incomplete", incomplete, 100)
+        self.assertFalse((self.root / "incomplete.mp4").exists())
 
     def test_wrong_pcm_format_cannot_publish_neutral_output(self):
         path = self.root / "wrong.wav"
