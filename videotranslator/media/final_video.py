@@ -12,7 +12,7 @@ import time
 import tempfile
 from videotranslator.config import HEAVY_PAUSE_SYNC_COUNT, SAMPLE_RATE
 from videotranslator.config import voice_artifact_version as validate_voice_artifact_version
-from videotranslator.media.mix_plan import build_neutral_mix_plan, validate_neutral_voice
+from videotranslator.media.mix_plan import build_neutral_mix_plan, validate_neutral_voice, ordinary_audio_graph, NeutralMixPlan
 from videotranslator.core.cancel import CancelledError
 from videotranslator.recovery.completion import prepare_publication, file_proof
 from videotranslator.core.diagnostics import compact_exception
@@ -552,22 +552,8 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
         duration_args = ["-t", f"{final_dur:.3f}"]
 
 # CODEX-PHASE FM2 AUDIO_GRAPH — mix translated voice with optional original background
-    if keep_original:
-        original_volume = max(0.0, min(1.0, float(orig_vol_pct) / 100.0))
-        filter_complex = (
-            f"{original_audio}volume={original_volume:.4f},"
-            f"aresample={SAMPLE_RATE}:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo[orig];"
-            f"[1:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"{voice_filter}[ru];"
-            + build_original_voice_mix_tail(
-                "[orig]", "[ru]", duck_original=duck_original, label_prefix="final_duck"
-            )
-        )
-    else:
-        filter_complex = (
-            f"[1:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"{voice_filter}[aout]"
-        )
+    filter_complex = ordinary_audio_graph(original_audio, keep_original, orig_vol_pct,
+                                           voice_filter, duck_original)
 
     # Без stop-frame пауз видеоряд не меняется, поэтому сначала пробуем быстрый stream copy.
 # CODEX-PHASE FM3 FAST_COPY — try stream-copy when video timeline is unchanged
