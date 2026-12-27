@@ -2,6 +2,8 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import errno
+import shutil
 from pathlib import Path
 import tempfile
 
@@ -60,7 +62,9 @@ def _copy_checked(source, dest, digest, limit, exact, code, cancelled):
         _cancel(cancelled)
         if not size or (exact and size != limit) or hasher.hexdigest() != digest:
             raise LocalTTSError(code, 'Контрольная сумма или размер не совпадает')
-    except OSError:
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise LocalTTSError('OUTPUT_FAILED', 'Недостаточно места для локальной озвучки') from None
         raise LocalTTSError(code, 'Не удалось подготовить файл') from None
 
 
@@ -76,6 +80,15 @@ def stage_clone_inputs(request, model_dir, reference_path, *, scratch, cancelled
     identity, records = trusted_clone_files(request.engine, request.model_version)
     if request.model_sha256 != identity:
         raise LocalTTSError('MODEL_INTEGRITY', 'Модель не соответствует доверенному каталогу')
+    # Reserve room for verified weights, reference (64 MiB cap), and output.
+    required = sum(record.size_bytes for record in records) + 128 * 1024 * 1024
+    try:
+        free = shutil.disk_usage(scratch).free
+    except OSError:
+        raise LocalTTSError('OUTPUT_FAILED', 'Не удалось проверить свободное место') from None
+    if free < required:
+        raise LocalTTSError('OUTPUT_FAILED', 'Недостаточно места для локальной озвучки')
+    _cancel(cancelled)
     with tempfile.TemporaryDirectory(prefix='.clone-', dir=scratch) as root:
         root = Path(root)
         model = root / 'model'

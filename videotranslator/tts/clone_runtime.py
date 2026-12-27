@@ -13,6 +13,10 @@ from videotranslator.tts.local_clone import stage_clone_inputs
 from videotranslator.tts.local_contract import LocalTTSError
 
 _RUNTIME = {'xtts': ('coqui-tts', '0.29.0'), 'f5': ('f5-tts', '1.2.1')}
+# Provisional job bounds, not a measured model/token or quality limit.
+_MAX_TEXT_BYTES = 16 * 1024
+_MAX_REFERENCE_TEXT_BYTES = 4 * 1024
+_MAX_JOB_FRAMES = 20 * 60 * 24000
 _F5_ARCH = dict(dim=1024, depth=22, heads=16, ff_mult=2, text_dim=512,
                 text_mask_padding=False, conv_layers=4, pe_attn_head=1,
                 attn_backend='torch', attn_mask_enabled=False,
@@ -132,7 +136,23 @@ def _typed_failure(exc, torch, default):
     return default
 
 
+def _validate_clone_request(request):
+    request.validate()
+    if request.engine not in _RUNTIME:
+        raise LocalTTSError('UNSUPPORTED', 'Нужен запрос клонирования')
+    if request.device not in ('auto', 'cpu'):
+        raise LocalTTSError('DEVICE_UNAVAILABLE', 'GPU для данного runtime пока не проверен')
+    try:
+        if len(request.normalized_text.encode('utf-8')) > _MAX_TEXT_BYTES:
+            raise LocalTTSError('UNSUPPORTED', 'Слишком длинный текст для одного задания')
+        if len(request.normalized_reference_text.encode('utf-8')) > _MAX_REFERENCE_TEXT_BYTES:
+            raise LocalTTSError('REFERENCE_TEXT_REQUIRED', 'Слишком длинный текст образца')
+    except UnicodeError:
+        raise LocalTTSError('UNSUPPORTED', 'Некорректный Unicode в запросе') from None
+
+
 def _clone_job(output, request, model_dir, reference_path):
+    _validate_clone_request(request)
     # Runs only inside the spawned worker. Offline flags are defense in depth, not a network sandbox.
     os.environ.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', HF_DATASETS_OFFLINE='1',
                       HF_HUB_DISABLE_TELEMETRY='1')
@@ -163,8 +183,13 @@ def _clone_job(output, request, model_dir, reference_path):
             try:
                 with wave.open(str(output), 'wb') as stream:
                     stream.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+                    frames = 0
                     for chunk in _chunks(request.normalized_text, limit):
-                        stream.writeframesraw(_pcm(infer(chunk)))
+                        pcm = _pcm(infer(chunk))
+                        frames += len(pcm) // 2
+                        if frames > _MAX_JOB_FRAMES:
+                            raise LocalTTSError('INVALID_AUDIO', 'Превышена длительность задания озвучивания')
+                        stream.writeframesraw(pcm)
             except LocalTTSError:
                 raise
             except Exception as exc:
@@ -174,11 +199,7 @@ def _clone_job(output, request, model_dir, reference_path):
 
 def synthesize_clone_worker(request, model_dir, reference_path, output, *, timeout, cancelled=lambda: False):
     """Opt-in candidate, CPU source runtime only. Parent validates and publishes staged output."""
-    request.validate()
-    if request.engine not in _RUNTIME:
-        raise LocalTTSError('UNSUPPORTED', 'Нужен запрос клонирования')
-    if request.device not in ('auto', 'cpu'):
-        raise LocalTTSError('DEVICE_UNAVAILABLE', 'GPU для данного runtime пока не проверен')
+    _validate_clone_request(request)
     from videotranslator.tts.local_worker import run_staged_worker
     return run_staged_worker(_clone_job, (request, Path(model_dir), Path(reference_path)), output,
                              timeout=timeout, cancelled=cancelled)
