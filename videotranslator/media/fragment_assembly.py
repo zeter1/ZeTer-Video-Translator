@@ -1,6 +1,6 @@
 """Candidate orchestration of durable video-only fragments and continuous audio."""
 import json
-from math import lcm
+from math import isfinite, lcm
 import os
 from pathlib import Path
 import shutil
@@ -66,10 +66,32 @@ def build_fragmented_candidate(ffmpeg, ffprobe, source, master, temp_dir, output
                           "-show_entries","stream=index,codec_type,start_time,duration",
                           "-of","json",str(source)])
         streams = json.loads(result.stdout).get("streams", [])
-        if (len(streams) != 1 or streams[0].get("codec_type") != "audio"
-                or float(streams[0]["start_time"]) != 0
-                or abs(float(streams[0]["duration"])-video_dur) > 1/float(index.rate)):
+        if len(streams) != 1 or streams[0].get("codec_type") != "audio":
             raise UnsupportedTimeline("unproved selected audio timing")
+        audio = streams[0]
+        start, duration = float(audio["start_time"]), float(audio["duration"])
+        tolerance = 1 / float(index.rate)
+        if mix_plan is None:
+            # Preserve the legacy admission contract unchanged.
+            if start != 0 or abs(duration - video_dur) > tolerance:
+                raise UnsupportedTimeline("unproved selected audio timing")
+        else:
+            # Neutral audio-only and full Pause Sync graphs both use
+            # aresample:first_pts=0 before trimming the original timeline.
+            # Admit a delayed stream only when the exact selected stream and
+            # its nonnegative offset agree with the immutable plan, the
+            # container starts at zero, and audio reaches the video tail.
+            # Other timelines retain the explicit full-encode fallback.
+            if (audio.get("index") != mix_plan.audio_stream_index
+                    or mix_plan.audio_start is None or mix_plan.audio_offset is None
+                    or not all(isfinite(x) for x in
+                               (start, duration, mix_plan.audio_start, mix_plan.audio_offset))
+                    or start < 0 or duration <= 0
+                    or float(source_timing.get("format_start_time", 0.0)) != 0.0
+                    or abs(start - mix_plan.audio_start) > 0.000001
+                    or abs(start - mix_plan.audio_offset) > 0.000001
+                    or abs(start + duration - video_dur) > tolerance):
+                raise UnsupportedTimeline("unproved neutral selected audio timing")
     if _identity(Path(source)) != identity:
         raise UnsupportedTimeline("source changed during probe")
     # A container can end on the final audio packet after its last picture.
