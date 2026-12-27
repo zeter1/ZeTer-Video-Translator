@@ -107,9 +107,58 @@ class Media:
         self.cache = collections.OrderedDict()
         self.thread = None
         self.players = set()
+        self._audio_lock = threading.RLock()
+        self._audio_task = None
+        self._audio_directory = None
+        self._audio_handles = {}
+
+    def begin_audio_task(self, task_id, directory):
+        root = Path(directory).resolve(strict=True)
+        if not task_id or not root.is_dir():
+            raise ValueError("invalid audio preview task")
+        with self._audio_lock:
+            if self.stop.is_set():
+                raise ValueError("media is closed")
+            self._revoke_audio()
+            self._audio_task, self._audio_directory = task_id, root
+
+    def _revoke_audio(self):
+        for key in self._audio_handles:
+            self.by_id.pop(key, None)
+        self._audio_handles.clear()
+        self._audio_task = self._audio_directory = None
+
+    @staticmethod
+    def _audio_identity(path):
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def register_audio(self, task_id, path):
+        with self._audio_lock:
+            if self.stop.is_set() or task_id != self._audio_task or self._audio_directory is None:
+                raise ValueError("inactive audio preview task")
+            path = Path(path).resolve(strict=True)
+            if (not path.is_relative_to(self._audio_directory)
+                    or path.suffix.lower() != ".m4a" or not path.is_file()):
+                raise ValueError("unapproved audio preview file")
+            key = secrets.token_hex(16)
+            self._audio_handles[key] = (path, self._audio_identity(path))
+            self.by_id[key] = str(path)
+            return key
+
+    def release_audio_task(self, task_id):
+        with self._audio_lock:
+            if task_id == self._audio_task:
+                self._revoke_audio()
+
+    def release_audio(self, task_id, key):
+        with self._audio_lock:
+            if task_id == self._audio_task and key in self._audio_handles:
+                self._audio_handles.pop(key)
+                self.by_id.pop(key, None)
 
     def identify(self, path):
-        if not path:
+        if not path or Path(path).suffix.lower() == ".m4a":
             return ""
         if path not in self.by_path:
             key = secrets.token_hex(16)
@@ -118,6 +167,8 @@ class Media:
         return self.by_path[path]
 
     def request(self, key, *, player=False):
+        if key in self._audio_handles:
+            return
         if player and key in self.by_id:
             self.players.add(key)
             if key in self.cache and "levels" not in self.cache[key]:
@@ -166,9 +217,11 @@ class Media:
     def close(self):
         if self.stop.is_set():
             return
-        self.stop.set()
-        self.requests.put(None)
-        self.by_id.clear()
+        with self._audio_lock:
+            self.stop.set()
+            self._revoke_audio()
+            self.requests.put(None)
+            self.by_id.clear()
 
     def response(self, env, request):
         """Respond locally, using only an opaque handle issued by this instance."""
@@ -176,9 +229,24 @@ class Media:
         if not url.startswith(ORIGIN):
             return None
         key = url[len(ORIGIN):]
-        path = self.by_id.get(key)
-        if not path or Path(path).suffix.lower() not in TYPES or not os.path.isfile(path):
-            return None
+        with self._audio_lock:
+            path = self.by_id.get(key)
+            audio = self._audio_handles.get(key)
+            if audio is not None:
+                registered, identity = audio
+                try:
+                    if (self._audio_task is None or self._audio_directory is None
+                            or registered.resolve(strict=True) != registered
+                            or not registered.is_relative_to(self._audio_directory)
+                            or self._audio_identity(registered) != identity):
+                        return None
+                except OSError:
+                    return None
+                mime = "audio/mp4"
+            else:
+                if not path or Path(path).suffix.lower() not in TYPES or not os.path.isfile(path):
+                    return None
+                mime = TYPES[Path(path).suffix.lower()]
         from System.IO import FileStream, FileMode, FileAccess, FileShare, MemoryStream
         from System import Array, Byte
         video = FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)
@@ -190,7 +258,7 @@ class Media:
                 return env.CreateWebResourceResponse(None, 416, "Range Not Satisfiable",
                                                      f"Content-Range: bytes */{size}")
             first, last = bounds
-            headers = ("Content-Type: " + TYPES[Path(path).suffix.lower()] +
+            headers = ("Content-Type: " + mime +
                        "\r\nCache-Control: no-store\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\n")
             if not raw:
                 response = env.CreateWebResourceResponse(video, 200, "OK", headers+f"Content-Length: {size}")
