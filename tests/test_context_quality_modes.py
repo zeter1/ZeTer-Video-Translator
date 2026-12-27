@@ -167,6 +167,50 @@ class ContextQualityTests(unittest.TestCase):
         self.assertEqual(rows[1][1]["translated"], "Мы готовы.")
         h._translate_google_segment.assert_called_once()
 
+    def test_direct_online_without_local_route_rejects_invalid_singleton(self):
+        for mode in ("smart", "max"):
+            with self.subTest(mode=mode):
+                h = Harness(mode, online="<html>500 server error</html>")
+                h._local_translation_route_available = False
+                row = {"source": "We are ready.", "start": 2, "end": 4, "translated": ""}
+                before = dict(row)
+                results, failures = h.translate_records_batch([(1, row)], context_window=True)
+                self.assertEqual(results, {})
+                self.assertEqual([idx for idx, _, _ in failures], [1])
+                self.assertIs(failures[0][1], row)
+                self.assertEqual(row, before)
+                h.manager.translate.assert_not_called()
+                h._translate_google_segment.assert_called_once()
+
+    def test_direct_online_marked_batch_checks_each_row_without_fanout(self):
+        for mode in ("smart", "max"):
+            with self.subTest(mode=mode):
+                h = Harness(mode)
+                h._local_translation_route_available = False
+                rows = [(1, {"source": "We are ready.", "start": 0, "end": 2, "translated": ""}),
+                        (2, {"source": "Please continue.", "start": 2.1, "end": 4, "translated": ""})]
+                before = dict(rows[1][1])
+                def translate(payload, *args, **kwargs):
+                    return payload.replace("We are ready.", "Мы готовы.").replace(
+                        "Please continue.", "500 server error")
+                h._translate_google_segment.side_effect = translate
+                results, failures = h.translate_records_batch(rows, context_window=True)
+                self.assertEqual(results, {1: "Мы готовы."})
+                self.assertEqual([idx for idx, _, _ in failures], [2])
+                self.assertIs(failures[0][1], rows[1][1])
+                self.assertEqual(rows[1][1], before)
+                self.assertEqual(rows[0][1]["translated"], "Мы готовы.")
+                h.manager.translate.assert_not_called()
+                h._translate_google_segment.assert_called_once()
+
+    def test_direct_online_fast_keeps_legacy_route(self):
+        h = Harness("fast", online="Мы готовы.")
+        h._local_translation_route_available = False
+        row = {"source": "We are ready.", "translated": ""}
+        self.assertEqual(h.translate_records_batch([(1, row)]), ({1: "Мы готовы."}, []))
+        self.assertEqual(row["translated"], "Мы готовы.")
+        h._translate_google_segment.assert_called_once()
+
     def test_offline_missing_route_fails_without_online(self):
         h = Harness("offline")
         h._local_translation_route_available = False
