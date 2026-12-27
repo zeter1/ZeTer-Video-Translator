@@ -894,6 +894,46 @@ class MixPreviewContractTests(unittest.TestCase):
         app._active_task_id = "task"
         self.assertEqual(controller.accept(3).voice_volume_pct, 150)
 
+    def test_monitor_keeps_legacy_ducking_and_unchanged_plan(self):
+        from dataclasses import replace
+        from videotranslator.media.mix_preview import MixPreviewSession
+        from videotranslator.ui.mix_review import MixReviewController, TkMixReview
+        from videotranslator.ui.mixer_settings import MIX_DUCK_LABELS
+        app = SimpleNamespace(_active_task_id="task", _closing=False, _cancel_event=threading.Event())
+        original = replace(self.plan(), requested_ducking=None, effective_ducking=True)
+        session = MixPreviewSession("capability", original,
+                                    resolve_ducking=lambda p: p.requested_ducking is not False)
+        self.addCleanup(session.close)
+        worker = Mock()
+        worker.request.return_value = 1
+        session.worker = Mock(return_value=worker)
+        controller = MixReviewController(app, session, threading.Event(), {}, "wav")
+        # Exercise the actual Tk request method without opening a GUI or player.
+        view = object.__new__(TkMixReview)
+        view.controller = controller
+        for name, value in (("keep", True), ("original", 50), ("voice", 100),
+                            ("duck", MIX_DUCK_LABELS["legacy"]), ("mode", "original")):
+            setattr(view, name, Mock(get=Mock(return_value=value)))
+        view.has_original = True
+        for name in ("accept", "play", "player", "original_spin", "duck_combo", "status", "seekbar"):
+            setattr(view, name, Mock())
+        first = session.snapshot("capability")[0]
+        view.request()
+        current, plan, _ = session.snapshot("capability")
+        self.assertEqual(current, first)
+        self.assertIs(plan, original)
+        worker.request.assert_called_once_with("capability", "original", playback_format="wav")
+        self.assertIsNone(plan.requested_ducking)
+        view.status.set.assert_called_once_with("Подготовка аудио…")
+        # Explicit edits are allowed, including restoring legacy auto.
+        session.revise("capability", requested_ducking=False)
+        self.assertIs(session.snapshot("capability")[1].effective_ducking, False)
+        session.revise("capability", requested_ducking=None)
+        self.assertIsNone(session.snapshot("capability")[1].requested_ducking)
+        self.assertIs(session.snapshot("capability")[1].effective_ducking, True)
+        with self.assertRaises(ValueError):
+            session.revise("capability", requested_ducking=1)
+
     def test_windows_wave_player_seek_and_pause_commands(self):
         from videotranslator.ui.mix_review import WavePlayer
         player = WavePlayer()
