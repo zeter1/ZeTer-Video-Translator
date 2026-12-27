@@ -199,18 +199,34 @@ class PipelineResumeTests(unittest.TestCase):
         from unittest.mock import Mock
         import video_translator as vt
         from videotranslator.translation.batching import build_translation_batch
-        for mode in ('smart', 'max', 'fast'):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        neutral = ('We are ready.', 'Please continue.', 'Мы готовы.', 'Продолжайте.')
+        music = ('The guitar and metronome are ready.', 'Please continue.',
+                 'Гитара и метроном готовы.', 'Продолжайте.')
+        mixed = (music[0], 'Check the compiler and pull request.',
+                 music[2], 'Проверьте компилятор и запрос на слияние.')
+        legacy_it = ('Python code is ready.', neutral[1],
+                     'Код Python готов.', neutral[3])
+        cases = [
+            ('smart', None, neutral, 'general', ''),
+            ('max', None, neutral, 'general', ''),
+            ('fast', None, neutral, 'general', ''),
+            ('smart', 'general', music, 'general', ''),
+            ('max', 'music', neutral, 'music', 'Музыка'),
+            ('smart', 'auto', mixed, 'general', ''),
+            ('fast', 'music', legacy_it, 'general', 'Программирование'),
+        ]
+        for mode, requested, phrases, resolved, topic in cases:
+            with self.subTest(mode=mode, requested=requested, phrases=phrases), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                 root = Path(directory)
                 source, target = root / 'source.mp4', root / 'out.mp4'
                 checkpoint = root / 'translations.json'
                 source.write_bytes(b'synthetic source')
                 raw = [
-                    {'start': 0.0, 'end': 2.0, 'text': 'We are ready.'},
+                    {'start': 0.0, 'end': 2.0, 'text': phrases[0]},
                     {'start': 2.2, 'end': 4.2, 'text': 'Wait for the signal.'},
-                    {'start': 4.4, 'end': 6.4, 'text': 'Please continue.'},
+                    {'start': 4.4, 'end': 6.4, 'text': phrases[1]},
                 ]
-                expected = ['Мы готовы.', 'Ждите сигнала.', 'Продолжайте.']
+                expected = [phrases[2], 'Ждите сигнала.', phrases[3]]
                 stack.enter_context(patch('videotranslator.tts.cache.get_tts_cache_dir', return_value=root / 'cache'))
                 stack.enter_context(patch('videotranslator.pipeline.process.get_translation_checkpoints_dir', return_value=root / 'stages'))
                 stack.enter_context(patch('videotranslator.pipeline.process.get_translation_glossary_path', return_value=root / 'glossary.json'))
@@ -234,8 +250,10 @@ class PipelineResumeTests(unittest.TestCase):
                     {'start': 2.2, 'end': 4.2, 'source': raw[1]['text'],
                      'translated': expected[1], 'manual': True, 'skip_tts': True},
                 ])
-                logs, plans = [], []
+                logs, plans, profiles = [], [], []
                 def on_problem(event, **details):
+                    if event == 'translation_profile_selected':
+                        profiles.append((details['requested_profile'], details['resolved_profile']))
                     if event == 'translation_batch_plan':
                         plans.append((details['pending_segments'], details['checkpoint_hits'], details['batches']))
                 def make_translator():
@@ -252,6 +270,8 @@ class PipelineResumeTests(unittest.TestCase):
                 args = (str(source), str(target), 'ru-RU-DmitryNeural', 'small', False, 0)
                 settings = {'translation_quality': mode, 'hybrid_local_first': True,
                             'auto_install_argos_pairs': False}
+                if requested is not None:
+                    settings['translation_profile'] = requested
                 first = make_translator()
                 first.build_timeline = Mock(side_effect=AssertionError('TTS before complete translation'))
                 def initial_online(payload, *args, **kwargs):
@@ -266,6 +286,7 @@ class PipelineResumeTests(unittest.TestCase):
                     self.assertFalse(first.process(*args, audio_settings=settings), '\n'.join(logs))
                     assemble.assert_not_called()
                 first.build_timeline.assert_not_called()
+                self.assertEqual((first.translation_profile, first.course_topic), (resolved, topic))
                 subtitles.assert_not_called()
                 self.assertEqual(plans, [(2, 1, 1 if mode == 'fast' else 2)])
                 if mode == 'fast':
@@ -297,11 +318,65 @@ class PipelineResumeTests(unittest.TestCase):
                 self.assertEqual(plans[-1], (1, 2, 1))
                 self.assertEqual([c.args[0] for c in second._translate_google_segment.call_args_list], [raw[2]['text']])
                 second.build_timeline.assert_called_once()
+                self.assertEqual((second.translation_profile, second.course_topic), (resolved, topic))
+                self.assertEqual(profiles, [] if mode == 'fast' else [(requested or 'auto', resolved)] * 2)
                 self.assertEqual(mocks['get_whisper_model'].call_count, 1)
                 self.assertEqual(mocks['extract_audio_for_whisper'].call_count, 1)
                 subtitles.assert_called_once()
                 check_rows(subtitles.call_args.args[1], expected)
                 self.assertEqual(source.read_bytes(), b'synthetic source')
+
+    def test_automatic_profile_snapshot_survives_queue_roundtrip(self):
+        from types import SimpleNamespace
+        from videotranslator.config import MODELS_MAP, normalize_audio_settings
+        from videotranslator.ui.batch_start import UIBatchStartMixin
+        from videotranslator.recovery.batch import create_batch_recovery_state
+        from videotranslator.recovery.tasks import (
+            create_task_queue_state, create_translation_task,
+            save_task_queue_state, load_task_queue_state,
+        )
+
+        def var(value):
+            return SimpleNamespace(get=lambda: value)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'source.mp4'
+            source.write_bytes(b'synthetic source')
+            state = create_task_queue_state()
+            for mode, profile in [('smart', 'music'), ('max', 'general'),
+                                  ('offline', 'it'), ('smart', None), ('fast', 'music')]:
+                with self.subTest(mode=mode, profile=profile):
+                    chosen = {'translation_quality': mode}
+                    if profile is not None:
+                        chosen['translation_profile'] = profile
+                    form = SimpleNamespace(
+                        var_auto_ru=var(True), combo_voice=var(''),
+                        combo_model=var(next(iter(MODELS_MAP))),
+                        var_keep=var(True), var_volume=var(30), var_review=var(True),
+                        _get_audio_settings=lambda: normalize_audio_settings(chosen),
+                    )
+                    settings, runtime = UIBatchStartMixin._snapshot_batch_settings(form)
+                    self.assertEqual(settings['audio'], runtime['audio_settings'])
+                    self.assertEqual(settings['model'], 'auto')
+                    self.assertEqual(settings['audio'].get('translation_quality'), None if mode == 'fast' else mode)
+                    self.assertEqual(settings['audio'].get('translation_profile'), None if mode == 'fast' else profile)
+                    batch = create_batch_recovery_state([str(source)], str(root), settings)
+                    task = create_translation_task(batch)
+                    state['tasks'].append(task)
+                    settings['audio']['translation_profile'] = 'education'
+                    chosen['translation_profile'] = 'business'
+            path = root / 'queue.json'
+            save_task_queue_state(state, path)
+            restored = load_task_queue_state(path)
+            self.assertEqual(len(restored['tasks']), 5)
+            self.assertEqual(
+                [(audio.get('translation_quality'), audio.get('translation_profile'))
+                 for task in restored['tasks']
+                 for audio in [normalize_audio_settings(task['batch_state']['settings']['audio'])]],
+                [('smart', 'music'), ('max', 'general'), ('offline', 'it'), ('smart', None), (None, None)],
+            )
+            self.assertEqual(source.read_bytes(), b'synthetic source')
 
     def test_legacy_subtitle_projection_preserves_windows_and_words(self):
         from videotranslator.translation.context import subtitle_segments

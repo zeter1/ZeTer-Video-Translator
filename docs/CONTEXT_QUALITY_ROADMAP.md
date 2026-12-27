@@ -49,3 +49,9 @@
 
 - CI 52093017725, job 161075988449: completed SUCCESS, compile and offline regression SUCCESS, full log: 470 tests in 21.222s, OK (skipped=28), 442 passed; package/publish skipped. Corpus and methodology unchanged.
 - R3 DOING: stable IDs auto/general/music/it/education/business/video-games; English auto requires two distinct evidence families and stays General on competing qualifying topics. Other languages default General in Auto; manual ID retained, legacy correction adapter only EN→RU. Fast keeps legacy detector and corrections. New modes restrict old course corrections to narrow source triggers, without forced formality. Manual profile is normalized into opt-in task audio snapshot, including automatic Russian job path. UI selection still R4; pending CI and dedicated pipeline/resume integration tests. No live MT results. R2 HOLD and R1 PASS unchanged. Zeter-PC offline. No main/Latest/README changes.
+
+## CHECKPOINT 09 — profile regression GREEN / GitHub-only development (27.12.2026)
+
+- CI 52093635625, verify 161078008673: completed SUCCESS, compile and offline regression SUCCESS; full log 473 tests in 25.133s, OK (skipped=28), 445 passed, all three new profile tests PASS. Package/publish skipped.
+- Owner explicitly directs development without access to their computer. Continue in GitHub only; no Bridgerator/local skills or local sync. Prepare a candidate binary for owner Windows/live model/media acceptance; do not replace stable Latest before acceptance. R1–R6 unchanged; owner testing is acceptance, not extra development scope.
+- Added real process() profile/resume coverage (mocked media/provider boundaries, real resolver/normalization), and automatic-RU task snapshot/queue roundtrip coverage. These new assertions are pending CI; not yet claimed PASS. R2 HOLD live gates, R3 DOING, R4–R6 remain. No changes to frozen corpus or README.
