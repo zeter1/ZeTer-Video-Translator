@@ -75,6 +75,43 @@ _CONTEXT_MAX_GAP = 0.8
 _CONTEXT_NON_SPEECH = re.compile(r"^\s*(?:[♪♫]|\[(?:music|музыка|applause|silence|тишина|аплодисменты)\]|\((?:music|музыка|applause|silence)\))", re.I)
 
 
+def context_window_metadata(segments, raw_segments):
+    """Use only uniquely identifiable, unchanged ASR rows for expanded context.
+
+    Legacy merge/join still determines checkpoint and subtitle rows. A merged
+    or ambiguous row remains translatable but is isolated from other rows.
+    Raw positions also prevent crossing a hidden/filtered ASR fragment.
+    """
+    def signature(row):
+        if not isinstance(row, dict):
+            return None
+        try:
+            start, end = float(row["start"]), float(row["end"])
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return None
+        text = str(row.get("text") or "").strip()
+        if not text or not math.isfinite(start) or not math.isfinite(end) or end <= start:
+            return None
+        return start, end, text
+
+    positions = {}
+    for position, row in enumerate(raw_segments):
+        key = signature(row)
+        if key is not None:
+            positions.setdefault(key, []).append(position)
+    metadata = []
+    for row in segments:
+        matches = positions.get(signature(row), [])
+        if len(matches) != 1:
+            metadata.append(None)
+            continue
+        position = matches[0]
+        raw = dict(raw_segments[position])
+        raw["_context_raw_index"] = position
+        metadata.append(raw)
+    return metadata
+
+
 def _context_boundary(previous, following, first, segments):
     """Treat unavailable timing/metadata as a boundary; never mutate recovery rows."""
     old_id, old = previous
@@ -100,6 +137,10 @@ def _context_boundary(previous, following, first, segments):
     old_meta, new_meta = segments[old_id-1], segments[new_id-1]
     if not isinstance(old_meta, dict) or not isinstance(new_meta, dict):
         return True
+    if "_context_raw_index" in old_meta or "_context_raw_index" in new_meta:
+        if ("_context_raw_index" not in old_meta or "_context_raw_index" not in new_meta
+                or new_meta["_context_raw_index"] != old_meta["_context_raw_index"] + 1):
+            return True
     for keys in (("_language", "language"), ("_speaker", "speaker", "speaker_id")):
         old_value = next((old_meta[k] for k in keys if old_meta.get(k) is not None), None)
         new_value = next((new_meta[k] for k in keys if new_meta.get(k) is not None), None)
