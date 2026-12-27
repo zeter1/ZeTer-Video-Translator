@@ -732,14 +732,10 @@ class RuntimeModelManager:
     def _argos_pair_installed(source: str, target: str) -> bool:
         """Return whether Argos can translate the pair, including pivot routes."""
         try:
-            import argostranslate.translate
-            languages = argostranslate.translate.get_installed_languages()
-            src = next((lang for lang in languages if lang.code == source), None)
-            dst = next((lang for lang in languages if lang.code == target), None)
-            if not src or not dst:
-                return False
-            src.get_translation(dst)
-            return True
+            from videotranslator.translation.local.argos_engine import (
+                find_argos_translation, get_argos_translation_module,
+            )
+            return find_argos_translation(get_argos_translation_module(), source, target) is not None
         except Exception:
             return False
 
@@ -764,7 +760,7 @@ class RuntimeModelManager:
                 isinstance(exc, ModuleNotFoundError) and exc.name == "argostranslate"
             ):
                 raise ModelRuntimeImportError(module, exc) from exc
-            self._pip_install("argostranslate", progress_cb=progress_cb)
+            self._pip_install("argostranslate==1.11.0", progress_cb=progress_cb)
             try:
                 return importlib.import_module(module)
             except (ImportError, OSError) as retry_exc:

@@ -25,14 +25,17 @@ def configure_probe_environment():
         os.environ[name] = str(root / subdir)
     # Force CPU, test clean configuration, no existing user model can satisfy the gate.
     os.environ["ARGOS_DEVICE_TYPE"] = "cpu"
-    os.environ["ARGOS_CHUNK_TYPE"] = "NONE"
+    os.environ["ARGOS_CHUNK_TYPE"] = "MINISBD"
     return root
 
 
 def run_model_probe(root):
     from videotranslator.models.catalog import get_model
     from videotranslator.models.manager_v8 import RuntimeModelManager
-    from videotranslator.translation.local.argos_engine import ArgosEngine
+    from videotranslator.translation.local.argos_engine import (
+        ArgosEngine, OfflineArgosSentencizer, find_argos_translation,
+        get_argos_translation_module,
+    )
     from videotranslator.translation.local.marian_engine import MarianEngine
     from videotranslator.tts.piper import PiperVoice
     report = {"frozen": bool(getattr(sys, "frozen", False)), "checks": {}}
@@ -62,10 +65,19 @@ def run_model_probe(root):
         if Path(argostranslate.settings.package_data_dir).resolve() != (root / "argos packages").resolve():
             raise RuntimeError("Argos store is not isolated")
         install("argos-en-ru")
-        text = ArgosEngine().translate("Hello world. This is a test.", "en", "ru")
+        engine = ArgosEngine()
+        if not engine.available("en", "ru"):
+            raise RuntimeError("Argos installed a package but did not construct a translation route")
+        route = find_argos_translation(get_argos_translation_module(), "en", "ru")
+        underlying = getattr(route, "underlying", None)
+        if not isinstance(getattr(underlying, "sentencizer", None), OfflineArgosSentencizer):
+            raise RuntimeError("Argos is not using the offline sentence splitter")
+        text = engine.translate("Hello world. This is a test.", "en", "ru")
         if not re.search("[А-Яа-яЁё]", text):
             raise RuntimeError(f"Argos returned no Russian text: {text!r}")
-        return {"text": text}
+        if len(OfflineArgosSentencizer(None).split_sentences("Hello world. This is a test.")) != 2:
+            raise RuntimeError("Argos sentence splitter did not preserve both sentences")
+        return {"text": text, "sentence_splitter": "offline_bounded"}
     def translate_marian():
         status = install("marian-en-ru")
         text = MarianEngine(status["path"]).translate("Hello world. This is a test.", "en", "ru")

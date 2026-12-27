@@ -25,11 +25,11 @@ if getattr(sys, "frozen", False):
         if getattr(sys, _stream) is None:
             setattr(sys, _stream, open(os.devnull, "w", encoding="utf-8"))
 
-# The app already translates ASR segments. Do not initialize Argos' legacy
-# Stanza pickle checkpoint for sentence splitting. This is process-local and
-# leaves torch's secure weights-only policy unchanged.
+# NONE is not implemented in Argos 1.11.0. Select its supported MINISBD
+# dispatch before any optional engine imports. The Argos adapter registers
+# a bounded offline splitter before building the language graph.
 if __name__ == "__main__" or getattr(sys, "frozen", False):
-    os.environ["ARGOS_CHUNK_TYPE"] = "NONE"
+    os.environ["ARGOS_CHUNK_TYPE"] = "MINISBD"
 
 if __name__ == "__main__" and "--model-self-test" in sys.argv[1:]:
     from videotranslator.models.packaged_probe import configure_probe_environment

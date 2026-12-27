@@ -82,3 +82,72 @@ class FrozenArgosTests(unittest.TestCase):
             self.assertEqual(Processor().LoadFromFile("ascii.spm"), ("native", "ascii.spm"))
             with self.assertRaises(FileNotFoundError):
                 Processor().LoadFromFile(str(p.with_name("нет файла.spm")))
+
+
+    def test_argos_splitter_preserves_text_and_bounds_long_chunks(self):
+        from videotranslator.translation.local.argos_engine import OfflineArgosSentencizer
+        splitter = OfflineArgosSentencizer(None)
+        self.assertEqual(splitter.split_sentences("Hello world. This is a test!"),
+                         ["Hello world.", "This is a test!"])
+        self.assertEqual(splitter.split_sentences("你好。世界！"), ["你好。", "世界！"])
+        self.assertEqual(splitter.split_sentences("  "), [])
+        text = "word " * 300 + "x" * 901 + " end."
+        chunks = splitter.split_sentences(text)
+        self.assertTrue(all(0 < len(chunk) <= splitter.MAX_CHARS for chunk in chunks))
+        self.assertEqual("".join("".join(chunk.split()) for chunk in chunks),
+                         "".join(text.split()))
+
+    def test_argos_absent_route_is_not_reported_as_available(self):
+        from types import SimpleNamespace
+        from videotranslator.translation.local.argos_engine import ArgosEngine
+        src = SimpleNamespace(code="en", get_translation=mock.Mock(return_value=None))
+        dst = SimpleNamespace(code="ru")
+        module = SimpleNamespace(get_installed_languages=lambda: [src, dst])
+        with mock.patch("videotranslator.translation.local.argos_engine.get_argos_translation_module",
+                        return_value=module), \
+             mock.patch("videotranslator.translation.local.argos_engine.enable_sentencepiece_unicode_paths"):
+            engine = ArgosEngine()
+            self.assertFalse(engine.available("en", "ru"))
+            self.assertFalse(RuntimeModelManager._argos_pair_installed("en", "ru"))
+            with self.assertRaisesRegex(RuntimeError, "маршрут перевода"):
+                engine.translate("Hello", "en", "ru")
+            real_route = mock.Mock()
+            real_route.translate.return_value = "Привет"
+            src.get_translation.return_value = real_route
+            self.assertTrue(engine.available("en", "ru"))
+            self.assertTrue(RuntimeModelManager._argos_pair_installed("en", "ru"))
+            self.assertEqual(engine.translate("Hello", "en", "ru"), "Привет")
+            real_route.translate.assert_called_once_with("Hello")
+
+    def test_real_argos_graph_accepts_supported_offline_splitter(self):
+        import importlib.util
+        from types import SimpleNamespace
+        if importlib.util.find_spec("argostranslate") is None:
+            self.skipTest("optional Argos runtime not installed")
+        import argostranslate.settings as settings
+        import argostranslate.translate as translate_module
+        from videotranslator.translation.local.argos_engine import (
+            OfflineArgosSentencizer, find_argos_translation, get_argos_translation_module,
+        )
+        pkg = SimpleNamespace(type="translate", from_code="en", to_code="ru",
+                              from_name="English", to_name="Russian")
+        translate_module.get_installed_languages.cache_clear()
+        try:
+            with mock.patch.object(settings, "chunk_type", settings.ChunkType.NONE), \
+                 mock.patch.object(translate_module, "MiniSBDSentencizer",
+                                   translate_module.MiniSBDSentencizer), \
+                 mock.patch.object(translate_module, "installed_translates", []), \
+                 mock.patch.object(translate_module.package, "get_installed_packages",
+                                   return_value=[pkg]):
+                # Reproduce the actual upstream NONE failure, then exercise
+                # the actual Argos language graph (no model/GPU/network).
+                self.assertIsNone(find_argos_translation(translate_module, "en", "ru"))
+                configured = get_argos_translation_module()
+                self.assertEqual(settings.chunk_type, settings.ChunkType.MINISBD)
+                route = find_argos_translation(configured, "en", "ru")
+                self.assertIsNotNone(route)
+                self.assertIsInstance(route.underlying.sentencizer, OfflineArgosSentencizer)
+                self.assertIs(get_argos_translation_module(), configured)
+                self.assertIs(find_argos_translation(configured, "en", "ru"), route)
+        finally:
+            translate_module.get_installed_languages.cache_clear()
