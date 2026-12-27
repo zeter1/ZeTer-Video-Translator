@@ -387,6 +387,76 @@ class NeutralMixerMediaTests(unittest.TestCase):
         self.assertAlmostEqual(bg2 / bg1, 1.0, delta=0.12)
         self.assertAlmostEqual(v2 / v1, 3.0, delta=0.25)
 
+
+    def test_original_volume_zero_and_full_preserve_voice(self):
+        voice = self.voice(2.4)
+        outputs = [self.render("orig-" + str(level), voice, 100, keep=True,
+                               original_volume=level)[0] for level in (0, 100)]
+        muted, full = [self.amplitudes(out, 1.0) for out in outputs]
+        self.assertLess(muted[0], 0.008)
+        self.assertGreater(full[0], 0.06)
+        self.assertAlmostEqual(muted[1], 0.12, delta=0.015)
+        self.assertAlmostEqual(full[1], muted[1], delta=0.015)
+
+    def test_pcm_preview_disk_guard_preserves_existing_file(self):
+        from videotranslator.media.mix_preview import render_audio_preview
+        from videotranslator.media.mix_plan import build_neutral_mix_plan
+        voice = self.voice(2.4)
+        timing = final_video.probe_media_timing(
+            self.ffprobe, str(self.source), audio_stream_index=1, first_audio=True)
+        plan = build_neutral_mix_plan(
+            self.source, voice, timing=timing, audio_stream_index=1,
+            video_duration=2.4, final_duration=2.4, pauses=[],
+            keep_original=True, original_volume_pct=50, voice_volume_pct=100,
+            requested_ducking=False, effective_ducking=False)
+        output = self.root / "existing.wav"
+        output.write_bytes(b"existing preview")
+        with patch("videotranslator.media.mix_preview.shutil.disk_usage",
+                   return_value=SimpleNamespace(free=0)), \
+                patch("videotranslator.media.mix_preview.run_subprocess") as render:
+            with self.assertRaisesRegex(OSError, "free disk space"):
+                render_audio_preview(self.ffmpeg, self.ffprobe, self.source, voice,
+                                     output, self.root, plan)
+            render.assert_not_called()
+        self.assertEqual(output.read_bytes(), b"existing preview")
+        self.assertEqual(list(self.root.glob(".mix-preview-*")), [])
+
+    def test_minute_preview_stereo_resample_and_tail(self):
+        from videotranslator.media.mix_preview import render_audio_preview
+        from videotranslator.media.mix_plan import build_neutral_mix_plan
+        duration = 60
+        source = self.root / "minute.mp4"
+        self.ff("-f", "lavfi", "-i", "color=size=128x72:rate=25:duration=60",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=32000:duration=60",
+                "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
+                "-c:a", "aac", "-ac", "2", "-t", "60", source)
+        voice = self.root / "minute-neutral.wav"
+        block = array.array("i")
+        for i in range(44100):
+            sample = round(0.06 * (2**31 - 1) * math.sin(2 * math.pi * 660 * i / 44100))
+            block.extend((sample, sample))
+        with wave.open(str(voice), "wb") as w:
+            w.setparams((2, 4, 44100, 0, "NONE", "not compressed"))
+            for _ in range(duration):
+                w.writeframesraw(block.tobytes())
+        timing = final_video.probe_media_timing(
+            self.ffprobe, str(source), audio_stream_index=1, first_audio=True)
+        plan = build_neutral_mix_plan(
+            source, voice, timing=timing, audio_stream_index=1,
+            video_duration=duration, final_duration=duration, pauses=[],
+            keep_original=True, original_volume_pct=50, voice_volume_pct=100,
+            requested_ducking=False, effective_ducking=False)
+        output = self.root / "minute-preview.wav"
+        render_audio_preview(self.ffmpeg, self.ffprobe, source, voice, output, self.root, plan)
+        with wave.open(str(output), "rb") as w:
+            self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()), (2, 2, 44100))
+            self.assertAlmostEqual(w.getnframes() / 44100, duration, delta=0.04)
+        for start in (0.25, 30.0, 59.6):
+            bg, translated = self.amplitudes(output, start)
+            self.assertGreater(bg, 0.02)
+            self.assertAlmostEqual(translated, 0.12, delta=0.015)
+        self.assertEqual(list(self.root.glob(".mix-preview-*")), [])
+
     def test_pause_sync_and_fragment_have_same_gain_and_pause_silence(self):
         pauses = [{"at": 0.4, "duration": 0.2}, {"at": 1.6, "duration": 0.2}]
         voice = self.voice(2.8)
