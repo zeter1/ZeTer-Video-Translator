@@ -1,10 +1,11 @@
 """Task-scoped neutral audio preview and immutable mix review."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 import math
 import os
+import shutil
 from pathlib import Path
 import tempfile
 import threading
@@ -50,6 +51,7 @@ class MixPreviewSession:
         self._generation = 0
         self._closed = False
         self._accepted = None
+        self._worker = None
 
     def _check(self, task_id):
         if task_id != self.task_id or self._closed or (
@@ -115,10 +117,21 @@ class MixPreviewSession:
             return (task_id == self.task_id and not self._closed and
                     generation == self._generation and not self._cancel.is_set())
 
+    def worker(self, task_id):
+        with self._lock:
+            self._check(task_id)
+            if self._worker is None:
+                self._worker = LatestOnlyPreviewWorker(self)
+            return self._worker
+
     def close(self):
         with self._lock:
             self._closed = True
             self._cancel.set()
+            worker = self._worker
+            self._worker = None
+        if worker is not None:
+            worker.close()
 
 
 class _MonitorPlan:
@@ -206,3 +219,123 @@ def render_audio_preview(ffmpeg, ffprobe, source, voice, output, temp_dir, plan,
     finally:
         if os.path.exists(candidate):
             os.remove(candidate)
+
+
+
+@dataclass(frozen=True)
+class PreviewResult:
+    ticket: int
+    generation: int
+    mode: str
+    path: str | None = None
+    error: str | None = None
+
+
+class LatestOnlyPreviewWorker:
+    """One running FFmpeg and at most one replaceable pending request.
+
+    The caller must stop playback and revoke the previous media handle before
+    requesting another result. Only the current ticket may be handed to the UI.
+    """
+
+    def __init__(self, session, renderer=render_audio_preview):
+        if session.render_context is None:
+            raise ValueError("preview renderer context unavailable")
+        self.session = session
+        self.renderer = renderer
+        self.ffmpeg, self.ffprobe, self.source, self.voice, temp_dir = session.render_context
+        self.directory = Path(tempfile.mkdtemp(prefix="mix-preview-task-", dir=temp_dir))
+        self._condition = threading.Condition()
+        self._ticket = 0
+        self._pending = None
+        self._active = None
+        self._result = None
+        self._closed = False
+        self._thread = threading.Thread(target=self._work, name="mix-preview", daemon=True)
+        self._thread.start()
+
+    def _discard_result(self):
+        if self._result is not None and self._result.path is not None:
+            Path(self._result.path).unlink(missing_ok=True)
+        self._result = None
+
+    def request(self, task_id, mode="mix"):
+        if mode not in ("mix", "voice", "original"):
+            raise ValueError("invalid preview mode")
+        generation, plan, parent = self.session.snapshot(task_id)
+        with self._condition:
+            if self._closed or not self.session.is_current(task_id, generation):
+                raise ValueError("inactive preview request")
+            self._discard_result()
+            if self._active is not None:
+                self._active.set()
+            if self._pending is not None:
+                self._pending[-1].set()
+            self._ticket += 1
+            self._pending = (self._ticket, generation, plan, mode, _RenderCancellation(parent))
+            self._condition.notify()
+            return self._ticket
+
+    def poll(self, task_id, ticket):
+        if task_id != self.session.task_id:
+            raise ValueError("invalid preview task")
+        with self._condition:
+            result = self._result
+            if (self._closed or result is None or ticket != self._ticket
+                    or result.ticket != ticket
+                    or not self.session.is_current(task_id, result.generation)):
+                return None
+            return result
+
+    def _work(self):
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._closed or self._pending is not None)
+                if self._closed:
+                    return
+                ticket, generation, plan, mode, stop = self._pending
+                self._pending = None
+                self._active = stop
+            output = self.directory / f"preview-{ticket}.m4a"
+            result = None
+            try:
+                self.renderer(self.ffmpeg, self.ffprobe, self.source, self.voice,
+                              str(output), str(self.directory), plan,
+                              mode=mode, cancel_event=stop)
+                result = PreviewResult(ticket, generation, mode, path=str(output))
+            except CancelledError:
+                pass
+            except Exception as exc:
+                result = PreviewResult(ticket, generation, mode,
+                                       error=f"{type(exc).__name__}: {exc}")
+            with self._condition:
+                self._active = None
+                current = (not self._closed and not stop.is_set() and ticket == self._ticket
+                           and self.session.is_current(self.session.task_id, generation))
+                if current and result is not None and result.path is not None:
+                    self._result = result
+                else:
+                    try:
+                        output.unlink(missing_ok=True)
+                    except OSError as exc:
+                        # Keep a visible failure instead of silently publishing stale audio.
+                        if current:
+                            result = PreviewResult(ticket, generation, mode, error=str(exc))
+                    if current and result is not None:
+                        self._result = result
+                self._condition.notify_all()
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            if self._active is not None:
+                self._active.set()
+            if self._pending is not None:
+                self._pending[-1].set()
+                self._pending = None
+            self._condition.notify_all()
+        # The renderer uses cancellable subprocesses and a bounded FFmpeg help probe.
+        self._thread.join(timeout=45)
+        if self._thread.is_alive():
+            raise RuntimeError("preview worker did not stop; render directory preserved")
+        shutil.rmtree(self.directory)
