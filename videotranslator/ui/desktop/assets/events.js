@@ -82,7 +82,7 @@ function mixOpen(p){
    '<div class="dc stack"><label class="checkrow"><input type="checkbox" data-mix="keep"> Сохранить оригинал</label>'+
    '<label>Оригинал: <output data-mix="originalValue"></output>%<input type="range" min="0" max="100" step="1" data-mix="original" aria-label="Громкость оригинала"></label>'+
    '<label>Перевод: <output data-mix="voiceValue"></output>%<input type="range" min="50" max="150" step="1" data-mix="voice" aria-label="Громкость перевода"></label>'+
-   '<label>Приглушение фона <select data-mix="duck"><option value="auto" disabled>Авто (исходная настройка)</option><option value="on">Включено</option><option value="off">Выключено</option></select></label>'+
+   '<label>Приглушение фона <select data-mix="duck"><option value="auto">Авто (прежний режим)</option><option value="on">Включено</option><option value="off">Выключено</option></select></label>'+
    '<label>Прослушать <select data-mix="mode"><option value="mix">Совместный микс</option><option value="original">Оригинал</option><option value="voice">Перевод</option></select></label>'+
    '<audio controls preload="metadata" style="width:100%" aria-label="Аудиоплеер микса"></audio>'+
    '<p data-mix="clock" class="muted small" aria-live="off"></p><p data-mix="status" role="status">Подготовка аудио…</p></div>'+
