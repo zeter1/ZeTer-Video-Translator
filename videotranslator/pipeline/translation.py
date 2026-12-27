@@ -434,7 +434,58 @@ class TranslationMixin:
                 failures.append((index, record, exc))
         return results, failures
 
-    def translate_records_batch(self, records: list[tuple[int, dict]], attempts: int = 2
+    def _translate_contextual_repairs(self, records, repair_records, accepted, attempts):
+        """One bounded marked request with immediate neighbors as read-only context.
+
+        Caller supplies a prevalidated contiguous window. No translated context
+        row is ever adopted, checkpointed again or retried individually. A
+        provider's preservation of markers is structural evidence only.
+        """
+        targets = {index for index, _ in repair_records}
+        context = {index for index, row in records
+                   if index in accepted and index not in targets
+                   and not row.get("manual") and not row.get("skip_tts")
+                   and (index - 1 in targets or index + 1 in targets)}
+        if not context:
+            return self._translate_google_records_batch(
+                repair_records, attempts=attempts, segment_func=self._translate_google_segment)
+        items = [(index, str(row.get("source") or "")) for index, row in records
+                 if index in targets or index in context]
+        if len(items) != len(targets | context):
+            raise ValueError("Повторяющиеся индексы контекстного окна")
+        payload, markers = build_translation_batch(items)
+        # A long singleton must use the existing long-segment route; never
+        # exceed the original batch character/segment budgets with context.
+        from videotranslator.config import TRANSLATION_BATCH_MAX_CHARS, TRANSLATION_BATCH_MAX_SEGMENTS
+        if len(payload) > TRANSLATION_BATCH_MAX_CHARS or len(items) > TRANSLATION_BATCH_MAX_SEGMENTS:
+            return self._translate_google_records_batch(
+                repair_records, attempts=attempts, segment_func=self._translate_google_segment)
+        self._check_cancel()
+        try:
+            response = self._translate_google_segment(
+                payload, index=f"context-{items[0][0]}-{items[-1][0]}", attempts=attempts)
+            parsed = parse_translation_batch(response, markers)
+            for index, source_text in items:
+                ensure_valid_translation_response(parsed[index], source_text=source_text)
+            self._problem("translation_context_window_accepted",
+                          message="Контекстный пакет прошёл структурную проверку.",
+                          target_segments=len(targets), context_segments=len(context))
+            return {index: parsed[index] for index in targets}, []
+        except CancelledError:
+            raise
+        except Exception as exc:
+            self._problem("translation_context_window_rejected", level="warning",
+                          message="Контекстный пакет отклонён; соседние переводы сохранены.",
+                          failure_kind=classify_exception(exc), target_segments=len(targets))
+            if self._is_temporary_provider_error(exc):
+                return {}, [(index, row, exc) for index, row in repair_records]
+        # At most one extra contextual attempt. Existing repair handles only
+        # originally doubtful rows, never the extra neighbors.
+        return self._translate_google_records_batch(
+            repair_records, attempts=attempts, segment_func=self._translate_google_segment)
+
+    def translate_records_batch(self, records: list[tuple[int, dict]], attempts: int = 2,
+                                *, context_window: bool = False
                                 ) -> tuple[dict[int, str], list[tuple[int, dict, Exception]]]:
         """Local batch first, then one bounded Google request for suspicious local results only."""
         if not records:
@@ -562,9 +613,13 @@ class TranslationMixin:
                 self._alternate_offered = True
                 self._problem("local_model_suggested", message="Есть фразы для проверки в Argos.",
                               model_id="argos-en-ru")
-        repaired, repair_failures = self._translate_google_records_batch(
-            repair_records, attempts=attempts, segment_func=self._translate_google_segment
-        ) if repair_records else ({}, [])
+        if mode == "smart" and context_window and repair_records:
+            repaired, repair_failures = self._translate_contextual_repairs(
+                records, repair_records, results, attempts)
+        else:
+            repaired, repair_failures = self._translate_google_records_batch(
+                repair_records, attempts=attempts, segment_func=self._translate_google_segment
+            ) if repair_records else ({}, [])
         by_index = dict(repair_records)
         for index, value in list(repaired.items()):
             original = by_index[index]["source"]
