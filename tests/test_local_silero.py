@@ -118,3 +118,48 @@ class SileroAdapterTests(unittest.TestCase):
         adapter.close()
         self.assertTrue(buffer.closed)
         self.assertIsNone(adapter._model)
+
+
+    def test_long_text_is_segmented_without_dropping_words(self):
+        request = replace(self.request, text=" ".join(
+            f"Фраза номер {i}." for i in range(120)))
+        adapter = SileroAdapter(self.path, self.sha)
+        with patch.object(adapter, "_torch", SimpleNamespace(inference_mode=nullcontext)), \
+                patch.object(adapter, "_get_model", return_value=(self.model, "cpu")):
+            result = adapter.synthesize(request, self.output)
+        chunks = [call["text"] for call in self.model.calls]
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(0 < len(chunk) <= 400 for chunk in chunks))
+        self.assertEqual(" ".join(" ".join(chunks).split()), request.normalized_text)
+        self.assertEqual(result.duration, len(chunks) * 300 / 24000)
+        with wave.open(str(self.output), "rb") as stream:
+            self.assertEqual(stream.getnframes(), len(chunks) * 300)
+
+    def test_cancel_between_segments_preserves_destination(self):
+        self.output.write_bytes(b"keep")
+        request = replace(self.request, text="Длинная фраза. " * 100)
+        adapter = SileroAdapter(self.path, self.sha)
+        with patch.object(adapter, "_torch", SimpleNamespace(inference_mode=nullcontext)), \
+                patch.object(adapter, "_get_model", return_value=(self.model, "cpu")):
+            with self.assertRaises(LocalTTSError) as exc:
+                adapter.synthesize(request, self.output,
+                                   cancelled=lambda: len(self.model.calls) >= 1)
+        self.assertEqual(exc.exception.code, "CANCELLED")
+        self.assertEqual(len(self.model.calls), 1)
+        self.assertEqual(self.output.read_bytes(), b"keep")
+        self.assertEqual(list(self.root.glob(".silero-*.wav")), [])
+
+    def test_invalid_second_segment_preserves_destination(self):
+        self.output.write_bytes(b"keep")
+        request = replace(self.request, text="Длинная фраза. " * 100)
+        adapter = SileroAdapter(self.path, self.sha)
+        with patch.object(adapter, "_torch", SimpleNamespace(inference_mode=nullcontext)), \
+                patch.object(adapter, "_get_model", return_value=(self.model, "cpu")), \
+                patch.object(self.model, "apply_tts", side_effect=[
+                    FakeTensor(self.model.values), FakeTensor([float("nan")])]) as apply:
+            with self.assertRaises(LocalTTSError) as exc:
+                adapter.synthesize(request, self.output)
+        self.assertEqual(exc.exception.code, "INVALID_AUDIO")
+        self.assertEqual(apply.call_count, 2)
+        self.assertEqual(self.output.read_bytes(), b"keep")
+        self.assertEqual(list(self.root.glob(".silero-*.wav")), [])
