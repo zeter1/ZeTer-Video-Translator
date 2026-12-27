@@ -60,7 +60,7 @@ jobs:
           ffprobe -version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run real neutral mixer media tests
+      - name: Run complete regression with real mixer media tests
         if: always() && github.event_name == 'pull_request' && github.head_ref == 'feature/audio-mixer-preview'
         shell: pwsh
         env:
@@ -68,7 +68,7 @@ jobs:
         run: |
           $env:TEMP = $env:RUNNER_TEMP
           $env:TMP = $env:RUNNER_TEMP
-          python -m unittest discover -s tests -p test_neutral_mixer_integration.py -v
+          python -m unittest discover -s tests -v
 
       - name: Generate Cobertura report
         run: python -m coverage xml --include="video_translator.py,videotranslator/*"

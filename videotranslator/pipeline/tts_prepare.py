@@ -6,6 +6,7 @@ import hashlib
 import math
 import os
 from videotranslator.config import MAX_NATURAL_TEMPO, MIN_INSERTED_PAUSE, SAMPLE_RATE, TTS_PREPARED_CACHE_SCHEMA_VERSION
+from videotranslator.config import voice_artifact_version
 from videotranslator.media.audio import get_audio_duration, polish_tts_audio, time_stretch_audio
 from videotranslator.sync.pause import edge_rate_from_speed
 
@@ -17,8 +18,12 @@ class TTSPrepareMixin:
         """Возвращает подготовленный WAV и фактического провайдера финального исходника."""
         target_code = self.target_info.get("code") or "target"
         prepared_path = os.path.join(self.temp_dir, f"seg_{index:05d}_{tag}.wav")
+        prepared_settings = self.audio_settings
+        if voice_artifact_version(prepared_settings) == 1:
+            prepared_settings = {key: value for key, value in prepared_settings.items()
+                                 if key not in ("voice_volume_pct", "duck_original")}
         prepared_extra = {
-            "audio_settings": self.audio_settings,
+            "audio_settings": prepared_settings,
             "sample_rate": SAMPLE_RATE,
             "prepared_cache_schema": TTS_PREPARED_CACHE_SCHEMA_VERSION,
             "local_piper_voice": str((getattr(self, "hybrid_translation_settings", {}) or {}).get("preferred_piper_voice") or ""),

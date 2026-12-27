@@ -11,6 +11,8 @@ import subprocess
 import time
 import tempfile
 from videotranslator.config import HEAVY_PAUSE_SYNC_COUNT, SAMPLE_RATE
+from videotranslator.config import voice_artifact_version as validate_voice_artifact_version
+from videotranslator.media.mix_plan import build_neutral_mix_plan, validate_neutral_voice
 from videotranslator.core.cancel import CancelledError
 from videotranslator.recovery.completion import prepare_publication, file_proof
 from videotranslator.core.diagnostics import compact_exception
@@ -84,13 +86,17 @@ def _quantize_pause_total_to_video_frames(pause_plan: list, fps: float | None) -
     return total_frames / frame_rate, total_frames
 
 
+_VOICE_VERSION_ABSENT = object()
+
+
 def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_audio: str,
                          output_path: str, temp_dir: str, video_dur: float,
                          keep_original: bool, orig_vol_pct: int, log=None,
                          pause_plan: list | None = None, final_dur: float | None = None,
                          cancel_event=None, diagnostic=None,
                          audio_stream_index: int | None = None,
-                         duck_original: bool | None = None) -> str:
+                         duck_original: bool | None = None, *,
+                         voice_artifact_version=_VOICE_VERSION_ABSENT, voice_volume_pct: int = 100) -> str:
     """
     Финальная сборка только через ffmpeg.
     Важно: MoviePy write_videofile здесь не используется, поэтому не появляются
@@ -100,13 +106,21 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
     жёсткий timeout=3600. Программа выбирает быстрый/аппаратный H.264-кодер,
     считает динамический лимит и не тратит ещё один час на заведомо медленный fallback.
     """
+    neutral = voice_artifact_version is not _VOICE_VERSION_ABSENT
+    if neutral:
+        validate_voice_artifact_version({"voice_artifact_version": voice_artifact_version})
     pause_plan = sanitize_pause_plan(pause_plan or [], video_dur)
     total_pause = sum(float(p.get("duration", 0.0)) for p in pause_plan)
     final_dur = float(final_dur or (video_dur + total_pause))
     encode_timeout = calc_final_encode_timeout(final_dur, len(pause_plan))
     original_audio = f"[0:{int(audio_stream_index)}]" if audio_stream_index is not None else "[0:a:0]"
 
-    source_timing = probe_media_timing(ffprobe, input_video, log=log)
+    if neutral:
+        validate_neutral_voice(russian_audio, final_dur)
+        source_timing = probe_media_timing(ffprobe, input_video, log=log,
+                                           audio_stream_index=audio_stream_index, first_audio=True)
+    else:
+        source_timing = probe_media_timing(ffprobe, input_video, log=log)
     source_video = source_timing.get("video") or {}
     source_video_duration = source_video.get("duration")
     source_video_fps = source_video.get("fps")
@@ -198,6 +212,22 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                 log("   ℹ️ FFmpeg без sidechaincompress: фон смешивается с постоянной громкостью")
             elif ducking_reason == "disabled_by_user":
                 log("   🎚️ Автоматическое приглушение отключено: постоянная громкость оригинала")
+
+    mix_plan = None
+    if neutral:
+        mix_plan = build_neutral_mix_plan(
+            input_video, russian_audio, timing=source_timing,
+            audio_stream_index=audio_stream_index, video_duration=video_dur,
+            final_duration=final_dur, pauses=pause_plan, keep_original=keep_original,
+            original_volume_pct=orig_vol_pct, voice_volume_pct=voice_volume_pct,
+            requested_ducking=requested_ducking, effective_ducking=duck_original)
+        mix_plan.assert_current(input_video, russian_audio)
+        audio_stream_index = mix_plan.audio_stream_index
+        original_audio = f"[0:{audio_stream_index}]" if audio_stream_index is not None else "[0:a:0]"
+        pause_plan = mix_plan.pause_plan()
+        keep_original, orig_vol_pct = mix_plan.keep_original, mix_plan.original_volume_pct
+        duck_original = mix_plan.effective_ducking
+    voice_filter = mix_plan.voice_filter() if mix_plan is not None else "alimiter=limit=0.95"
 
     if severe_source_video_truncation:
         diag(
@@ -364,6 +394,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             temp_dir, pause_plan, video_dur, final_dur, keep_original, orig_vol_pct,
             audio_stream_index=audio_stream_index, duck_original=duck_original,
             video_fps=source_video_fps,
+            **({"mix_plan": mix_plan} if mix_plan is not None else {}),
         )
         duration_args = ["-t", f"{final_dur:.3f}"]
         base_cmd = [
@@ -403,7 +434,8 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                         ffmpeg, ffprobe, input_video, russian_audio, temp_dir, output_path,
                         source_timing, pause_plan, video_dur, final_dur, keep_original,
                         orig_vol_pct, audio_stream_index, duck_original, fragment_args,
-                        encode_timeout, run_subprocess, cancel_event, diag)
+                        encode_timeout, run_subprocess, cancel_event, diag,
+                        **({"mix_plan": mix_plan} if mix_plan is not None else {}))
                     valid, _ = validate_candidate(fragment_candidate, encoder_name="fragment recovery")
                     if valid:
                         return move_checked_result(fragment_candidate)
@@ -526,7 +558,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             f"{original_audio}volume={original_volume:.4f},"
             f"aresample={SAMPLE_RATE}:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo[orig];"
             f"[1:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"alimiter=limit=0.95[ru];"
+            f"{voice_filter}[ru];"
             + build_original_voice_mix_tail(
                 "[orig]", "[ru]", duck_original=duck_original, label_prefix="final_duck"
             )
@@ -534,7 +566,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
     else:
         filter_complex = (
             f"[1:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"alimiter=limit=0.95[aout]"
+            f"{voice_filter}[aout]"
         )
 
     # Без stop-frame пауз видеоряд не меняется, поэтому сначала пробуем быстрый stream copy.

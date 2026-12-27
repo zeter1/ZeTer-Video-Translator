@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import wave
 
+from videotranslator.config import voice_artifact_version as _voice_artifact_version
 from videotranslator.core.cancel import CancelledError
 from videotranslator.core.io import atomic_write_json, read_json_file
 
@@ -49,16 +50,6 @@ def _valid_asr(result):
 
 
 _VOICE_ARTIFACT_VERSION_KEY = "voice_artifact_version"
-
-
-def _voice_artifact_version(settings):
-    """Missing marker is legacy; a present marker must be the exact v1 integer."""
-    if _VOICE_ARTIFACT_VERSION_KEY not in settings:
-        return None
-    version = settings[_VOICE_ARTIFACT_VERSION_KEY]
-    if type(version) is not int or version != 1:
-        raise ValueError("unsupported voice artifact version")
-    return version
 
 
 def build_audio_recovery_settings(voice, target, audio_settings, video_duration,

@@ -233,10 +233,21 @@ BATCH_RECOVERY_SCHEMA_VERSION = 1
 TASK_QUEUE_SCHEMA_VERSION = 1
 
 
+def voice_artifact_version(settings: dict) -> int | None:
+    """Missing marker means legacy. A present marker must be exactly integer v1."""
+    if "voice_artifact_version" not in settings:
+        return None
+    version = settings["voice_artifact_version"]
+    if type(version) is not int or version != 1:
+        raise ValueError("unsupported voice artifact version")
+    return version
+
+
 def normalize_audio_settings(settings: dict | None = None) -> dict:
     data = dict(DEFAULT_AUDIO_SETTINGS)
     if settings:
         data.update(settings)
+    voice_artifact_version(data)
 
     def bounded_int(key: str, default: int, minimum: int, maximum: int) -> int:
         try:

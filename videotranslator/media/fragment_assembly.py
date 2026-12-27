@@ -27,12 +27,14 @@ VERSION = 4
 def build_fragmented_candidate(ffmpeg, ffprobe, source, master, temp_dir, output_path,
                                source_timing, pauses, video_dur, final_dur, keep_original,
                                orig_vol_pct, audio_stream_index, duck_original, encoder_args,
-                               timeout, runner, cancel_event=None, diagnostic=None):
+                               timeout, runner, cancel_event=None, diagnostic=None, *, mix_plan=None):
     """Return a fully validated candidate, not a published file.
 
     Exceptions are handled by the legacy assembler's explicit fallback boundary.
     The caller owns final publication. Checkpoints survive until queue commit.
     """
+    if mix_plan is not None:
+        mix_plan.assert_current(source, master)
     deadline = time.monotonic() + timeout
     def remaining():
         left = int(deadline - time.monotonic())
@@ -95,6 +97,8 @@ def build_fragmented_candidate(ffmpeg, ffprobe, source, master, temp_dir, output
                     selected_audio=audio_stream_index, keep_original=keep_original,
                     original_volume=orig_vol_pct, duck_original=duck_original,
                     plan=[(r.source_start,r.count,r.step) for r in plan])
+    if mix_plan is not None:
+        contract["neutral_mix_plan"] = mix_plan.contract()
     store = FragmentStore(get_translation_checkpoints_dir()/"stage-recovery-v1",
                           source,master,contract,intervals,cancel_event)
     if store.stage.identity != identity:
@@ -158,7 +162,8 @@ def build_fragmented_candidate(ffmpeg, ffprobe, source, master, temp_dir, output
         emit("fragment_finalizing",phase="audio",reused=reused,fragments=len(intervals))
         audio=work/"audio.m4a"
         script=make_audio_filter_script_for_pauses(str(work),pauses,video_dur,final_dur,
-                  keep_original,orig_vol_pct,audio_stream_index=audio_stream_index,duck_original=duck_original)
+                  keep_original,orig_vol_pct,audio_stream_index=audio_stream_index,duck_original=duck_original,
+                  **({"mix_plan": mix_plan} if mix_plan is not None else {}))
         execute([ffmpeg,"-v","error","-nostdin","-y","-i",source,"-i",master,
                  *filter_script_args(ffmpeg, script),"-map","[aout]","-vn","-c:a","aac",
                  "-b:a","192k","-ar",str(SAMPLE_RATE),"-ac","2","-t",f"{final_dur:.3f}",str(audio)])

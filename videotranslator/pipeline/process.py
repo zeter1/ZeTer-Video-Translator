@@ -18,7 +18,8 @@ from videotranslator.core.cancel import CancelledError
 from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain, redact_diagnostic_text
 from videotranslator.core.timefmt import fmt_time
 from videotranslator.core.paths import get_translation_glossary_path, get_translation_checkpoints_dir
-from videotranslator.recovery.stages import StageRecovery
+from videotranslator.config import voice_artifact_version
+from videotranslator.recovery.stages import StageRecovery, build_audio_recovery_settings
 from videotranslator.recovery.completion import prepare_publication, register_checkpoint_cleanup
 from videotranslator.diagnostics.heartbeat import ActivityHeartbeat
 from videotranslator.media.audio import calc_audio_work_timeout
@@ -64,6 +65,10 @@ def assemble_final_video(*args, **kwargs):
 
 def _assemble_with_mixer_settings(audio_settings, *args, **kwargs):
     # Legacy facades/extensions need not accept new keywords for old tasks.
+    marker = voice_artifact_version(audio_settings)
+    if marker == 1:
+        kwargs.update(voice_artifact_version=marker,
+                      voice_volume_pct=normalize_audio_settings(audio_settings)["voice_volume_pct"])
     requested = audio_settings.get("duck_original")
     if type(requested) is bool:
         kwargs["duck_original"] = requested
@@ -1176,10 +1181,10 @@ class ProcessMixin:
             self._problem("stage_started", message="Озвучка и синхронизация сегментов.", stage_number=4)
             self.set_progress(53, "Генерация озвучки...")
             self.log("\n🗣️ Шаг 4/5: Озвучка и синхронизация...")
-            audio_recovery_settings = {
-                "voice": voice, "target": self.target_info, "audio_settings": self.audio_settings,
-                "video_duration": video_dur, "translated": translated,
-            }
+            audio_recovery_settings = build_audio_recovery_settings(
+                voice, self.target_info, self.audio_settings, video_dur, translated,
+                neutral_version=voice_artifact_version(self.audio_settings),
+            )
             cached_audio = None
             if stage_recovery is not None:
                 try:
