@@ -361,7 +361,7 @@ class TranslationMixin:
             raise
 
     def _translate_google_records_batch(self, records: list[tuple[int, dict]], attempts: int = 2,
-                                        segment_func=None
+                                        segment_func=None, *, validate_rows: bool = False
                                         ) -> tuple[dict[int, str], list[tuple[int, dict, Exception]]]:
         if not records:
             return {}, []
@@ -372,6 +372,8 @@ class TranslationMixin:
             index, record = records[0]
             try:
                 value = segment_func(record["source"], index, attempts=attempts)
+                if validate_rows:
+                    value = ensure_valid_translation_response(value, source_text=record["source"])
                 record["translated"] = value
                 return {index: value}, []
             except CancelledError:
@@ -386,7 +388,7 @@ class TranslationMixin:
         fallback_reason = ""
         try:
             translated_payload = segment_func(payload, index=batch_label, attempts=attempts)
-            return parse_translation_batch(translated_payload, markers), []
+            parsed = parse_translation_batch(translated_payload, markers)
         except CancelledError:
             raise
         except ValueError as exc:
@@ -421,13 +423,29 @@ class TranslationMixin:
                     recovery_action="cooldown_then_retry_batch",
                 )
                 return {}, [(index, record, exc) for index, record in records]
+        else:
+            if not validate_rows:
+                return parsed, []
+            # A structurally valid batch can still contain an error in one row.
+            # Keep its valid siblings and defer only rejected rows to the caller.
+            results, failures = {}, []
+            for index, record in records:
+                try:
+                    value = ensure_valid_translation_response(parsed[index], source_text=record["source"])
+                except InvalidTranslationResponseError as exc:
+                    failures.append((index, record, exc))
+                    continue
+                results[index] = record["translated"] = value
+            return results, failures
 
         self.log(f"      ↩️ Google Repair пачки {batch_label} не принят ({fallback_reason}); проверяю по одному")
         results, failures = {}, []
         for index, record in records:
             try:
-                results[index] = segment_func(record["source"], index, attempts=attempts)
-                record["translated"] = results[index]
+                value = segment_func(record["source"], index, attempts=attempts)
+                if validate_rows:
+                    value = ensure_valid_translation_response(value, source_text=record["source"])
+                results[index] = record["translated"] = value
             except CancelledError:
                 raise
             except Exception as exc:
@@ -504,8 +522,12 @@ class TranslationMixin:
         if mode == "offline" and not source:
             raise RuntimeError("Локальный режим: не определён исходный язык.")
         local_requested = (mode != "fast" or bool(settings.get("local_first", True))) and source and source != target
+        # Preserve the legacy fast call signature; validate direct online rows
+        # before accepting them in the opt-in quality modes.
+        online_options = {"validate_rows": True} if mode in ("smart", "max") else {}
         if not local_requested:
-            return self._translate_google_records_batch(records, attempts=attempts, segment_func=self.translate_segment)
+            return self._translate_google_records_batch(
+                records, attempts=attempts, segment_func=self.translate_segment, **online_options)
 
         manager = self._get_local_translation_manager()
         route_hint = getattr(self, "_local_translation_route_available", None)
@@ -515,7 +537,8 @@ class TranslationMixin:
         if not local_enabled:
             if mode == "offline":
                 raise RuntimeError("Локальный режим: нет доступной модели перевода.")
-            return self._translate_google_records_batch(records, attempts=attempts, segment_func=self.translate_segment)
+            return self._translate_google_records_batch(
+                records, attempts=attempts, segment_func=self.translate_segment, **online_options)
 
         results: dict[int, str] = {}
         repair_records: list[tuple[int, dict]] = []
