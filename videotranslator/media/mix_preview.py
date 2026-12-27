@@ -22,6 +22,64 @@ def should_review_mix(settings, callback):
             settings.get("auto_ru") is not True and callable(callback))
 
 
+class MixTaskSnapshot:
+    """Persist choices in the durable file entry, never in the shared VT5 root."""
+
+    def __init__(self, task_id, file_index, entry, save):
+        if not task_id or type(file_index) is not int or file_index < 1:
+            raise ValueError("invalid persistent mix owner")
+        self.task_id, self.file_index = task_id, file_index
+        self.entry, self._save = entry, save
+
+    def _binding(self, plan, proof):
+        from videotranslator.recovery.stages import _digest
+        timeline = plan.contract()
+        for key in ("voice_identity", "keep_original", "original_volume_pct",
+                    "voice_volume_pct", "requested_ducking", "effective_ducking"):
+            timeline.pop(key)
+        # Recovered WAV may have a different path/inode; the verified VT5
+        # manifest and content hash bind its bytes instead.
+        return _digest([1, self.task_id, self.file_index, timeline, proof])
+
+    def restore(self, plan, proof):
+        from videotranslator.recovery.stages import _digest
+        try:
+            envelope = self.entry["accepted_mix"]
+            payload = envelope["payload"]
+            if envelope["hash"] != _digest(payload) or payload["binding"] != self._binding(plan, proof):
+                return None
+            choices = payload["choices"]
+            if (set(choices) != {"keep_original", "original_volume_pct", "voice_volume_pct", "requested_ducking"}
+                    or type(choices["keep_original"]) is not bool
+                    or type(choices["original_volume_pct"]) is not int
+                    or not 0 <= choices["original_volume_pct"] <= 100
+                    or type(choices["voice_volume_pct"]) is not int
+                    or not 50 <= choices["voice_volume_pct"] <= 150
+                    or (choices["requested_ducking"] is not None and type(choices["requested_ducking"]) is not bool)
+                    or (choices["keep_original"] and plan.audio_stream_index is None)):
+                return None
+            return dict(choices)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+
+    def commit(self, plan, proof):
+        from videotranslator.recovery.stages import _digest
+        choices = {key: getattr(plan, key) for key in
+                   ("keep_original", "original_volume_pct", "voice_volume_pct", "requested_ducking")}
+        payload = {"binding": self._binding(plan, proof), "choices": choices}
+        previous = self.entry.get("accepted_mix")
+        self.entry["accepted_mix"] = {"payload": payload, "hash": _digest(payload)}
+        try:
+            if self._save() is not True:
+                raise OSError("accepted mix was not durably committed")
+        except Exception:
+            if previous is None:
+                self.entry.pop("accepted_mix", None)
+            else:
+                self.entry["accepted_mix"] = previous
+            raise
+
+
 class _RenderCancellation:
     def __init__(self, parent):
         self._event = threading.Event()
