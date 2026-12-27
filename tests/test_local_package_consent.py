@@ -80,6 +80,54 @@ class LocalPackageConsentTests(unittest.TestCase):
         self.assertFalse(self.backup.exists())
         self.assertTrue(self.status(fresh)['license_accepted'])
 
+    def test_deferred_recovery_can_be_cancelled_and_retried(self):
+        self.install(license_accepted=True)
+        self.target.rename(self.backup)
+        fresh = RuntimeModelManager(self.root, defer_local_recovery=True)
+        self.assertFalse(self.target.exists())
+        self.assertTrue(self.backup.exists())
+        from videotranslator.models.local_manifest import verify_model_file
+        stopped = [False]
+
+        def interrupted(path, record, cancelled=lambda: False):
+            stopped[0] = True
+            return verify_model_file(path, record, cancelled=cancelled)
+
+        with patch('videotranslator.models.local_packages.verify_model_file', side_effect=interrupted):
+            with self.assertRaises(LocalTTSError) as exc:
+                fresh.recover_local_packages(cancelled=lambda: stopped[0])
+        self.assertEqual(exc.exception.code, 'CANCELLED')
+        self.assertFalse(self.target.exists())
+        self.assertTrue(self.backup.exists())
+        self.assertEqual(fresh.recover_local_packages(), [])
+        self.assertTrue(self.status(fresh)['license_accepted'])
+        self.assertFalse(self.backup.exists())
+
+    def test_prepare_cancels_during_recovery_before_replacing_active(self):
+        self.install(license_accepted=True)
+        shutil.copytree(self.target, self.backup)
+        stopped = [False]
+        from videotranslator.models.local_manifest import verify_model_file
+
+        def interrupted(path, record, cancelled=lambda: False):
+            stopped[0] = True
+            return verify_model_file(path, record, cancelled=cancelled)
+
+        with patch('videotranslator.models.local_packages.verify_model_file', side_effect=interrupted):
+            with self.assertRaises(LocalTTSError) as exc:
+                self.install(license_accepted=True, cancelled=lambda: stopped[0])
+        self.assertEqual(exc.exception.code, 'CANCELLED')
+        self.assertEqual((self.target / self.record.name).read_bytes(), self.data)
+        self.assertEqual((self.backup / self.record.name).read_bytes(), self.data)
+
+    def test_background_recovery_reports_ambiguous_backup(self):
+        self.install(license_accepted=True)
+        shutil.copytree(self.target, self.backup)
+        (self.target / self.record.name).write_bytes(b'bad')
+        fresh = RuntimeModelManager(self.root, defer_local_recovery=True)
+        self.assertEqual(fresh.recover_local_packages(), [{'engine': 'silero', 'code': 'MODEL_INTEGRITY'}])
+        self.assertEqual((self.backup / self.record.name).read_bytes(), self.data)
+
     def test_startup_preserves_ambiguous_or_unrelated_paths(self):
         self.install(license_accepted=True)
         shutil.copytree(self.target, self.backup)

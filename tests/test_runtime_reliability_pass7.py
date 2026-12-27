@@ -178,6 +178,45 @@ class ModelUIThreadLifecycleTests(unittest.TestCase):
         self.assertIn("Не удалось запустить", harness.lbl_model_action.text)
         self.assertEqual("local_ai_startup_thread_failed", harness.events[-1][0])
 
+    def test_local_recovery_runs_in_startup_worker_even_with_auto_update_disabled(self):
+        class Harness(UIModelsMixin):
+            def __init__(self):
+                self.runtime_model_manager = mock.Mock()
+                self.runtime_model_manager.recover_local_packages.return_value = []
+                self.var_auto_update_local_ai = _Value(False)
+                self._local_package_recovery_pending = True
+                self._startup_model_check_started = False
+                self._closing = False
+                self._processing = False
+                self._model_action_running = False
+                self.lbl_model_action = _Label()
+                self.callbacks = []
+
+            def _set_model_buttons_busy(self, busy):
+                self._model_action_running = bool(busy)
+
+            def _safe_after(self, delay, callback, *args):
+                self.callbacks.append((callback, args))
+
+            def refresh_ai_models(self):
+                pass
+
+        harness = Harness()
+        worker = mock.Mock()
+        with mock.patch("videotranslator.ui.models_tab.threading.Thread", return_value=worker) as factory:
+            harness.schedule_model_maintenance()
+        worker.start.assert_called_once()
+        harness.runtime_model_manager.recover_local_packages.assert_not_called()
+        factory.call_args.kwargs["target"]()
+        harness.runtime_model_manager.recover_local_packages.assert_called_once()
+        harness.runtime_model_manager.startup_scan_installed_updates.assert_not_called()
+        callback, args = harness.callbacks.pop()
+        callback(*args)
+        self.assertFalse(harness._local_package_recovery_pending)
+        self.assertFalse(harness._model_action_running)
+        self.assertFalse(harness._startup_model_check_started)
+        self.assertIn("Ничего не скачивалось", harness.lbl_model_action.text)
+
     def test_manual_model_thread_failure_releases_model_busy_gate(self):
         class Harness(UIModelsMixin):
             def __init__(self):

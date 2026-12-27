@@ -72,7 +72,7 @@ class RuntimeModelManager:
     # ownership lives in models.catalog and is shared with MarianEngine.
     MARIAN_FILES = MARIAN_MODEL_FILES
 
-    def __init__(self, root=None):
+    def __init__(self, root=None, *, defer_local_recovery=False):
         # Model data deliberately lives outside the application/install folder.
         # Replacing the source tree or installing a newer EXE therefore does not
         # remove already downloaded voices/models.  Tests may still pass an
@@ -88,8 +88,9 @@ class RuntimeModelManager:
         try:
             with self._process_store_lock():
                 self._recover_interrupted_transactions()
-                from videotranslator.models.local_packages import recover_interrupted
-                recover_interrupted(self)
+                if not defer_local_recovery:
+                    from videotranslator.models.local_packages import recover_interrupted
+                    recover_interrupted(self)
         except RuntimeError:
             # Another running application owns the store right now. Its active
             # transaction remains authoritative; this instance must not interfere.
@@ -1194,6 +1195,13 @@ class RuntimeModelManager:
                         shutil.rmtree(transient)
                         removed = True
             return removed
+
+    def recover_local_packages(self, *, cancelled=lambda: False):
+        """Explicit background recovery using the same store lock and pinned files."""
+        from videotranslator.models.local_packages import recover_interrupted
+
+        with self._exclusive_model_operation():
+            return recover_interrupted(self, cancelled=cancelled)
 
     def prepare_local_package(self, engine, version, **kwargs):
         """Internal model-file preparation; runtime readiness is separate."""

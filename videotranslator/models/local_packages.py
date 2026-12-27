@@ -194,36 +194,58 @@ def _copy(record, staging, source_dir, cancelled, progress):
         part.unlink(missing_ok=True)
 
 
-def _recover_one(manager, item, records):
+def _recover_one(manager, item, records, cancelled=lambda: False):
+    _cancel(cancelled)
     target, _, backup = _paths(manager, item, records)
     marker = target / '.staging_manifest.json'
+
+    def verified(directory):
+        valid = all(verify_model_file(directory / r.name, r, cancelled=cancelled) for r in records)
+        _cancel(cancelled)
+        return valid
+
+    target_verified = False
     if backup.exists():
         if not target.exists():
-            if all(verify_model_file(backup / r.name, r) for r in records):
-                os.replace(backup, target)
-            else:
-                return
-        elif all(verify_model_file(target / r.name, r) for r in records) and _consent_valid(target, item):
+            if not verified(backup):
+                return False
+            _cancel(cancelled)
+            os.replace(backup, target)
+            target_verified = True
+        elif verified(target) and _consent_valid(target, item):
+            _cancel(cancelled)
             shutil.rmtree(backup)
+            target_verified = True
         else:
             # Keep both copies. Do not silently discard a possible last good copy.
-            return
-    if marker.exists() and all(verify_model_file(target / r.name, r) for r in records):
+            return False
+    if marker.exists():
+        if not target_verified and not verified(target):
+            return False
+        _cancel(cancelled)
         marker.unlink(missing_ok=True)
+    return True
 
 
-def recover_interrupted(manager):
-    """Called under the existing manager lock; preserve ambiguous paths on startup."""
+def recover_interrupted(manager, *, cancelled=lambda: False):
+    """Recover under the existing store lock; report preserved ambiguous copies."""
+    errors = []
     for engine, version in _VERSIONS.items():
+        _cancel(cancelled)
         parent = manager.root / 'local_tts' / engine
         if not parent.exists() and not parent.is_symlink():
             continue
         try:
             item, records = _item(engine, version)
-            _recover_one(manager, item, records)
-        except (OSError, LocalTTSError):
-            # Unsafe/locked paths remain untouched; explicit status exposes the error.
-            continue
+            if not _recover_one(manager, item, records, cancelled):
+                errors.append({'engine': engine, 'code': 'MODEL_INTEGRITY'})
+        except LocalTTSError as exc:
+            if exc.code == 'CANCELLED':
+                raise
+            errors.append({'engine': engine, 'code': exc.code})
+        except OSError:
+            errors.append({'engine': engine, 'code': 'OUTPUT_FAILED'})
+    return errors
 
 
 def _status(target, item, records, cancelled):
@@ -280,7 +302,8 @@ def prepare(manager, engine, version, *, source_dir=None, license_accepted=False
         with manager._exclusive_model_operation():
             target, staging, backup = _paths(manager, item, records)
             _cancel(cancelled)
-            _recover_one(manager, item, records)
+            _recover_one(manager, item, records, cancelled)
+            _cancel(cancelled)
             if backup.exists():
                 raise LocalTTSError('MODEL_INTEGRITY', 'Сохранена предыдущая копия модели; требуется явное удаление или восстановление')
             if source_dir is not None and any(source_dir.resolve() == p.resolve() for p in (target, staging, backup)):

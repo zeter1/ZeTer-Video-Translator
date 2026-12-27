@@ -1,0 +1,79 @@
+name: Local TTS F5 exact EnCodec source license evidence
+
+on:
+  push:
+    branches: [feature/local-tts-engines]
+    paths:
+      - '.github/workflows/local-tts-f5-source-review.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  source-review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read exact source metadata without building or extracting package
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/encodec-source-review"
+          mkdir -p "$root/evidence"
+          curl --fail --location --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 8388608 --output "$root/source.tar.gz" 'https://files.pythonhosted.org/packages/62/59/e47bbd0542d0e6f4ce9983d5eb458a01d4b42c81e5c410cb9e159b1061ae/encodec-0.1.1.tar.gz'
+          echo '36dde98ccfe6c51a15576476cadfcb3b35a63507b8b8555abd69889a6fba6772  '"$root/source.tar.gz" | sha256sum --check
+          git rev-parse HEAD > "$root/evidence/checkout.txt"
+          python - "$root" <<'PY'
+          import hashlib, json, pathlib, sys, tarfile
+          from email.parser import BytesParser
+          root = pathlib.Path(sys.argv[1])
+          notices = []
+          metadata = []
+          total = 0
+          count = 0
+          seen = set()
+          with tarfile.open(root / 'source.tar.gz', 'r|gz') as archive:
+              for member in archive:
+                  count += 1
+                  total += member.size
+                  path = pathlib.PurePosixPath(member.name)
+                  if (count > 4096 or total > 64 * 1024 * 1024 or member.size < 0
+                          or path.is_absolute() or '..' in path.parts or '\\' in member.name
+                          or not path.parts or path.parts[0] != 'encodec-0.1.1'
+                          or member.name in seen or not (member.isdir() or member.isfile())):
+                      raise ValueError('Unsafe or oversized source archive')
+                  seen.add(member.name)
+                  if not member.isfile():
+                      continue
+                  name = path.name.upper()
+                  if name == 'PKG-INFO' or name.startswith(('LICENSE', 'COPYING', 'NOTICE')):
+                      if member.size > 256 * 1024:
+                          raise ValueError('Oversized license or metadata member')
+                      data = archive.extractfile(member).read()
+                      record = {'path': member.name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+                      if name == 'PKG-INFO':
+                          info = BytesParser().parsebytes(data)
+                          record.update(name=info.get('Name'), version=info.get('Version'),
+                                        license=info.get('License'), classifiers=info.get_all('Classifier', []))
+                          metadata.append(record)
+                      else:
+                          record['text'] = data.decode('utf-8', errors='replace')
+                          notices.append(record)
+          if not any(row['path'] == 'encodec-0.1.1/PKG-INFO' and row['version'] == '0.1.1' for row in metadata):
+              raise ValueError('Exact package metadata missing')
+          result = {'source_sha256': '36dde98ccfe6c51a15576476cadfcb3b35a63507b8b8555abd69889a6fba6772',
+                    'members': count, 'uncompressed_bytes': total, 'metadata': metadata, 'notices': notices,
+                    'package_executed': False, 'weights_downloaded': False, 'redistribution_approved': False}
+          (root / 'evidence' / 'encodec-license-evidence.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+          print('Exact source metadata read:', count, 'members;', len(notices), 'license/notice files')
+          PY
+      - name: Preserve license and metadata evidence only
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: local-tts-f5-encodec-source-evidence
+          path: ${{ runner.temp }}/encodec-source-review/evidence
+          retention-days: 7
+          if-no-files-found: error

@@ -80,7 +80,8 @@ class UIModelsMixin:
         return True
 
     def _build_ai_models_panel(self, parent):
-        self.runtime_model_manager = RuntimeModelManager()
+        self.runtime_model_manager = RuntimeModelManager(defer_local_recovery=True)
+        self._local_package_recovery_pending = True
 
         intro = ttk.LabelFrame(parent, text="Hybrid AI v9 — локальные переводчики и голоса", padding=10)
         intro.pack(fill="x", padx=10, pady=(10, 5))
@@ -240,28 +241,46 @@ class UIModelsMixin:
         """At startup inspect installed AI components, then ask before any download."""
         if not hasattr(self, "runtime_model_manager") or not hasattr(self, "var_auto_update_local_ai"):
             return
-        if not manual and not bool(self.var_auto_update_local_ai.get()):
-            return
-        if not manual and getattr(self, "_startup_model_check_started", False):
+        recover_local = getattr(self, "_local_package_recovery_pending", False)
+        scan_legacy = manual or (bool(self.var_auto_update_local_ai.get()) and
+                                 not getattr(self, "_startup_model_check_started", False))
+        if not recover_local and not scan_legacy:
             return
         if getattr(self, "_processing", False) or getattr(self, "_model_action_running", False):
             self._safe_after(5_000, self.schedule_model_maintenance)
             return
 
-        self._startup_model_check_started = True
+        if scan_legacy:
+            self._startup_model_check_started = True
         self._startup_scan_busy = True
         self._set_model_buttons_busy(True)
         self.lbl_model_action.config(text="При запуске проверяю установленные модели и голоса. Ничего не скачиваю…")
 
         def run():
+            recovery_errors = []
+            recovery_completed = False
+            if recover_local:
+                try:
+                    recovery_errors = [{"model_id": row["engine"], "error": row["code"]}
+                        for row in self.runtime_model_manager.recover_local_packages(
+                            cancelled=lambda: getattr(self, "_closing", False))]
+                    recovery_completed = not recovery_errors
+                except Exception as exc:
+                    recovery_errors = [{"model_id": "local_tts_recovery", "error": type(exc).__name__}]
+            if getattr(self, "_closing", False):
+                return
             try:
-                result = self.runtime_model_manager.startup_scan_installed_updates()
+                result = (self.runtime_model_manager.startup_scan_installed_updates() if scan_legacy
+                          else {"checked": False, "items": [], "errors": []})
             except Exception as exc:
                 result = {
                     "checked": False,
                     "items": [],
                     "errors": [{"model_id": "startup", "error": f"{type(exc).__name__}: {exc}"}],
                 }
+            result["errors"] = list(result.get("errors") or []) + recovery_errors
+            result["local_recovery_completed"] = recovery_completed
+            result["local_recovery_only"] = not scan_legacy
             self._safe_after(0, self._finish_startup_model_scan, result)
 
         worker = threading.Thread(target=run, daemon=True, name="local-ai-startup-check")
@@ -281,6 +300,18 @@ class UIModelsMixin:
 
     def _finish_startup_model_scan(self, result: dict):
         self._startup_scan_busy = False
+        if result.get("local_recovery_completed"):
+            self._local_package_recovery_pending = False
+        if result.get("local_recovery_only"):
+            errors = list(result.get("errors") or [])
+            if errors:
+                self._problem("local_tts_recovery_partial", level="warning",
+                              message="Восстановление локальных моделей требует повторной проверки.", errors=errors)
+            self.lbl_model_action.config(text=("Локальные модели: требуется повторная проверка." if errors
+                                               else "Восстановление локальных моделей завершено. Ничего не скачивалось."))
+            self.refresh_ai_models()
+            self._set_model_buttons_busy(False)
+            return
         items = list(result.get("items") or [])
         errors = list(result.get("errors") or [])
         scan_mode = str(result.get("scan_mode") or "full")
