@@ -54,10 +54,11 @@ def mixer_audio_overrides(app):
 
 
 def _sync_labels(app):
+    form = mixer_form(app)
     if hasattr(app, "var_mix_preset_label"):
-        app.var_mix_preset_label.set(MIX_PRESET_LABELS[app.var_mix_preset.get()])
+        app.var_mix_preset_label.set(MIX_PRESET_LABELS[form["mixPreset"]])
     if hasattr(app, "var_mix_duck_label"):
-        app.var_mix_duck_label.set(MIX_DUCK_LABELS[app.var_mix_duck.get()])
+        app.var_mix_duck_label.set(MIX_DUCK_LABELS[form["mixDuck"]])
 
 
 def restore_mixer_form(app, data):
