@@ -1248,11 +1248,11 @@ class ProcessMixin:
                             self.ffmpeg, plan.keep_original, plan.original_volume_pct,
                             plan.requested_ducking, self.log)[0])
                         self.log("   Восстановлены параметры микса; проверьте перед сборкой.")
+                duck_available = (plan.audio_stream_index is not None and resolve_mix_ducking(
+                    self.ffmpeg, True, 100, True, self.log)[0])
                 session = MixPreviewSession(
                     secrets.token_hex(16), plan, cancel_event=self.cancel,
-                    resolve_ducking=lambda candidate: resolve_mix_ducking(
-                        self.ffmpeg, candidate.keep_original, candidate.original_volume_pct,
-                        candidate.requested_ducking, self.log)[0],
+                    resolve_ducking=lambda candidate: duck_available,
                     render_context=(self.ffmpeg, self.ffprobe, input_path, tts_wav, self.temp_dir))
                 try:
                     accepted_mix_plan = mix_preview(session)
