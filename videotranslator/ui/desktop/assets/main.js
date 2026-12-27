@@ -59,6 +59,7 @@ function showState(p){
  render(true);document.body.classList.add('ready');send('paint')
 }
 function settingsChanged(form){
+ const prevMixer={bg:s.bg,dub:s.dub}
  Object.assign(s,form)
  theme()
  if(view==='home'){
@@ -66,7 +67,7 @@ function settingsChanged(form){
    $('.setup').outerHTML=options()
    if(key&&!opened)$(key,$('#shell'))?.focus({preventScroll:true})
  }else if(view==='settings'||view==='models'||view==='voices'&&s.library!=='dict')render()
- if(opened==='sound')$('input[data-k="bg"]').disabled=!s.keep
+ if(opened==='sound'){$('input[data-k="bg"]').disabled=!s.keep;syncMixerSound(prevMixer)}
  if(dictionary===s.pron)pronError=''
  if($('#words')){
    $('#wordError').textContent=pronError

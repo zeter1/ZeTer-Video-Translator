@@ -14,6 +14,7 @@ from videotranslator.tts.pronunciation import parse_pronunciation, russian_speec
 from .host import Window
 from .preview import Media
 from .review import Review
+from videotranslator.ui.mix_review import DesktopMixReview
 from .options import Samples, model_action, read_catalog, read_form, set_option
 
 # The renderer cannot supply arbitrary paths, schemes or shell commands.
@@ -46,6 +47,7 @@ class Desktop(Window, Samples):
     def __init__(self, app):
         self.media = Media()
         self.review = None
+        self.mix_review = None
         self.queue_dirty = self.models_dirty = self.files_dirty = True
         self.events = deque(maxlen=2000)
         self.notices = deque(maxlen=60)
@@ -67,9 +69,23 @@ class Desktop(Window, Samples):
         return bool((thread and thread.is_alive()) or (self.audio and self.audio[0].empty()))
 
     def shutdown(self, reopen):
+        if getattr(self, "mix_review", None):
+            self.mix_review.end(reopen=reopen)
         self.stop_previews()
         if self.review:
             self.review.end(reopen=reopen)
+
+    def begin_mix_review(self, session, done, result):
+        if self.review or self.mix_review:
+            raise ValueError("another review is active")
+        review = DesktopMixReview(self, session, done, result)
+        self.mix_review = review
+        try:
+            review.start()
+        except Exception as exc:
+            result["error"] = exc
+            review.end()
+            raise
 
     def begin_review(self, *args):
         self.review = Review(self, *args)
@@ -183,6 +199,8 @@ class Desktop(Window, Samples):
         a = self.app
         if self.review and a._cancel_event.is_set():
             self.review.end()
+        if getattr(self, "mix_review", None):
+            self.mix_review.poll()
         self.sample_tick()
         for key, data in self.media.collect():
             self.post("clip", [key, data])
@@ -288,6 +306,8 @@ class Desktop(Window, Samples):
             a._clear_finished_tasks(only_completed=obj=="completed")
         elif command == "review" and self.review:
             self.review.apply(obj)
+        elif command == "mixReview" and self.mix_review:
+            self.mix_review.apply(obj)
         elif command == "model":
             model_action(a, obj)
             self.models_dirty = True

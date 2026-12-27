@@ -6,6 +6,7 @@ import os
 import tkinter as tk
 from tkinter import filedialog
 from videotranslator.config import DEFAULT_TARGET_LANGUAGE, TOTAL_MAX_SPEECH_SPEED, get_voice_options, normalize_audio_settings
+from videotranslator.ui.mixer_settings import mark_custom, mixer_audio_overrides
 
 
 class UIControlsMixin:
@@ -85,12 +86,14 @@ class UIControlsMixin:
             self.scale_lowpass,
             self.scale_loudness,
             self.chk_denoise,
+            getattr(self, "chk_mix_preview", None),
         ):
             try:
                 widget.config(state="disabled" if busy else "normal")
             except Exception:
                 pass
-        for combo in (self.combo_language, self.combo_voice, self.combo_model, self.combo_speed):
+        for combo in (self.combo_language, self.combo_voice, self.combo_model, self.combo_speed,
+                      getattr(self, "combo_mix_preset", None), getattr(self, "combo_mix_duck", None)):
             try:
                 combo.config(state="disabled" if busy else "readonly")
             except Exception:
@@ -112,7 +115,11 @@ class UIControlsMixin:
         else:
             self.scale_vol.state(["!disabled"] if keep_original else ["disabled"])
             self.lbl_vol.config(state="normal" if keep_original else "disabled")
+        if hasattr(self, "combo_mix_duck"):
+            disabled = (not keep_original or (self._processing and not hasattr(self, "_task_queue_state")))
+            self.combo_mix_duck.config(state="disabled" if disabled else "readonly")
         if save:
+            mark_custom(self)
             self.save_settings()
 
 
@@ -138,6 +145,7 @@ class UIControlsMixin:
 
     def _get_audio_settings(self) -> dict:
         return normalize_audio_settings({
+            **mixer_audio_overrides(self),
             "voice_mode": getattr(self, "voice_mode", "auto"),
             "pronunciation": getattr(self, "pronunciation", ""),
             "voice_volume_pct": int(float(self.var_voice_volume.get())),
@@ -159,12 +167,14 @@ class UIControlsMixin:
     def _on_vol_changed(self, value):
         volume = int(float(value))
         self.lbl_vol.config(text=f"Громкость оригинала: {volume}%")
+        mark_custom(self)
         self._schedule_settings_save()
 
 
     def _on_voice_volume_changed(self, value):
         volume = int(float(value))
         self.lbl_voice_vol.config(text=f"Громкость новой озвучки: {volume}%")
+        mark_custom(self)
         self._schedule_settings_save()
 
 

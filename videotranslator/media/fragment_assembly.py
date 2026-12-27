@@ -1,6 +1,6 @@
 """Candidate orchestration of durable video-only fragments and continuous audio."""
 import json
-from math import lcm
+from math import isfinite, lcm
 import os
 from pathlib import Path
 import shutil
@@ -27,12 +27,14 @@ VERSION = 4
 def build_fragmented_candidate(ffmpeg, ffprobe, source, master, temp_dir, output_path,
                                source_timing, pauses, video_dur, final_dur, keep_original,
                                orig_vol_pct, audio_stream_index, duck_original, encoder_args,
-                               timeout, runner, cancel_event=None, diagnostic=None):
+                               timeout, runner, cancel_event=None, diagnostic=None, *, mix_plan=None):
     """Return a fully validated candidate, not a published file.
 
     Exceptions are handled by the legacy assembler's explicit fallback boundary.
     The caller owns final publication. Checkpoints survive until queue commit.
     """
+    if mix_plan is not None:
+        mix_plan.assert_current(source, master)
     deadline = time.monotonic() + timeout
     def remaining():
         left = int(deadline - time.monotonic())
@@ -64,10 +66,32 @@ def build_fragmented_candidate(ffmpeg, ffprobe, source, master, temp_dir, output
                           "-show_entries","stream=index,codec_type,start_time,duration",
                           "-of","json",str(source)])
         streams = json.loads(result.stdout).get("streams", [])
-        if (len(streams) != 1 or streams[0].get("codec_type") != "audio"
-                or float(streams[0]["start_time"]) != 0
-                or abs(float(streams[0]["duration"])-video_dur) > 1/float(index.rate)):
+        if len(streams) != 1 or streams[0].get("codec_type") != "audio":
             raise UnsupportedTimeline("unproved selected audio timing")
+        audio = streams[0]
+        start, duration = float(audio["start_time"]), float(audio["duration"])
+        tolerance = 1 / float(index.rate)
+        if mix_plan is None:
+            # Preserve the legacy admission contract unchanged.
+            if start != 0 or abs(duration - video_dur) > tolerance:
+                raise UnsupportedTimeline("unproved selected audio timing")
+        else:
+            # Neutral audio-only and full Pause Sync graphs both use
+            # aresample:first_pts=0 before trimming the original timeline.
+            # Admit a delayed stream only when the exact selected stream and
+            # its nonnegative offset agree with the immutable plan, the
+            # container starts at zero, and audio reaches the video tail.
+            # Other timelines retain the explicit full-encode fallback.
+            if (audio.get("index") != mix_plan.audio_stream_index
+                    or mix_plan.audio_start is None or mix_plan.audio_offset is None
+                    or not all(isfinite(x) for x in
+                               (start, duration, mix_plan.audio_start, mix_plan.audio_offset))
+                    or start < 0 or duration <= 0
+                    or float(source_timing.get("format_start_time", 0.0)) != 0.0
+                    or abs(start - mix_plan.audio_start) > 0.000001
+                    or abs(start - mix_plan.audio_offset) > 0.000001
+                    or abs(start + duration - video_dur) > tolerance):
+                raise UnsupportedTimeline("unproved neutral selected audio timing")
     if _identity(Path(source)) != identity:
         raise UnsupportedTimeline("source changed during probe")
     # A container can end on the final audio packet after its last picture.
@@ -95,6 +119,8 @@ def build_fragmented_candidate(ffmpeg, ffprobe, source, master, temp_dir, output
                     selected_audio=audio_stream_index, keep_original=keep_original,
                     original_volume=orig_vol_pct, duck_original=duck_original,
                     plan=[(r.source_start,r.count,r.step) for r in plan])
+    if mix_plan is not None:
+        contract["neutral_mix_plan"] = mix_plan.contract()
     store = FragmentStore(get_translation_checkpoints_dir()/"stage-recovery-v1",
                           source,master,contract,intervals,cancel_event)
     if store.stage.identity != identity:
@@ -158,7 +184,8 @@ def build_fragmented_candidate(ffmpeg, ffprobe, source, master, temp_dir, output
         emit("fragment_finalizing",phase="audio",reused=reused,fragments=len(intervals))
         audio=work/"audio.m4a"
         script=make_audio_filter_script_for_pauses(str(work),pauses,video_dur,final_dur,
-                  keep_original,orig_vol_pct,audio_stream_index=audio_stream_index,duck_original=duck_original)
+                  keep_original,orig_vol_pct,audio_stream_index=audio_stream_index,duck_original=duck_original,
+                  **({"mix_plan": mix_plan} if mix_plan is not None else {}))
         execute([ffmpeg,"-v","error","-nostdin","-y","-i",source,"-i",master,
                  *filter_script_args(ffmpeg, script),"-map","[aout]","-vn","-c:a","aac",
                  "-b:a","192k","-ar",str(SAMPLE_RATE),"-ac","2","-t",f"{final_dur:.3f}",str(audio)])

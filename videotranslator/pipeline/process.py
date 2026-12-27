@@ -13,17 +13,21 @@ import shutil
 import tempfile
 import time
 import traceback
+import secrets
 from videotranslator.config import DEFAULT_TARGET_LANGUAGE, EDGE_TTS_MAX_TIMEOUT_SEC, EDGE_TTS_MIN_TIMEOUT_SEC, EDGE_VOICE_PRESERVE_SEC, EDGE_VOICE_PROBE_INTERVAL_SEC, NETWORK_CONNECT_TIMEOUT_SEC, NETWORK_READ_TIMEOUT_SEC, TOTAL_MAX_SPEECH_SPEED, TRANSLATION_BATCH_MAX_CHARS, TRANSLATION_BATCH_MAX_SEGMENTS, TRANSLATION_CHECKPOINT_EVERY, TRANSLATION_PROGRESS_EVERY, TRANSLATION_PROVIDER_FAILURE_STREAK_LIMIT, TRANSLATION_PROVIDER_RETRY_COOLDOWN_SEC, TRANSLATION_RATE_LIMIT_COOLDOWN_SEC, TTS_CACHE_MAX_BYTES, TTS_CACHE_ORPHAN_RETENTION_HOURS, TTS_CACHE_PREPARED_RETENTION_HOURS, TTS_CACHE_RECOVERY_RETENTION_DAYS, TTS_CACHE_SCHEMA_VERSION, TTS_CACHE_TARGET_BYTES, TTS_PREPARED_CACHE_SCHEMA_VERSION, get_target_language, normalize_audio_settings
 from videotranslator.core.cancel import CancelledError
 from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain, redact_diagnostic_text
 from videotranslator.core.timefmt import fmt_time
 from videotranslator.core.paths import get_translation_glossary_path, get_translation_checkpoints_dir
-from videotranslator.recovery.stages import StageRecovery
+from videotranslator.config import voice_artifact_version
+from videotranslator.recovery.stages import StageRecovery, build_audio_recovery_settings
 from videotranslator.recovery.completion import prepare_publication, register_checkpoint_cleanup
 from videotranslator.diagnostics.heartbeat import ActivityHeartbeat
 from videotranslator.media.audio import calc_audio_work_timeout
 from videotranslator.media.probe import select_audio_stream
-from videotranslator.media.final_video import FinalVideoSaveError
+from videotranslator.media.final_video import FinalVideoSaveError, resolve_preview_plan, resolve_mix_ducking
+from videotranslator.media.mix_preview import MixPreviewSession, should_review_mix
+from dataclasses import replace
 from videotranslator.media.process import find_ffmpeg as _legacy_find_ffmpeg, find_ffprobe as _legacy_find_ffprobe
 from videotranslator.media.video import assemble_final_video as _legacy_assemble_final_video, extract_audio_for_whisper as _legacy_extract_audio_for_whisper, get_media_duration as _legacy_get_media_duration
 from videotranslator.recovery.translation import load_translation_checkpoint, translation_checkpoint_path as _legacy_translation_checkpoint_path, translation_segment_key
@@ -61,6 +65,18 @@ def write_translated_text_file(*args, **kwargs):
 
 def assemble_final_video(*args, **kwargs):
     return call_legacy_override('assemble_final_video', _legacy_assemble_final_video, *args, **kwargs)
+
+def _assemble_with_mixer_settings(audio_settings, *args, **kwargs):
+    # Legacy facades/extensions need not accept new keywords for old tasks.
+    marker = voice_artifact_version(audio_settings)
+    if marker == 1:
+        kwargs.update(voice_artifact_version=marker,
+                      voice_volume_pct=normalize_audio_settings(audio_settings)["voice_volume_pct"])
+    requested = audio_settings.get("duck_original")
+    if type(requested) is bool:
+        kwargs["duck_original"] = requested
+    return assemble_final_video(*args, **kwargs)
+
 
 def write_translation_report(*args, **kwargs):
     return call_legacy_override('write_translation_report', _legacy_write_translation_report, *args, **kwargs)
@@ -172,7 +188,8 @@ class ProcessMixin:
 
     def process(self, input_path: str, output_path: str, voice: str, model_size: str,
                 keep_original: bool, orig_vol_pct: int, target_info: dict | None = None,
-                review_before_tts: bool = False, audio_settings: dict | None = None) -> bool:
+                review_before_tts: bool = False, audio_settings: dict | None = None, *,
+                mix_preview=None, mix_preview_state=None) -> bool:
         video = None
         tts_clip = None
         final_audio = None
@@ -1168,10 +1185,10 @@ class ProcessMixin:
             self._problem("stage_started", message="Озвучка и синхронизация сегментов.", stage_number=4)
             self.set_progress(53, "Генерация озвучки...")
             self.log("\n🗣️ Шаг 4/5: Озвучка и синхронизация...")
-            audio_recovery_settings = {
-                "voice": voice, "target": self.target_info, "audio_settings": self.audio_settings,
-                "video_duration": video_dur, "translated": translated,
-            }
+            audio_recovery_settings = build_audio_recovery_settings(
+                voice, self.target_info, self.audio_settings, video_dur, translated,
+                neutral_version=voice_artifact_version(self.audio_settings),
+            )
             cached_audio = None
             if stage_recovery is not None:
                 try:
@@ -1207,6 +1224,61 @@ class ProcessMixin:
                 tts=dict(self.tts_stats),
             )
             self._check_cancel()
+
+            accepted_mix_plan = None
+            if should_review_mix(self.audio_settings, mix_preview):
+                self.current_stage = "mix_preview"
+                self.set_progress(87, "Предпрослушивание аудиомикса")
+                plan = resolve_preview_plan(
+                    self.ffmpeg, self.ffprobe, input_path, tts_wav,
+                    video_dur=video_dur, final_dur=final_dur, pause_plan=pause_plan,
+                    keep_original=keep_original, orig_vol_pct=orig_vol_pct,
+                    voice_volume_pct=self.audio_settings["voice_volume_pct"],
+                    duck_original=self.audio_settings.get("duck_original"),
+                    audio_stream_index=audio_stream_index, log=self.log)
+                proof = None
+                if mix_preview_state is not None:
+                    if stage_recovery is None:
+                        raise ValueError("durable mix acceptance requires a VT5 checkpoint")
+                    proof = stage_recovery.mix_audio_proof(audio_recovery_settings, tts_wav)
+                    restored = mix_preview_state.restore(plan, proof)
+                    if restored is not None:
+                        plan = replace(plan, **restored)
+                        plan = replace(plan, effective_ducking=resolve_mix_ducking(
+                            self.ffmpeg, plan.keep_original, plan.original_volume_pct,
+                            plan.requested_ducking, self.log)[0])
+                        self.log("   Восстановлены параметры микса; проверьте перед сборкой.")
+                duck_available = (plan.audio_stream_index is not None and resolve_mix_ducking(
+                    self.ffmpeg, True, 100, True, self.log)[0])
+                session = MixPreviewSession(
+                    secrets.token_hex(16), plan, cancel_event=self.cancel,
+                    resolve_ducking=lambda candidate: duck_available,
+                    render_context=(self.ffmpeg, self.ffprobe, input_path, tts_wav, self.temp_dir))
+                try:
+                    accepted_mix_plan = mix_preview(session)
+                    self._check_cancel()
+                    if accepted_mix_plan is None:
+                        raise CancelledError()
+                    if not session.accepted(session.task_id, accepted_mix_plan):
+                        raise ValueError("preview returned an unaccepted plan")
+                    accepted_mix_plan.assert_current(input_path, tts_wav)
+                    if mix_preview_state is not None:
+                        mix_preview_state.commit(accepted_mix_plan, proof)
+                    self._check_cancel()
+                finally:
+                    session.close()
+                keep_original = accepted_mix_plan.keep_original
+                orig_vol_pct = accepted_mix_plan.original_volume_pct
+                self.audio_settings["voice_volume_pct"] = accepted_mix_plan.voice_volume_pct
+                if accepted_mix_plan.requested_ducking is None:
+                    self.audio_settings.pop("duck_original", None)
+                else:
+                    self.audio_settings["duck_original"] = accepted_mix_plan.requested_ducking
+                audio_stream_index = accepted_mix_plan.audio_stream_index
+                self._problem("mix_preview_accepted", message="Приняты параметры микширования.",
+                              original_volume_pct=orig_vol_pct,
+                              voice_volume_pct=accepted_mix_plan.voice_volume_pct,
+                              ducking_effective=accepted_mix_plan.effective_ducking)
 
 # CODEX-PHASE VT6 FINAL_MUX — validated final MP4 assembly
             # Шаг 5: сборка видео
@@ -1269,7 +1341,8 @@ class ProcessMixin:
                     self.set_progress(attempt_percent, status)
                 self._problem(event, **details)
 
-            final_path = assemble_final_video(
+            final_path = _assemble_with_mixer_settings(
+                self.audio_settings,
                 self.ffmpeg,
                 self.ffprobe,
                 input_path,
@@ -1285,6 +1358,7 @@ class ProcessMixin:
                 cancel_event=self.cancel,
                 diagnostic=final_diagnostic,
                 audio_stream_index=audio_stream_index,
+                **({"accepted_mix_plan": accepted_mix_plan} if accepted_mix_plan is not None else {}),
             )
 
 # CODEX-PHASE VT7 REPORTS — translated text + segment/pause diagnostics

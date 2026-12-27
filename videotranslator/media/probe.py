@@ -109,7 +109,7 @@ def _finite_float(value, default=None):
     return number if math.isfinite(number) else default
 
 
-def probe_media_timing(ffprobe: str, path: str, log=None) -> dict:
+def probe_media_timing(ffprobe: str, path: str, log=None, *, audio_stream_index=None, first_audio=False) -> dict:
     """Возвращает длительности контейнера и основных A/V-потоков для диагностики/валидации."""
     details = {
         "path": os.path.abspath(path),
@@ -124,7 +124,7 @@ def probe_media_timing(ffprobe: str, path: str, log=None) -> dict:
         cmd = [
             ffprobe, "-v", "error",
             "-show_entries",
-            "format=duration:stream=index,codec_type,codec_name,duration,start_time,avg_frame_rate:stream_disposition=attached_pic,default",
+            "format=duration,start_time:stream=index,codec_type,codec_name,duration,start_time,avg_frame_rate:stream_disposition=attached_pic,default",
             "-of", "json",
             path,
         ]
@@ -137,6 +137,8 @@ def probe_media_timing(ffprobe: str, path: str, log=None) -> dict:
         details["format_duration"] = _finite_float((data.get("format") or {}).get("duration"))
         streams = data.get("streams", []) or []
         details["streams_count"] = len(streams)
+        if first_audio or audio_stream_index is not None:
+            details["format_start_time"] = _finite_float((data.get("format") or {}).get("start_time"), 0.0)
         for kind in ("video", "audio"):
             candidates = [
                 stream for stream in streams
@@ -145,7 +147,14 @@ def probe_media_timing(ffprobe: str, path: str, log=None) -> dict:
             ]
             if not candidates:
                 continue
-            stream = next((s for s in candidates if (s.get("disposition") or {}).get("default")), candidates[0])
+            if kind == "audio" and audio_stream_index is not None:
+                stream = next((s for s in candidates if s.get("index") == audio_stream_index), None)
+                if stream is None:
+                    continue
+            elif kind == "audio" and first_audio:
+                stream = candidates[0]
+            else:
+                stream = next((s for s in candidates if (s.get("disposition") or {}).get("default")), candidates[0])
             start = _finite_float(stream.get("start_time"), 0.0)
             duration = _finite_float(stream.get("duration"))
             fps = None

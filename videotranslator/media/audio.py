@@ -394,3 +394,85 @@ def master_voice_audio(ffmpeg: str, src: str, dst: str, log=None, cancel_event=N
         if log:
             log(f"      ⚠️ Мастеринг голоса не сработал: {exc}")
     return src
+
+
+# Neutral v1 uses integer PCM compatible with StageRecovery's wave reader.
+# Store a fixed -6.02 dB scale, not a user-selected volume. Undo it exactly once.
+NEUTRAL_VOICE_VERSION = 1
+NEUTRAL_VOICE_STORAGE_SCALE = 0.5
+
+
+def neutral_voice_gain_filter(voice_volume_pct: int) -> str:
+    """Restore neutral v1 storage scale, apply user gain and limit without makeup/delay."""
+    settings = normalize_audio_settings({"voice_volume_pct": voice_volume_pct})
+    gain = settings["voice_volume_pct"] / 100.0 / NEUTRAL_VOICE_STORAGE_SCALE
+    return f"volume={gain:.4f},alimiter=limit={VOICE_LIMIT:.2f}:level=false:latency=true"
+
+
+def master_neutral_voice_audio(ffmpeg: str, src: str, dst: str, log=None,
+                               cancel_event=None, timeout: int = 240,
+                               audio_settings: dict | None = None) -> str:
+    """Create neutral v1 PCM32 WAV before user gain, or fail without publishing it.
+
+    This is deliberately separate from legacy gain-baked mastering. Callers must
+    opt into a versioned recovery contract and compensate the storage scale.
+    """
+    import tempfile
+
+    if os.path.normcase(os.path.realpath(src)) == os.path.normcase(os.path.realpath(dst)):
+        raise ValueError("Neutral voice destination must differ from source")
+    if os.path.exists(dst) and os.path.samefile(src, dst):
+        raise ValueError("Neutral voice destination must differ from source")
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError()
+    with wave.open(str(src), "rb") as source:
+        frames, rate = source.getnframes(), source.getframerate()
+        if frames <= 0 or rate <= 0:
+            raise ValueError("Invalid source voice WAV")
+        source.setpos(frames - 1)
+        if len(source.readframes(1)) != source.getsampwidth() * source.getnchannels():
+            raise ValueError("Truncated source voice WAV")
+        expected_frames = round(frames * SAMPLE_RATE / rate)
+
+    settings = normalize_audio_settings(audio_settings)
+    filters = []
+    if settings["noise_reduction"]:
+        if not ffmpeg_has_filter(ffmpeg, "afftdn", log=log):
+            raise RuntimeError("Neutral voice: noise reduction filter unavailable")
+        filters.append("afftdn=nf=-25")
+    if settings["highpass_hz"] > 0:
+        filters.append(f"highpass=f={settings['highpass_hz']}")
+    if settings["lowpass_hz"] > 0:
+        filters.append(f"lowpass=f={settings['lowpass_hz']}")
+    filters.extend([
+        f"loudnorm=I={settings['master_loudness_i']}:TP={MASTER_TRUE_PEAK}:LRA=11",
+        f"volume={NEUTRAL_VOICE_STORAGE_SCALE}",
+    ])
+    fd, temporary = tempfile.mkstemp(prefix=".neutral-", suffix=".wav",
+                                     dir=os.path.dirname(os.path.abspath(dst)))
+    os.close(fd)
+    try:
+        result = run_subprocess([
+            ffmpeg, "-y", "-i", src, "-af", ",".join(filters),
+            "-ar", str(SAMPLE_RATE), "-ac", "2", "-c:a", "pcm_s32le", "-vn", temporary,
+        ], timeout=timeout, log=log, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError()
+        if result.returncode != 0:
+            raise RuntimeError(f"Neutral voice mastering failed: {(result.stderr or '')[-350:].strip()}")
+        with wave.open(temporary, "rb") as output:
+            out_frames = output.getnframes()
+            if (output.getsampwidth() != 4 or output.getnchannels() != 2
+                    or output.getframerate() != SAMPLE_RATE or out_frames <= 0
+                    or abs(out_frames - expected_frames) > 2):
+                raise RuntimeError("Neutral voice WAV format or duration mismatch")
+            output.setpos(out_frames - 1)
+            if len(output.readframes(1)) != 8:
+                raise RuntimeError("Truncated neutral voice WAV")
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError()
+        os.replace(temporary, dst)
+        return dst
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)

@@ -6,6 +6,7 @@ from tkinter import scrolledtext
 import tkinter as tk
 from tkinter import ttk
 from videotranslator.config import DEFAULT_TARGET_LANGUAGE, MODELS_MAP, SPEECH_SPEED_LIMITS, TOTAL_MAX_SPEECH_SPEED, get_language_labels, get_voice_options
+from videotranslator.ui.mixer_settings import MIX_PRESET_LABELS, MIX_DUCK_LABELS, set_mixer_option
 
 
 class UILayoutMixin:
@@ -162,7 +163,7 @@ class UILayoutMixin:
         self.var_keep = tk.BooleanVar(value=False)
         self.chk_keep = ttk.Checkbutton(
             audio_frame,
-            text="Оставить оригинальный звук фоном",
+            text="Перевод + оригинал (снять — только перевод)",
             variable=self.var_keep,
             command=lambda: self._apply_keep_state(save=True),
         )
@@ -197,6 +198,38 @@ class UILayoutMixin:
             command=self._on_voice_volume_changed,
         )
         self.scale_voice_volume.pack(side="left", fill="x", expand=True, padx=6)
+
+        self.var_mix_preview = tk.BooleanVar(value=False)
+        self.var_mix_preset = tk.StringVar(value="custom")
+        self.var_mix_duck = tk.StringVar(value="legacy")
+        self.var_mix_preset_label = tk.StringVar(value=MIX_PRESET_LABELS["custom"])
+        self.var_mix_duck_label = tk.StringVar(value=MIX_DUCK_LABELS["legacy"])
+        def choose_mix(key, label_var, labels):
+            value = next((k for k, text in labels.items() if text == label_var.get()), None)
+            if value is not None:
+                set_mixer_option(self, key, value)
+                self.save_settings()
+
+        preset_frame = ttk.Frame(audio_frame)
+        preset_frame.pack(fill="x", pady=(5, 0))
+        ttk.Label(preset_frame, text="Баланс звука:", width=26).pack(side="left")
+        self.combo_mix_preset = ttk.Combobox(preset_frame, state="readonly",
+            textvariable=self.var_mix_preset_label, values=list(MIX_PRESET_LABELS.values()))
+        self.combo_mix_preset.pack(side="left", fill="x", expand=True)
+        self.combo_mix_preset.bind("<<ComboboxSelected>>", lambda _event: choose_mix(
+            "mixPreset", self.var_mix_preset_label, MIX_PRESET_LABELS))
+        duck_frame = ttk.Frame(audio_frame)
+        duck_frame.pack(fill="x", pady=(4, 0))
+        ttk.Label(duck_frame, text="Приглушение фона:", width=26).pack(side="left")
+        self.combo_mix_duck = ttk.Combobox(duck_frame, state="disabled",
+            textvariable=self.var_mix_duck_label, values=list(MIX_DUCK_LABELS.values()))
+        self.combo_mix_duck.pack(side="left", fill="x", expand=True)
+        self.combo_mix_duck.bind("<<ComboboxSelected>>", lambda _event: choose_mix(
+            "mixDuck", self.var_mix_duck_label, MIX_DUCK_LABELS))
+        self.chk_mix_preview = ttk.Checkbutton(audio_frame,
+            text="Прослушать микс перед сборкой MP4 (одно видео, ручной режим)",
+            variable=self.var_mix_preview, command=self.save_settings)
+        self.chk_mix_preview.pack(anchor="w", pady=(4, 0))
 
         highpass_frame = ttk.Frame(audio_frame)
         highpass_frame.pack(fill="x", pady=(6, 0))

@@ -12,6 +12,7 @@ from videotranslator.translation.context import TOPIC_PROFILES
 from videotranslator.tts.pronunciation import parse_pronunciation, russian_speech
 from videotranslator.sync.pause import normalize_tts_text
 from videotranslator.ui.voice_preview import _play
+from videotranslator.ui.mixer_settings import mixer_form, mark_custom, set_mixer_option
 
 SWITCHES = {"auto":"var_auto_ru","keep":"var_keep","review":"var_review","denoise":"var_denoise",
             "hybrid":"var_hybrid_local_first","reserve":"var_local_piper_fallback",
@@ -24,6 +25,7 @@ SPEEDS = [f"{v:.2f}" for v in SPEECH_SPEED_LIMITS]
 def read_form(a):
     prefs = {k:bool(getattr(a,v).get()) for k,v in SWITCHES.items()}
     prefs.update({k:int(float(getattr(a,v[0]).get())) for k,v in RANGES.items()})
+    prefs.update(mixer_form(a))
     mode = a.var_translation_quality.get() if hasattr(a,"var_translation_quality") else "fast"
     return dict(prefs,translationQuality=mode,
                 translationProfile=a.var_translation_profile.get() if hasattr(a,"var_translation_profile") else "auto",
@@ -46,12 +48,21 @@ def set_option(a, item):
         if k=="auto":
             a._show_translation_mode()
         if k=="keep":
+            mark_custom(a)
             a._apply_keep_state(False)
     elif k in RANGES:
         var,lo,hi=RANGES[k]
         if type(v) is not int or not lo<=v<=hi:
             raise ValueError(k)
         getattr(a,var).set(v)
+        if k in ("bg", "dub"):
+            mark_custom(a)
+            if k == "bg" and hasattr(a, "lbl_vol"):
+                a.lbl_vol.config(text=f"Громкость оригинала: {v}%")
+            elif k == "dub" and hasattr(a, "lbl_voice_vol"):
+                a.lbl_voice_vol.config(text=f"Громкость новой озвучки: {v}%")
+    elif k in ("mixPreview", "mixDuck", "mixPreset"):
+        set_mixer_option(a, k, v)
     elif k in ("light","notify") and type(v) is bool:
         if k=="light":
             a.light_theme=v

@@ -164,13 +164,20 @@ def make_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: fl
                                   final_dur: float, keep_original: bool,
                                   orig_vol_pct: int, audio_stream_index: int | None = None,
                                   duck_original: bool = False, video_fps: float | None = None,
-                                  *, audio_only: bool = False) -> str:
+                                  *, audio_only: bool = False, mix_plan=None) -> str:
     """
     Создаёт filter_complex_script для ffmpeg.
     Видео расширяется стоп-кадрами, оригинальный фон — тишиной в местах стоп-кадров,
     новая голосовая дорожка уже заранее разложена по расширенному таймлайну.
     """
+    if mix_plan is not None:
+        pause_plan = mix_plan.pause_plan()
+        video_dur, final_dur = mix_plan.video_duration, mix_plan.final_duration
+        keep_original, orig_vol_pct = mix_plan.keep_original, mix_plan.original_volume_pct
+        audio_stream_index, duck_original = mix_plan.audio_stream_index, mix_plan.effective_ducking
+        video_fps = mix_plan.fps
     pause_plan = sanitize_pause_plan(pause_plan, video_dur)
+    voice_filter = mix_plan.voice_filter() if mix_plan is not None else "alimiter=limit=0.95"
     original_audio = f"[0:{int(audio_stream_index)}]" if audio_stream_index is not None else "[0:a:0]"
     lines = []
 
@@ -299,7 +306,7 @@ def make_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: fl
     ru_chain = (
         f"[1:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"apad=whole_dur={f(final_dur)},atrim=duration={f(final_dur)},asetpts=PTS-STARTPTS,"
-        f"alimiter=limit=0.95{duck_alignment}[ru]"
+        f"{voice_filter}{duck_alignment}[ru]"
     )
     lines.append(ru_chain)
 
@@ -323,10 +330,11 @@ def make_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: fl
 def make_audio_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: float,
                                         final_dur: float, keep_original: bool,
                                         orig_vol_pct: int, audio_stream_index: int | None = None,
-                                        duck_original: bool = False) -> str:
+                                        duck_original: bool = False, *, mix_plan=None) -> str:
     """Build the same continuous audio mix without any video filter branches."""
     return make_filter_script_for_pauses(
         temp_dir, pause_plan, video_dur, final_dur, keep_original, orig_vol_pct,
         audio_stream_index=audio_stream_index, duck_original=duck_original,
         audio_only=True,
+        **({"mix_plan": mix_plan} if mix_plan is not None else {}),
     )

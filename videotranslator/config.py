@@ -226,17 +226,28 @@ WHISPER_WORD_TIMESTAMPS = True
 WHISPER_HALLUCINATION_SILENCE_THRESHOLD_SEC = 2.0
 
 
-APP_DIAGNOSTIC_VERSION = "2026.12.27.28"
+APP_DIAGNOSTIC_VERSION = "2026.12.27.29"
 
 
 BATCH_RECOVERY_SCHEMA_VERSION = 1
 TASK_QUEUE_SCHEMA_VERSION = 1
 
 
+def voice_artifact_version(settings: dict) -> int | None:
+    """Missing marker means legacy. A present marker must be exactly integer v1."""
+    if "voice_artifact_version" not in settings:
+        return None
+    version = settings["voice_artifact_version"]
+    if type(version) is not int or version != 1:
+        raise ValueError("unsupported voice artifact version")
+    return version
+
+
 def normalize_audio_settings(settings: dict | None = None) -> dict:
     data = dict(DEFAULT_AUDIO_SETTINGS)
     if settings:
         data.update(settings)
+    voice_artifact_version(data)
 
     def bounded_int(key: str, default: int, minimum: int, maximum: int) -> int:
         try:
@@ -264,6 +275,12 @@ def normalize_audio_settings(settings: dict | None = None) -> dict:
     elif data.get("pronunciation"):
         from videotranslator.tts.pronunciation import parse_pronunciation
         parse_pronunciation(data["pronunciation"])
+    # Explicit mixer control is opt-in. Absent/invalid values preserve legacy auto.
+    # In particular, do not interpret strings or integer 0/1 as booleans.
+    if type(data.get("duck_original")) is not bool:
+        data.pop("duck_original", None)
+    if data.get("mix_preview") is not True or voice_artifact_version(data) != 1:
+        data.pop("mix_preview", None)
     data["voice_volume_pct"] = bounded_int("voice_volume_pct", 100, 50, 150)
     data["highpass_hz"] = bounded_int("highpass_hz", 55, 0, 220)
     data["lowpass_hz"] = bounded_int("lowpass_hz", 0, 0, 16000)

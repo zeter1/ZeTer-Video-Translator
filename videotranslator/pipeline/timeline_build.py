@@ -14,7 +14,8 @@ from videotranslator.config import MIN_INSERTED_PAUSE, PAUSE_FINISH_MARGIN, TTS_
 from videotranslator.core.cancel import CancelledError
 from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain
 from videotranslator.core.timefmt import fmt_time
-from videotranslator.media.audio import calc_audio_work_timeout, master_voice_audio as _legacy_master_voice_audio
+from videotranslator.config import voice_artifact_version
+from videotranslator.media.audio import calc_audio_work_timeout, master_neutral_voice_audio, master_voice_audio as _legacy_master_voice_audio
 from videotranslator.media.process import run_subprocess as _legacy_run_subprocess
 from videotranslator.network.http import progressive_retry_delay
 from videotranslator.sync.pause import calc_quality_slot, merge_nearby_pause_plan, normalize_tts_text, sanitize_pause_plan
@@ -624,9 +625,14 @@ class TimelineBuildMixin:
         self.log(f"\n   🎛️ Смешивание {len(ready_segments)} сегментов...")
 # CODEX-PHASE TL5 MIX_MASTER — mix ordered segments and master voice track
         mixed = self._mix_in_batches(ready_segments, final_dur)
-        mastered = os.path.join(self.temp_dir, "final_voice_master.wav")
+        return self._master_timeline_voice(mixed, final_dur), pause_plan, final_dur
+
+    def _master_timeline_voice(self, mixed, final_dur):
+        neutral = voice_artifact_version(self.audio_settings) == 1
+        mastered = os.path.join(self.temp_dir, "final_voice_neutral_v1.wav" if neutral else "final_voice_master.wav")
         master_timeout = calc_audio_work_timeout(final_dur, min_timeout=240, factor=0.60, extra=180)
-        return master_voice_audio(
+        master = master_neutral_voice_audio if neutral else master_voice_audio
+        return master(
             self.ffmpeg,
             mixed,
             mastered,
@@ -634,4 +640,4 @@ class TimelineBuildMixin:
             cancel_event=self.cancel,
             timeout=master_timeout,
             audio_settings=self.audio_settings,
-        ), pause_plan, final_dur
+        )

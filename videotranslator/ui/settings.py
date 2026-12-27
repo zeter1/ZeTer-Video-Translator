@@ -10,6 +10,7 @@ from videotranslator.core.io import backup_corrupt_file
 from videotranslator.recovery.batch import save_batch_recovery_state
 from videotranslator.core.settings_io import atomic_write_json, read_json
 from videotranslator.translation.context import TOPIC_PROFILES
+from videotranslator.ui.mixer_settings import mixer_form, restore_mixer_form
 
 
 class UISettingsMixin:
@@ -84,6 +85,10 @@ class UISettingsMixin:
                 "preferred_piper_voice": self._preferred_piper_voice_id() if hasattr(self, "_preferred_piper_voice_id") else "piper-dmitri-ru",
                 "output_dir": str(self.var_output_dir.get() or "") if hasattr(self, "var_output_dir") else "",
             }
+            if hasattr(self, "var_mix_preview"):
+                mix = mixer_form(self)
+                data.update(mix_preview=mix["mixPreview"], mix_duck=mix["mixDuck"],
+                            mix_preset=mix["mixPreset"])
             atomic_write_json(self.config_file, data)
             self._settings_failed = False
         except Exception as exc:
@@ -151,6 +156,7 @@ class UISettingsMixin:
             self.var_keep.set(bool(data.get("keep", False)))
             self.var_volume.set(volume)
             self.var_voice_volume.set(voice_volume)
+            restore_mixer_form(self, data)
             self.var_highpass.set(highpass)
             self.var_lowpass.set(lowpass)
             self.var_denoise.set(bool(data.get("denoise", False)))
