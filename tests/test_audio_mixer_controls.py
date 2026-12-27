@@ -59,5 +59,44 @@ class AudioMixerControlTests(unittest.TestCase):
                 self._check(pause=pause, available=True, requested=True, expected=False, volume=0)
 
 
+class MixerSettingsRoutingTests(unittest.TestCase):
+    def test_strict_opt_in_normalization(self):
+        from videotranslator.config import normalize_audio_settings
+
+        self.assertNotIn("duck_original", normalize_audio_settings())
+        for value in (None, 0, 1, "true", "false", [], {}):
+            with self.subTest(value=value):
+                self.assertNotIn("duck_original", normalize_audio_settings({"duck_original": value}))
+        for value in (True, False):
+            with self.subTest(value=value):
+                settings = normalize_audio_settings({"duck_original": value, "extension": "preserved"})
+                self.assertIs(settings["duck_original"], value)
+                self.assertEqual(settings["extension"], "preserved")
+                self.assertEqual(normalize_audio_settings(settings), settings)
+
+    def test_legacy_facade_receives_new_keyword_only_for_explicit_opt_in(self):
+        import video_translator as vt
+        from videotranslator.config import normalize_audio_settings
+        from videotranslator.pipeline import process
+
+        def legacy_export(source, *, audio_stream_index):
+            return (source, audio_stream_index)
+
+        with mock.patch.object(vt, "assemble_final_video", side_effect=legacy_export) as export:
+            for settings in ({}, {"duck_original": None}, {"duck_original": "false"}):
+                with self.subTest(settings=settings):
+                    self.assertEqual(process._assemble_with_mixer_settings(
+                        normalize_audio_settings(settings), "source", audio_stream_index=2), ("source", 2))
+                    export.assert_called_with("source", audio_stream_index=2)
+
+        with mock.patch.object(vt, "assemble_final_video", return_value="out") as export:
+            for value in (True, False):
+                with self.subTest(value=value):
+                    self.assertEqual(process._assemble_with_mixer_settings(
+                        normalize_audio_settings({"duck_original": value}),
+                        "source", audio_stream_index=2), "out")
+                    export.assert_called_with("source", audio_stream_index=2, duck_original=value)
+
+
 if __name__ == "__main__":
     unittest.main()
