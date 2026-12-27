@@ -96,6 +96,7 @@ class DesktopMixReview:
             raise ValueError("inactive mix command")
         action = obj.get("action")
         if action == "cancel":
+            c.app._cancel_event.set()
             self.end()
         elif action == "render":
             request_id = obj.get("requestId")
@@ -140,6 +141,7 @@ class DesktopMixReview:
                               requestId=self.request_id, id=self.handle, mode=result.mode))
         except (ValueError, OSError) as exc:
             c.ready = None
+            c.ticket = None
             self.desktop.post("mixError", dict(token=c.token, requestId=self.request_id, message=str(exc)))
 
     def end(self, plan=None, reopen=False):
@@ -225,8 +227,8 @@ class TkMixReview:
         self.window.transient(app.root)
         self.window.geometry("540x410")
         self.window.protocol("WM_DELETE_WINDOW", self.end)
-        self.window.bind("<Destroy>", self.destroyed, add="+")
         self.closed = False
+        self.window.bind("<Destroy>", self.destroyed, add="+")
         self.dragging = False
         c = self.controller
         settings = c.settings()
@@ -273,8 +275,13 @@ class TkMixReview:
         self.accept = ttk.Button(foot, text="Собрать видео", command=self.finish, state="disabled")
         self.accept.pack(side="right")
         self.window.grab_set()
-        c.request("mix")
-        self.tick()
+        try:
+            c.request("mix")
+            self.tick()
+        except Exception as exc:
+            c.result["error"] = exc
+            self.end()
+            raise
 
     def request(self):
         try:
@@ -349,6 +356,8 @@ class TkMixReview:
     def end(self, plan=None, destroy=True):
         if self.closed:
             return
+        if plan is None and self.controller.active():
+            self.controller.app._cancel_event.set()
         self.closed = True
         try:
             self.player.close()
