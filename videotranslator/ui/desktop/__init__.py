@@ -69,7 +69,7 @@ class Desktop(Window, Samples):
         return bool((thread and thread.is_alive()) or (self.audio and self.audio[0].empty()))
 
     def shutdown(self, reopen):
-        if self.mix_review:
+        if getattr(self, "mix_review", None):
             self.mix_review.end(reopen=reopen)
         self.stop_previews()
         if self.review:
@@ -82,7 +82,8 @@ class Desktop(Window, Samples):
         self.mix_review = review
         try:
             review.start()
-        except Exception:
+        except Exception as exc:
+            result["error"] = exc
             review.end()
             raise
 
@@ -198,7 +199,7 @@ class Desktop(Window, Samples):
         a = self.app
         if self.review and a._cancel_event.is_set():
             self.review.end()
-        if self.mix_review:
+        if getattr(self, "mix_review", None):
             self.mix_review.poll()
         self.sample_tick()
         for key, data in self.media.collect():
