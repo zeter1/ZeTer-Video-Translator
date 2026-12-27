@@ -5,16 +5,15 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import re
 import sys
 import tempfile
 import time
 import wave
 
+from videotranslator.models.local_manifest import get_local_manifest, verify_model_file
 from videotranslator.tts.local_contract import LocalTTSRequest, SILERO_VOICES
 from videotranslator.tts.silero import SileroAdapter
 
-SOURCE = "https://models.silero.ai/models/tts/ru/v5_6_ru.pt"
 TEXT = "Ёжик съел 12 яблок. Как поживаете? На берегу стоит замок."
 
 
@@ -27,23 +26,22 @@ def block_python_network(event, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--verified-manifest", type=Path, required=True,
-                        help="Independently reviewed developer trust record, not a user-provided hash")
+    parser.add_argument("--verified-manifest", type=Path,
+                        help="Optional evidence JSON; must agree with the pinned code catalog")
     parser.add_argument("--license-accepted", action="store_true",
                         help="Operator confirms authorized noncommercial testing under upstream terms")
     args = parser.parse_args()
     if not args.license_accepted:
         parser.error("Review upstream license and confirm authorized use first.")
-    manifest = json.loads(args.verified_manifest.read_text(encoding="utf-8"))
-    digest = manifest.get("sha256")
-    if (manifest.get("source") != SOURCE or not isinstance(digest, str)
-            or not re.fullmatch(r"[a-f0-9]{64}", digest)
-            or not isinstance(manifest.get("provenance"), str)
-            or not manifest["provenance"].strip()
-            or type(manifest.get("size_bytes")) is not int
-            or manifest["size_bytes"] <= 0
-            or args.model.stat().st_size != manifest["size_bytes"]):
-        parser.error("Invalid or incomplete independently reviewed trust record.")
+    record = get_local_manifest("silero", "v5_6_ru").files[0]
+    digest = record.sha256
+    if args.verified_manifest is not None:
+        manifest = json.loads(args.verified_manifest.read_text(encoding="utf-8"))
+        if (manifest.get("source") != record.url or manifest.get("sha256") != digest
+                or manifest.get("size_bytes") != record.size_bytes):
+            parser.error("Evidence JSON disagrees with pinned trust record.")
+    if not verify_model_file(args.model, record):
+        parser.error("Model does not match the pinned size and SHA-256.")
     sys.addaudithook(block_python_network)
     import torch
     torch.set_num_threads(min(4, torch.get_num_threads()))
