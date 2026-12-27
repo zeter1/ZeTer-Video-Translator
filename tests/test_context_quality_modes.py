@@ -90,6 +90,39 @@ class ContextQualityTests(unittest.TestCase):
         self.assertEqual(h.translate_records_batch([(1, row)])[0], {1: "Играть на слух"})
         h._translate_google_segment.assert_called_once()
 
+    def test_smart_context_neighbor_is_read_only(self):
+        h = Harness("smart")
+        h.manager.translate_many.side_effect = lambda texts, *a, **k: [
+            SimpleNamespace(text="Медведь со мной" if text == "Bear with me" else "Мы готовы.", engine="marian")
+            for text in texts]
+        rows = [(1, {"source": "Bear with me", "start": 0, "end": 2}),
+                (2, {"source": "We are ready.", "start": 2.1, "end": 4})]
+        def translate(payload, *args, **kwargs):
+            self.assertIn("Bear with me", payload)
+            self.assertIn("We are ready.", payload)
+            return payload.replace("Bear with me", "Потерпите немного").replace(
+                "We are ready.", "Мы не готовы.")
+        h._translate_google_segment.side_effect = translate
+        results, failures = h.translate_records_batch(rows, context_window=True)
+        self.assertEqual(results, {1: "Потерпите немного", 2: "Мы готовы."})
+        self.assertFalse(failures)
+        self.assertEqual(rows[1][1]["translated"], "Мы готовы.")
+        h._translate_google_segment.assert_called_once()
+
+    def test_smart_context_invalid_markers_fall_back_to_target_only(self):
+        h = Harness("smart")
+        h.manager.translate_many.side_effect = lambda texts, *a, **k: [
+            SimpleNamespace(text="Медведь со мной" if text == "Bear with me" else "Мы готовы.", engine="marian")
+            for text in texts]
+        rows = [(1, {"source": "Bear with me", "start": 0, "end": 2}),
+                (2, {"source": "We are ready.", "start": 2.1, "end": 4})]
+        h._translate_google_segment.side_effect = ["Повреждённые маркеры", "Потерпите немного"]
+        results, failures = h.translate_records_batch(rows, context_window=True)
+        self.assertEqual(results, {1: "Потерпите немного", 2: "Мы готовы."})
+        self.assertFalse(failures)
+        self.assertEqual(h._translate_google_segment.call_args_list[1].args[0], "Bear with me")
+        self.assertEqual(h._translate_google_segment.call_count, 2)
+
     def test_offline_missing_route_fails_without_online(self):
         h = Harness("offline")
         h._local_translation_route_available = False
