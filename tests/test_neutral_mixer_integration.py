@@ -794,6 +794,7 @@ class MixPreviewContractTests(unittest.TestCase):
                 allow_finish.set()
                 session.close()
                 worker.close()
+                worker.close()
             self.assertFalse(worker.directory.exists())
 
     def test_durable_mix_snapshot_rejects_cross_task_file_and_changed_proof(self):
@@ -889,6 +890,35 @@ class MixPreviewContractTests(unittest.TestCase):
             self.assertIsNone(media.response(None, SimpleNamespace(Uri=ORIGIN + key)))
             media.release_audio_task("task-a")
             self.assertNotIn(key, media.by_id)
+
+    @unittest.skipUnless(os.name == "nt", "Windows WebView2 file handle contract")
+    def test_windows_audio_range_checks_opened_handle(self):
+        import clr  # Load actual .NET FileStream on the Windows runner.
+        from videotranslator.ui.desktop.preview import Media, ORIGIN
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "preview.m4a"
+            path.write_bytes(b"a" * (2 * 1024 * 1024))
+            media = Media()
+            self.addCleanup(media.close)
+            media.begin_audio_task("task", directory)
+            key = media.register_audio("task", path)
+            headers = SimpleNamespace(Contains=lambda _: True, GetHeader=lambda _: "bytes=0-2097151")
+            request = SimpleNamespace(Uri=ORIGIN + key, Headers=headers)
+            env = SimpleNamespace(CreateWebResourceResponse=lambda stream, status, reason, headers:
+                                  SimpleNamespace(stream=stream, status=status, headers=headers))
+            response = media.response(env, request)
+            self.assertIsNotNone(response)
+            try:
+                self.assertEqual(response.status, 206)
+                self.assertIn("Content-Type: audio/mp4", response.headers)
+                self.assertIn("Content-Range: bytes 0-1048575/2097152", response.headers)
+                self.assertEqual(response.stream.Length, 1024 * 1024)
+            finally:
+                response.stream.Dispose()
+            with patch.object(media, "_opened_audio_identity", return_value=(0, 0, 0, 0)):
+                self.assertIsNone(media.response(env, request))
+            media.release_audio_task("task")
+            self.assertIsNone(media.response(env, request))
 
     def test_audio_handles_are_registered_revoked_and_task_scoped(self):
         from videotranslator.ui.desktop.preview import Media, ORIGIN
