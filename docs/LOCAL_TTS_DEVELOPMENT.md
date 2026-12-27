@@ -108,3 +108,9 @@ Sources: https://huggingface.co/coqui/XTTS-v2/tree/6b5c4844e7dcd49d8c160fcd3c9a6
 | RED and tested common contract | exact independent contract 7/7 with earlier RED evidence; Windows contract suite; focused XTTS/F5 runtime boundary RED, word-split regression RED, mock GREEN 5/5; staging RED/GREEN 3/3 and Windows #116 | PASS (mock and contract only) |
 
 T1 PASS (10%, 1/6) on original planning/contract gate. New full CI still required and reopen if a contract regression appears. T2/T3/T4 IN_PROGRESS; T5/T6 TODO. Real-model smoke, lawful opt-in, native offline Windows execution, hashed runtime wheelhouses, both UI branches, end-to-end media and autonomous EXE remain separate required gates. No owner PC, main, stable, protected README, model weights, paid API or automatic license consent. No real model gate closed.
+
+### Worker boundary hardening — checkpoint 09
+
+- CI #117: Windows verify job 161210261831, exact merge ae1762ea97af6a7f228444767144e5cc523b3335 from head fa28abaa30e6404e256c7215333159f79ea50ee4; 570 total, 526 pass, 44 skipped, no failures. Package, publish and real-media skipped. Five clone adapter mock tests pass.
+- Parent worker now checks cancellation/deadline before startup, after exit, during WAV chunk validation and before atomic publish. Expected sample rate is request-specific for Silero and defaults to 24 kHz for the clone contract. RuntimeError on startup maps to WORKER_FAILED. Existing destination remains unchanged on failure.
+- Local isolated Linux Python 3.13 RED: 12 tests, 3 failures and 3 errors against exact previous worker; GREEN 12/12, compileall pass with minimal LocalTTSError stand-in. Windows validation pending for this commit. No native containment, model inference, UI integration or frozen executable proof. Gates unchanged.
