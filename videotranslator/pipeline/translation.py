@@ -17,7 +17,7 @@ from videotranslator.translation.local.manager import LocalTranslationManager
 from videotranslator.translation.quality import InvalidTranslationResponseError, ensure_valid_translation_response
 from videotranslator.translation.quality_checker import inspect as inspect_local_translation, prefer_repair
 from videotranslator.translation.context import polish_course
-from videotranslator.translation.semantic import inspect_contextual, prefer_contextual
+from videotranslator.translation.semantic import inspect_contextual, prefer_contextual, polish_local_fallback
 
 
 class TranslationMixin:
@@ -37,6 +37,12 @@ class TranslationMixin:
         if self._quality_mode() == "fast":
             return prefer_repair(local, online)
         return prefer_contextual(local, online, mode=self._quality_mode())
+
+    def _local_fallback_candidate(self, source, translated, source_lang, target_lang):
+        if self._quality_mode() == "fast":
+            return translated
+        return polish_local_fallback(source, translated, source_lang, target_lang,
+                                     topic=getattr(self, "course_topic", ""))
 
     _TEMPORARY_PROVIDER_CATEGORIES = frozenset({
         "rate_limit", "network_timeout", "network_connection", "timeout"
@@ -306,7 +312,9 @@ class TranslationMixin:
                     target_language=target, google_repair_needed=not inspection["ok"],
                     quality_reasons=inspection.get("reasons") or [],
                 )
-                if mode == "offline" or (inspection["ok"] and mode != "max"):
+                if mode == "offline":
+                    return self._local_fallback_candidate(text, local_candidate, source, target)
+                if inspection["ok"] and mode != "max":
                     return local_candidate
                 self.log(
                     f"      🧩 [{index}] {local_engine}: нужна точечная Google-проверка "
@@ -333,7 +341,7 @@ class TranslationMixin:
             if local_candidate:
                 repaired = polish_course(text, repaired, getattr(self, "course_topic", ""))
                 if not self._prefer_candidate(inspection, self._inspect_candidate(text, repaired, source, target)):
-                    return local_candidate
+                    return self._local_fallback_candidate(text, local_candidate, source, target)
                 self._problem(
                     "translation_google_repair_applied", message="Google использован только для проблемного локального сегмента.",
                     segment_index=index, local_engine=local_engine, source_language=source, target_language=target,
@@ -349,7 +357,7 @@ class TranslationMixin:
                     segment_index=index, local_engine=local_engine,
                     exception={"type": type(exc).__name__, "category": classify_exception(exc), "message": compact_exception(exc, max_len=1000)},
                 )
-                return local_candidate
+                return self._local_fallback_candidate(text, local_candidate, source, target)
             raise
 
     def _translate_google_records_batch(self, records: list[tuple[int, dict]], attempts: int = 2,
@@ -500,6 +508,8 @@ class TranslationMixin:
                 inspection = self._inspect_candidate(text, candidate, source, target)
                 local_candidates[index] = (candidate, local.engine, inspection)
                 if mode == "offline" or (inspection["ok"] and mode != "max"):
+                    if mode == "offline":
+                        candidate = self._local_fallback_candidate(text, candidate, source, target)
                     results[index] = candidate
                     record["translated"] = candidate
                 else:
@@ -537,6 +547,11 @@ class TranslationMixin:
                     for (i, row), item in zip(alternate, other):
                         self._check_cancel()
                         candidate = polish_course(row["source"], item.text, getattr(self, "course_topic", ""))
+                        if mode != "fast":
+                            try:
+                                candidate = ensure_valid_translation_response(candidate, source_text=row["source"])
+                            except InvalidTranslationResponseError:
+                                continue
                         check = self._inspect_candidate(row["source"], candidate, source, target)
                         if candidate.strip() and self._prefer_candidate(local_candidates[i][2], check):
                             local_candidates[i] = (candidate, item.engine, check)
@@ -553,6 +568,13 @@ class TranslationMixin:
         by_index = dict(repair_records)
         for index, value in list(repaired.items()):
             original = by_index[index]["source"]
+            if mode != "fast":
+                try:
+                    value = ensure_valid_translation_response(value, source_text=original)
+                except InvalidTranslationResponseError as exc:
+                    repaired.pop(index)
+                    repair_failures.append((index, by_index[index], exc))
+                    continue
             value = polish_course(original, value, getattr(self, "course_topic", ""))
             check = self._inspect_candidate(original, value, source, target)
             if index in local_candidates and local_candidates[index][0].strip() and not self._prefer_candidate(
@@ -573,7 +595,7 @@ class TranslationMixin:
                 continue
             candidate = local_candidates.get(index)
             if candidate and candidate[0].strip():
-                results[index] = candidate[0].strip()
+                results[index] = self._local_fallback_candidate(record["source"], candidate[0].strip(), source, target)
                 record["translated"] = results[index]
                 _record, exc = failed_by_index.get(index, (record, RuntimeError("Google Repair skipped")))
                 self._problem(

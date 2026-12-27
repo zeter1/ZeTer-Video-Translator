@@ -50,7 +50,7 @@ class ContextQualityTests(unittest.TestCase):
             "Play by ear", "Играть ухом", "en", "ru", mode="fast", topic="Музыка")["reasons"])
 
     def test_single_routes(self):
-        for mode, expected, calls in (("fast", "Играть ухом", 0), ("offline", "Играть ухом", 0),
+        for mode, expected, calls in (("fast", "Играть ухом", 0), ("offline", "Играть на слух", 0),
                                        ("smart", "Играть на слух", 1), ("max", "Играть на слух", 1)):
             with self.subTest(mode=mode):
                 h = Harness(mode)
@@ -58,7 +58,7 @@ class ContextQualityTests(unittest.TestCase):
                 self.assertEqual(h._translate_google_segment.call_count, calls)
 
     def test_batch_routes_and_fallback(self):
-        for mode, expected, calls in (("fast", "Играть ухом", 0), ("offline", "Играть ухом", 0),
+        for mode, expected, calls in (("fast", "Играть ухом", 0), ("offline", "Играть на слух", 0),
                                        ("smart", "Играть на слух", 1), ("max", "Играть на слух", 1)):
             with self.subTest(mode=mode):
                 h = Harness(mode)
@@ -71,7 +71,24 @@ class ContextQualityTests(unittest.TestCase):
         h = Harness("max")
         h._translate_google_segment.side_effect = TimeoutError("offline")
         row = {"source": "Play by ear"}
-        self.assertEqual(h.translate_records_batch([(1, row)])[0], {1: "Играть ухом"})
+        self.assertEqual(h.translate_records_batch([(1, row)])[0], {1: "Играть на слух"})
+
+    def test_idiom_and_music_calques(self):
+        bad = inspect_contextual("Bear with me", "Медведь со мной", "en", "ru", mode="smart")
+        good = inspect_contextual("Bear with me", "Потерпите немного", "en", "ru", mode="smart")
+        self.assertIn("idiom:bear_with_me", bad["reasons"])
+        self.assertTrue(prefer_contextual(bad, good, mode="smart"))
+        for source, target, reason in (
+            ("Palm muting", "Приглушение ладони", "music_term:palm_muting"),
+            ("The strings ring out", "Струны звонят", "music_term:ring_out"),
+        ):
+            self.assertIn(reason, inspect_contextual(source, target, "en", "ru", mode="smart", topic="Музыка")["reasons"])
+
+    def test_max_checks_clean_local_and_rejects_new_factual_error(self):
+        h = Harness("max", local="Играть на слух", online="Играть на слух 5")
+        row = {"source": "Play by ear"}
+        self.assertEqual(h.translate_records_batch([(1, row)])[0], {1: "Играть на слух"})
+        h._translate_google_segment.assert_called_once()
 
     def test_offline_missing_route_fails_without_online(self):
         h = Harness("offline")

@@ -860,7 +860,7 @@ class ProcessMixin:
                 self.log(f"   ♻️ Восстановлено из контрольной точки: {cache_hits} сегментов")
 
 # CODEX-PHASE VT3C DEFERRED_RETRY — second pass for network-deferred translation segments
-            if failed_records:
+            if failed_records and translation_quality != "offline":
                 failed_records = list({
                     idx: (idx, record, exc) for idx, record, exc in failed_records
                 }.values())
@@ -971,7 +971,8 @@ class ProcessMixin:
                 self._problem(
                     "translation_segments_failed",
                     level="error",
-                    message="Часть сегментов не переведена после двух проходов; неполный текст не будет передан в озвучку.",
+                    message=("Часть сегментов не переведена локально; неполный текст не будет передан в озвучку." if translation_quality == "offline"
+                             else "Часть сегментов не переведена после двух проходов; неполный текст не будет передан в озвучку."),
                     failed_count=len(failed_indices),
                     allowed_missing=0,
                     failed_indices=failed_indices,
