@@ -78,6 +78,34 @@ def _item(engine, version):
             'source_revision': version, 'sha256': digest}, records
 
 
+def is_local_candidate_id(model_id):
+    return isinstance(model_id, str) and model_id in {'local-tts-' + engine for engine in _VERSIONS}
+
+
+def describe_local_candidates():
+    """Read-only model metadata for both UIs; no disk scan or runtime probe."""
+    names = {
+        'silero': ('Silero TTS — 5 русских голосов', 'Айдар, Бая, Ксения, Xenia, Евгений'),
+        'xtts': ('XTTS-v2 — голос по образцу', 'Локальное клонирование'),
+        'f5': ('F5-TTS Russian — голос по образцу', 'Локальное клонирование'),
+    }
+    rows = []
+    for engine, version in _VERSIONS.items():
+        item, records = _item(engine, version)
+        terms = _license_terms(item)
+        size = sum(record.size_bytes for record in records)
+        name, quality = names[engine]
+        rows.append(dict(id=item['id'], name=name, engine=engine, type='local_tts_candidate',
+                         quality=quality, version=version, size_bytes=size,
+                         size_download_mb=size / 1_000_000, size_disk_mb=size / 1_000_000,
+                         size_note=f'{size / 1_000_000:.1f} МБ веса; runtime отдельно',
+                         disk_note=f'не менее {size / 1_000_000:.1f} МБ + runtime',
+                         license_note='Некоммерческое использование · ' + ' / '.join(t[0] for t in terms),
+                         license_terms=terms, status='Runtime не проверен',
+                         installed=False, ready=False, read_only=True))
+    return rows
+
+
 def _guard(path, kind, *, missing=False):
     try:
         info = path.lstat()

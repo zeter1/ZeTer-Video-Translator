@@ -8,6 +8,7 @@ from tkinter import messagebox
 from videotranslator.config import (MODELS_MAP, SPEECH_SPEED_LIMITS, get_voice_options,
                                     get_language_labels, APP_DIAGNOSTIC_VERSION)
 from videotranslator.models.catalog import get_catalog
+from videotranslator.models.local_packages import describe_local_candidates
 from videotranslator.translation.context import TOPIC_PROFILES
 from videotranslator.tts.pronunciation import parse_pronunciation, russian_speech
 from videotranslator.sync.pause import normalize_tts_text
@@ -126,9 +127,14 @@ def read_catalog(a):
         k=row["id"]
         vals=tree.item(k,"values") if tree.exists(k) else ()
         status=vals[5] if len(vals)>5 else "Недоступно"
-        items.append(dict(id=k,name=row["name"],kind=row["type"],status=status,
+        items.append(dict(id=k,name=row["name"],kind=row["type"],engine=row["engine"],status=status,
             available=status=="Установлено",size=row.get("size_note") or f"{row.get('size_download_mb',0):g} МБ",
             disk=row.get("size_disk_mb",0),quality=row.get("quality",""),license=row.get("license_note","")))
+    for row in describe_local_candidates():
+        items.append(dict(id=row["id"], name=row["name"], kind=row["type"], engine=row["engine"],
+                          status=row["status"], available=False, readOnly=True, size=row["size_note"],
+                          disk=row["size_disk_mb"], diskNote=row["disk_note"], quality=row["quality"],
+                          license=row["license_note"], licenseTerms=row["license_terms"]))
     return {"items":items,"path":str(a.runtime_model_manager.root)}
 
 

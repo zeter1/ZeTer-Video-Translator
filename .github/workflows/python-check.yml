@@ -84,7 +84,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/verify_project.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($file in @('home.js','main.js','events.js')) {
+          foreach ($file in @('home.js','main.js','events.js','models.js')) {
             node --check "videotranslator/ui/desktop/assets/$file"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
@@ -101,6 +101,29 @@ jobs:
             docs/CONTEXT_BENCHMARK.md
           if-no-files-found: error
           retention-days: 30
+
+      # Preserve the exact committed checkout for isolated developer QA when direct
+      # clone is unavailable. No untracked files, weights, credentials or runtime data.
+      - name: Archive exact Local TTS checkout
+        if: github.event_name == 'pull_request' && github.head_ref == 'feature/local-tts-engines' && github.event.pull_request.head.repo.full_name == github.repository
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'local-tts-source.zip'
+          git archive --format=zip --output=$archive HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git rev-parse HEAD | Set-Content -Encoding ascii (Join-Path $env:RUNNER_TEMP 'local-tts-source-sha.txt')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Preserve exact Local TTS source checkout
+        if: github.event_name == 'pull_request' && github.head_ref == 'feature/local-tts-engines' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: local-tts-source-checkout
+          path: |
+            ${{ runner.temp }}/local-tts-source.zip
+            ${{ runner.temp }}/local-tts-source-sha.txt
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Generate Cobertura report
         run: python -m coverage xml --include="video_translator.py,videotranslator/*"

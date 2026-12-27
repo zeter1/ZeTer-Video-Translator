@@ -13,6 +13,7 @@ from tkinter import ttk
 from videotranslator.ui import dialogs as messagebox
 
 from videotranslator.models.catalog import get_catalog
+from videotranslator.models.local_packages import describe_local_candidates, is_local_candidate_id
 from videotranslator.models.manager_v8 import RuntimeModelManager
 
 
@@ -231,6 +232,8 @@ class UIModelsMixin:
 
         self.lbl_model_action = ttk.Label(parent, text="Готово. Ничего не скачивается без команды пользователя.", foreground="#555")
         self.lbl_model_action.pack(fill="x", padx=12, pady=(0, 10))
+        self.ai_models_tree.bind("<<TreeviewSelect>>", lambda _event: self._refresh_model_selection_buttons(), add="+")
+        self.ai_models_tree.bind("<Double-1>", self._show_local_candidate_info, add="+")
         self.refresh_ai_models()
 
     def schedule_model_maintenance(self, manual=False):
@@ -429,13 +432,16 @@ class UIModelsMixin:
         for row_id in self.ai_models_tree.get_children():
             self.ai_models_tree.delete(row_id)
         try:
-            rows = self.runtime_model_manager.get_status()
+            rows = self.runtime_model_manager.get_status() + describe_local_candidates()
         except Exception as exc:
             self.lbl_model_action.config(text=f"Не удалось прочитать состояние моделей: {type(exc).__name__}: {exc}")
             return
         for item in rows:
-            kind = {"translation": "Переводчик", "voice": "Голос", "voice_engine": "TTS движок"}.get(item.get("type"), item.get("type", ""))
-            if item.get("installed"):
+            kind = {"translation": "Переводчик", "voice": "Голос", "voice_engine": "TTS движок",
+                    "local_tts_candidate": "TTS движок"}.get(item.get("type"), item.get("type", ""))
+            if item.get("read_only"):
+                status = item["status"]
+            elif item.get("installed"):
                 status = "Установлено" if item.get("integrity") == "ok" else f"Проблема: {item.get('integrity')}"
             else:
                 status = "Не установлено"
@@ -444,12 +450,24 @@ class UIModelsMixin:
                 values=(
                     item["name"], kind, item.get("quality", ""),
                     item.get("size_note") or f"~{item.get('size_download_mb', 0):g} МБ",
-                    f"~{item.get('size_disk_mb', 0):g} МБ",
+                    item.get("disk_note") or f"~{item.get('size_disk_mb', 0):g} МБ",
                     status, item.get("license_note", ""),
                 ),
             )
         if selected_id and self.ai_models_tree.exists(selected_id):
             self.ai_models_tree.selection_set(selected_id)
+        self._refresh_model_selection_buttons()
+
+    def _show_local_candidate_info(self, event=None):
+        model_id = self.ai_models_tree.identify_row(event.y) if event is not None else self._selected_model_id()
+        for row in describe_local_candidates():
+            if row["id"] == model_id:
+                terms = "\n".join(f"{name}: {url}" for name, url in row["license_terms"])
+                messagebox.showinfo(row["name"], f"{row['status']}\n{row['quality']}\n"
+                                    f"{row['size_note']}\nНа диске: {row['disk_note']}\n\n"
+                                    f"{row['license_note']}\n{terms}\n\n"
+                                    "Установка и выбор голоса пока недоступны.")
+                return
 
     def _selected_model_id(self) -> str:
         if not hasattr(self, "ai_models_tree"):
@@ -457,14 +475,18 @@ class UIModelsMixin:
         selected = self.ai_models_tree.selection()
         return selected[0] if selected else ""
 
-    def _refresh_model_button_state(self):
+    def _refresh_model_selection_buttons(self):
         model_disabled = bool(getattr(self, "_model_action_running", False) or getattr(self, "_processing", False))
-        state = "disabled" if model_disabled else "normal"
+        read_only = is_local_candidate_id(self._selected_model_id())
         for name in ("btn_model_install", "btn_model_remove", "btn_model_verify", "btn_model_update", "btn_model_refresh"):
             try:
-                getattr(self, name).config(state=state)
+                disabled = model_disabled or (read_only and name != "btn_model_refresh")
+                getattr(self, name).config(state="disabled" if disabled else "normal")
             except Exception:
                 pass
+
+    def _refresh_model_button_state(self):
+        self._refresh_model_selection_buttons()
         try:
             start_disabled = bool(getattr(self, "_model_action_running", False)
                                   and not getattr(self, "_startup_scan_busy", False))
@@ -488,6 +510,9 @@ class UIModelsMixin:
             )
             return
         model_id, language = approved or (self._selected_model_id(), "")
+        if is_local_candidate_id(model_id):
+            self.lbl_model_action.config(text="Локальный TTS: runtime ещё не проверен, установка недоступна.")
+            return
         if not model_id:
             messagebox.showinfo("Выберите модель", "Сначала выберите переводчик, движок или голос в таблице.")
             return
