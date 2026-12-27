@@ -247,31 +247,31 @@ class Media:
                 if not path or Path(path).suffix.lower() not in TYPES or not os.path.isfile(path):
                     return None
                 mime = TYPES[Path(path).suffix.lower()]
-        from System.IO import FileStream, FileMode, FileAccess, FileShare, MemoryStream
-        from System import Array, Byte
-        video = FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)
-        try:
-            size = video.Length
-            raw = str(request.Headers.GetHeader("Range")) if request.Headers.Contains("Range") else ""
-            bounds = video_range(raw, size)
-            if not bounds or size <= 0:
-                return env.CreateWebResourceResponse(None, 416, "Range Not Satisfiable",
-                                                     f"Content-Range: bytes */{size}")
-            first, last = bounds
-            headers = ("Content-Type: " + mime +
-                       "\r\nCache-Control: no-store\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\n")
-            if not raw:
-                response = env.CreateWebResourceResponse(video, 200, "OK", headers+f"Content-Length: {size}")
-                video = None  # WebView2 owns this stream for the lifetime of the response.
-                return response
-            last = min(last, first + 1024*1024 - 1)
-            buf = Array.CreateInstance(Byte, last-first+1)
-            video.Position = first
-            length = video.Read(buf, 0, buf.Length)
-            if length <= 0:
-                return None
-            headers += f"Content-Range: bytes {first}-{first+length-1}/{size}\r\nContent-Length: {length}"
-            return env.CreateWebResourceResponse(MemoryStream(buf, 0, length, False), 206, "Partial Content", headers)
-        finally:
-            if video is not None:
-                video.Dispose()
+            from System.IO import FileStream, FileMode, FileAccess, FileShare, MemoryStream
+            from System import Array, Byte
+            video = FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)
+            try:
+                size = video.Length
+                raw = str(request.Headers.GetHeader("Range")) if request.Headers.Contains("Range") else ""
+                bounds = video_range(raw, size)
+                if not bounds or size <= 0:
+                    return env.CreateWebResourceResponse(None, 416, "Range Not Satisfiable",
+                                                         f"Content-Range: bytes */{size}")
+                first, last = bounds
+                headers = ("Content-Type: " + mime +
+                           "\r\nCache-Control: no-store\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\n")
+                if not raw:
+                    response = env.CreateWebResourceResponse(video, 200, "OK", headers+f"Content-Length: {size}")
+                    video = None  # WebView2 owns this stream for the lifetime of the response.
+                    return response
+                last = min(last, first + 1024*1024 - 1)
+                buf = Array.CreateInstance(Byte, last-first+1)
+                video.Position = first
+                length = video.Read(buf, 0, buf.Length)
+                if length <= 0:
+                    return None
+                headers += f"Content-Range: bytes {first}-{first+length-1}/{size}\r\nContent-Length: {length}"
+                return env.CreateWebResourceResponse(MemoryStream(buf, 0, length, False), 206, "Partial Content", headers)
+            finally:
+                if video is not None:
+                    video.Dispose()
