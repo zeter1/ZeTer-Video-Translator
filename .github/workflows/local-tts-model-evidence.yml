@@ -1,7 +1,8 @@
 name: Local TTS model acquisition evidence
 
-# Deliberate one-off developer evidence, not the normal PR regression path.
+# Deliberate metadata-only evidence, not the normal PR regression path.
 # No other branch, artifact upload, releases, or executable model import.
+# Silero acquisition already completed in run 52127808360; do not repeat it.
 on:
   push:
     branches:
@@ -13,11 +14,11 @@ permissions:
   contents: read
 
 jobs:
-  silero-source-digest:
+  companion-file-digests:
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 5
     steps:
-      - name: Observe official Silero package digest (no execution)
+      - name: Hash exact small companion files at immutable revisions
         shell: python
         run: |
           import hashlib
@@ -25,43 +26,53 @@ jobs:
           import urllib.parse
           import urllib.request
 
-          source = "https://models.silero.ai/models/tts/ru/v5_6_ru.pt"
-          limit = 1024 * 1024 * 1024
+          sources = (
+              ("coqui/XTTS-v2", "6b5c4844e7dcd49d8c160fcd3c9a6e87de213fbe",
+               ("config.json", "vocab.json")),
+              ("hotstone228/F5-TTS-Russian", "4b9fcb51e68b0b7e96dbc8c9df3d80b4a835b914",
+               ("setting.json", "vocab.txt")),
+          )
+          limit = 8 * 1024 * 1024
 
           class RestrictedRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
                   parts = urllib.parse.urlsplit(newurl)
-                  if (parts.scheme != "https" or parts.hostname != "models.silero.ai"
+                  if (parts.scheme != "https" or parts.hostname != "huggingface.co"
                           or parts.username or parts.password or parts.port not in (None, 443)):
                       raise RuntimeError("Unexpected upstream redirect")
                   return super().redirect_request(req, fp, code, msg, headers, newurl)
 
           opener = urllib.request.build_opener(RestrictedRedirect())
-          req = urllib.request.Request(source, headers={"Accept-Encoding": "identity"})
-          digest = hashlib.sha256()
-          size = 0
-          prefix = b""
-          with opener.open(req, timeout=30) as response:
-              if response.status != 200:
-                  raise RuntimeError("Upstream did not return a full package")
-              raw_length = response.headers.get("Content-Length")
-              expected = int(raw_length) if raw_length is not None else None
-              if expected is not None and not 0 < expected <= limit:
-                  raise RuntimeError("Unexpected upstream package length")
-              if response.headers.get("Content-Encoding", "identity") != "identity":
-                  raise RuntimeError("Unexpected content encoding")
-              final = response.geturl()
-              while chunk := response.read(1024 * 1024):
-                  if size == 0:
-                      prefix = chunk[:4]
-                  size += len(chunk)
-                  if size > limit:
-                      raise RuntimeError("Package exceeds acquisition limit")
-                  digest.update(chunk)
-              if expected is not None and size != expected:
-                  raise RuntimeError("Truncated download")
-          if size < 1024 * 1024 or prefix != b"PK\x03\x04":
-              raise RuntimeError("Unexpected package format/size")
-          print(json.dumps({"source": source, "final_url": final,
-                            "sha256": digest.hexdigest(), "size_bytes": size,
-                            "provenance": "GitHub Actions official HTTPS acquisition; not vendor-signed"}))
+          for repo, revision, names in sources:
+              for name in names:
+                  url = f"https://huggingface.co/{repo}/raw/{revision}/{name}"
+                  req = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+                  with opener.open(req, timeout=30) as response:
+                      if response.status != 200:
+                          raise RuntimeError("Upstream did not return a full file")
+                      if response.headers.get("Content-Encoding", "identity") != "identity":
+                          raise RuntimeError("Unexpected content encoding")
+                      final = response.geturl()
+                      if final != url:
+                          raise RuntimeError("Unexpected final source URL")
+                      length = response.headers.get("Content-Length")
+                      if length is not None and not 0 < int(length) <= limit:
+                          raise RuntimeError("Unexpected source length")
+                      payload = response.read(limit + 1)
+                      if not 0 < len(payload) <= limit:
+                          raise RuntimeError("Invalid source size")
+                      if length is not None and len(payload) != int(length):
+                          raise RuntimeError("Truncated source")
+                  decoded = payload.decode("utf-8-sig")
+                  if decoded.lstrip().startswith(("<", "version https://git-lfs.github.com/spec/")):
+                      raise RuntimeError("Not the actual companion file")
+                  if name.endswith(".json"):
+                      if not isinstance(json.loads(decoded), dict):
+                          raise RuntimeError("Unexpected JSON root")
+                  elif len(decoded.splitlines()) < 2:
+                      raise RuntimeError("Unexpected vocabulary format")
+                  print(json.dumps({"repo": repo, "revision": revision, "file": name,
+                                    "source": url, "final_url": final,
+                                    "sha256": hashlib.sha256(payload).hexdigest(),
+                                    "size_bytes": len(payload),
+                                    "provenance": "exact raw HTTPS bytes; observed, not vendor-signed"}))
