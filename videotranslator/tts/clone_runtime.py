@@ -4,6 +4,7 @@ from contextlib import redirect_stdout, redirect_stderr
 import importlib
 from importlib import metadata
 import math
+import json
 import os
 from pathlib import Path
 import sys
@@ -203,3 +204,67 @@ def synthesize_clone_worker(request, model_dir, reference_path, output, *, timeo
     from videotranslator.tts.local_worker import run_staged_worker
     return run_staged_worker(_clone_job, (request, Path(model_dir), Path(reference_path)), output,
                              timeout=timeout, cancelled=cancelled)
+
+_EXTERNAL_BOOTSTRAP = (
+    'import sys; sys.path.insert(0, sys.argv[1]); '
+    'from videotranslator.tts.clone_runtime import _external_clone_entry; '
+    'raise SystemExit(_external_clone_entry())'
+)
+
+
+def _external_clone_entry():
+    """Fixed private child entry point; no user-selected code or output path."""
+    from videotranslator.models.local_packages import _consent_valid, _item
+    from videotranslator.tts.local_contract import LocalTTSRequest
+    from videotranslator.tts.local_worker import _EXTERNAL_CODES, _EXTERNAL_REQUEST_LIMIT
+
+    try:
+        raw = sys.stdin.buffer.read(_EXTERNAL_REQUEST_LIMIT + 1)
+        if len(raw) > _EXTERNAL_REQUEST_LIMIT:
+            raise LocalTTSError('UNSUPPORTED', 'Слишком большой запрос озвучивания')
+        envelope = json.loads(raw)
+        if not isinstance(envelope, dict) or set(envelope) != {'request', 'fingerprint', 'model_dir', 'reference'}:
+            raise ValueError('invalid request envelope')
+        request = LocalTTSRequest(**envelope['request'])
+        _validate_clone_request(request)
+        if request.fingerprint() != envelope['fingerprint']:
+            raise LocalTTSError('MODEL_IDENTITY', 'Некорректный fingerprint запроса')
+        model_dir = Path(envelope['model_dir'])
+        reference = Path(envelope['reference'])
+        if not model_dir.is_absolute() or not reference.is_absolute():
+            raise ValueError('absolute inputs required')
+        item, _ = _item(request.engine, request.model_version)
+        if not _consent_valid(model_dir, item):
+            raise LocalTTSError('LICENSE_REQUIRED', 'Нет согласия для установленного пакета')
+        # Audit is defense in depth; native network isolation is not established by this.
+        def guard(event, args):
+            if event in ('socket.connect', 'socket.getaddrinfo', 'socket.gethostbyname', 'socket.gethostbyname_ex'):
+                raise RuntimeError('Python network access denied')
+        sys.addaudithook(guard)
+        _clone_job(Path.cwd() / 'speech.wav', request, model_dir, reference)
+        return 0
+    except MemoryError:
+        return _EXTERNAL_CODES['OUT_OF_MEMORY']
+    except LocalTTSError as exc:
+        return _EXTERNAL_CODES.get(exc.code, 1)
+    except Exception:
+        return 1
+
+
+def synthesize_clone_external(request, model_dir, reference_path, output, *, runtime_python,
+                              source_root, timeout, cancelled=lambda: False):
+    """Developer-only external worker. Caller must independently verify runtime and source.
+
+    Not wired to the public pipeline; a user-supplied executable/path is not a trust anchor.
+    """
+    from dataclasses import asdict
+    from videotranslator.tts.local_worker import run_external_staged_worker
+
+    _validate_clone_request(request)
+    payload = json.dumps({'request': asdict(request), 'fingerprint': request.fingerprint(),
+                          'model_dir': str(Path(model_dir).absolute()),
+                          'reference': str(Path(reference_path).absolute())},
+                         ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return run_external_staged_worker([Path(runtime_python).absolute(), '-I', '-B', '-c',
+                                       _EXTERNAL_BOOTSTRAP, Path(source_root).absolute()], payload, output,
+                                      timeout=timeout, cancelled=cancelled)

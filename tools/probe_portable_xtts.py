@@ -13,6 +13,7 @@ import zipfile
 
 from videotranslator.models.local_runtime import _CANDIDATE_METADATA, _read_lock
 from tools.lock_local_tts_runtime import build_lock
+from videotranslator.tts.local_worker import private_runtime_env
 
 PYTHON_URL = 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip'
 # Official CPython SPDX SBOM, SPDXRef-PACKAGE-cpython (not a signature check).
@@ -167,11 +168,7 @@ def build(metadata, evidence):
         initial.rename(relocated)
         home = root / 'empty-home'
         home.mkdir()
-        env = {k: os.environ[k] for k in ('SystemRoot', 'WINDIR', 'COMSPEC') if k in os.environ}
-        env.update(PATH=str(relocated) + os.pathsep + str(Path(os.environ['SystemRoot']) / 'System32'),
-                   HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
-                   TEMP=str(home), TMP=str(home), HF_HOME=str(home / 'hf'), HF_HUB_OFFLINE='1',
-                   TRANSFORMERS_OFFLINE='1', HF_DATASETS_OFFLINE='1')
+        env = private_runtime_env(relocated, home, os.environ)
         run([relocated / 'python.exe', '-I', '-B', '-c', PROBE, candidate.resolve()], env=env, cwd=home, timeout=180)
         (evidence / 'portable-result.json').write_text(json.dumps({'interpreter_sha256': PYTHON_SHA,
             'candidate_metadata_sha256': digest(candidate), 'docopt_rebuilt_changed': changed,

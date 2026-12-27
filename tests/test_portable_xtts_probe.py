@@ -40,3 +40,19 @@ class PortableXTTSProbeTests(unittest.TestCase):
 
     def test_exact_hash_requirements(self):
         self.assertEqual(probe.requirements([('torch','2+cpu','torch.whl','abc',12)]), 'torch==2+cpu --hash=sha256:abc\n')
+
+    def test_private_environment_supports_windows_getpass_and_cache(self):
+        import getpass
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / 'home'
+            runtime = root / 'runtime'
+            env = probe.private_runtime_env(runtime, home, {'SystemRoot': str(root / 'Windows'),
+                'USERNAME': 'actual-user', 'HF_TOKEN': 'secret', 'TORCHINDUCTOR_CACHE_DIR': 'foreign'})
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(getpass.getuser(), 'zeter-local-tts')
+            self.assertEqual(env['TORCHINDUCTOR_CACHE_DIR'], str(home / 'torchinductor'))
+            self.assertEqual(env['HF_HOME'], str(home / 'hf'))
+            self.assertNotIn('HF_TOKEN', env)
+            self.assertNotIn('PYTHONPATH', env)
