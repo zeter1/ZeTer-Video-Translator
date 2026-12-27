@@ -242,6 +242,31 @@ class StageRecovery:
         finally:
             tmp.unlink(missing_ok=True)
 
+    def mix_audio_proof(self, settings, voice):
+        """Bind mix choices to the exact persisted neutral master and source."""
+        self._check_cancel()
+        if not self._current() or _voice_artifact_version(settings) != 1:
+            raise ValueError("invalid neutral recovery owner")
+        audio, manifest = self._audio_paths(settings)
+        data = read_json_file(manifest)
+        payload = data["payload"]
+        if (data["hash"] != _digest(payload) or _voice_artifact_version(payload) != 1
+                or not _valid_pauses(payload["pauses"], float(payload["duration"]))):
+            raise ValueError("invalid neutral recovery manifest")
+        voice = Path(voice)
+        _check_audio(voice, float(payload["duration"]), neutral_version=1)
+        if voice.stat().st_size != payload["size"] or self._hash(voice) != payload["sha256"]:
+            raise ValueError("voice does not match persisted neutral master")
+        if audio.resolve() != voice.resolve():
+            if audio.stat().st_size != payload["size"] or self._hash(audio) != payload["sha256"]:
+                raise ValueError("persisted neutral master differs from rendered voice")
+        proof = {"audio_key": _digest(settings), "manifest": data["hash"],
+                 "voice_sha256": payload["sha256"], "source_sha256": self._hash(self.source)}
+        self._check_cancel()
+        if not self._current():
+            raise ValueError("source changed during mix proof")
+        return proof
+
     def discard(self, settings=None):
         # Only exact owned files for the completed job; never scan/delete other jobs.
         paths = [self.root / "asr.json"]
