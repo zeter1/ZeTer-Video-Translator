@@ -264,6 +264,10 @@ def normalize_audio_settings(settings: dict | None = None) -> dict:
     elif data.get("pronunciation"):
         from videotranslator.tts.pronunciation import parse_pronunciation
         parse_pronunciation(data["pronunciation"])
+    # Explicit mixer control is opt-in. Absent/invalid values preserve legacy auto.
+    # In particular, do not interpret strings or integer 0/1 as booleans.
+    if type(data.get("duck_original")) is not bool:
+        data.pop("duck_original", None)
     data["voice_volume_pct"] = bounded_int("voice_volume_pct", 100, 50, 150)
     data["highpass_hz"] = bounded_int("highpass_hz", 55, 0, 220)
     data["lowpass_hz"] = bounded_int("lowpass_hz", 0, 0, 16000)

@@ -62,6 +62,14 @@ def write_translated_text_file(*args, **kwargs):
 def assemble_final_video(*args, **kwargs):
     return call_legacy_override('assemble_final_video', _legacy_assemble_final_video, *args, **kwargs)
 
+def _assemble_with_mixer_settings(audio_settings, *args, **kwargs):
+    # Legacy facades/extensions need not accept new keywords for old tasks.
+    requested = audio_settings.get("duck_original")
+    if type(requested) is bool:
+        kwargs["duck_original"] = requested
+    return assemble_final_video(*args, **kwargs)
+
+
 def write_translation_report(*args, **kwargs):
     return call_legacy_override('write_translation_report', _legacy_write_translation_report, *args, **kwargs)
 
@@ -1269,7 +1277,8 @@ class ProcessMixin:
                     self.set_progress(attempt_percent, status)
                 self._problem(event, **details)
 
-            final_path = assemble_final_video(
+            final_path = _assemble_with_mixer_settings(
+                self.audio_settings,
                 self.ffmpeg,
                 self.ffprobe,
                 input_path,
