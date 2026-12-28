@@ -24,8 +24,11 @@ _MODES = {"Автоматически, с резервным голосом": "a
 _playing = threading.Lock()
 
 
-def render_sample(directory, text, engine, voice, settings, speed, stop):
-    """No fallback or model download. Never send local previews to Edge."""
+def render_sample(directory, text, engine, voice, settings, speed, stop, *, _qwen_candidate=None):
+    """No fallback or model download. Private Qwen context is trusted test code only.
+
+    Never derive the context from settings, GUI messages or user-supplied runtime pins.
+    """
     raw = Path(directory) / "speech.wav"
     if stop.is_set():
         raise CancelledError()
@@ -54,6 +57,30 @@ def render_sample(directory, text, engine, voice, settings, speed, stop):
             request = LocalTTSRequest(text, "ru", "silero", voice, record.sha256,
                                       "v5_6_ru", license_accepted=True, device="cpu")
             synthesize_silero_worker(request, model, raw, timeout=120, cancelled=stop.is_set)
+        except LocalTTSError as exc:
+            if exc.code == "CANCELLED":
+                raise CancelledError() from None
+            raise
+    elif engine in ("qwen_custom", "qwen_base"):
+        from videotranslator.tts.local_contract import LocalTTSError
+        from videotranslator.tts.qwen_runtime import _validate_qwen_request, synthesize_qwen_external
+        if _qwen_candidate is None:
+            raise LocalTTSError("RUNTIME_MISSING", "Qwen пока не принят для публичного использования")
+        if not isinstance(text, str) or not text.strip() or len(text) > 400:
+            raise ValueError("Введите от 1 до 400 знаков для прослушивания.")
+        request = _qwen_candidate["request"]
+        reference = _qwen_candidate["reference_path"]
+        import unicodedata
+        if (request.engine != engine or request.voice != voice or
+                request.normalized_text != unicodedata.normalize("NFC", text.strip())):
+            raise LocalTTSError("UNSUPPORTED", "Запрос не соответствует образцу Qwen")
+        try:
+            _validate_qwen_request(request, reference)
+            synthesize_qwen_external(request, _qwen_candidate["manager"], reference, raw,
+                                     runtime_root=_qwen_candidate["runtime_root"],
+                                     runtime_pin=_qwen_candidate["runtime_pin"],
+                                     source_root=_qwen_candidate["source_root"],
+                                     timeout=600, cancelled=stop.is_set)
         except LocalTTSError as exc:
             if exc.code == "CANCELLED":
                 raise CancelledError() from None
