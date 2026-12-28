@@ -178,10 +178,31 @@ class PrivateQwenBridge:
             raise LocalTTSError('MODEL_IDENTITY', 'Выбор голоса изменён или устарел')
         return request, generation
 
-    def revoke_reference(self, snapshot, reference, transcript):
-        with self.manager._exclusive_model_operation():
-            request, generation = self._restore(snapshot, 'Выбор голоса', reference, transcript, lambda: False, require_license=False)
-            return ReferenceRightsStore(self.manager).revoke(request, expected_generation=generation)
+    def reference_grants(self):
+        return ReferenceRightsStore(self.manager).list_selections()
+
+    def revoke_reference(self, snapshot, *, confirmed):
+        return ReferenceRightsStore(self.manager).revoke_selection(snapshot, confirmed=confirmed)
+
+    def cancel_and_revoke_reference(self, snapshot, *, confirmed, active_job, stop):
+        """For a trusted in-process controller, on a maintenance worker thread.
+
+        Signal only the exact active job before waiting for its store lock.
+        Success means the receipt was actually removed, not merely cancellation
+        requested. Another process holding the store can still prevent revoke.
+        """
+        import threading
+        from videotranslator.tts.reference_rights import _ReferenceGrant, _identity
+        store = ReferenceRightsStore(self.manager)
+        identity = store._selection_identity(snapshot)
+        if (confirmed is not True or type(active_job) is not _PrivateQwenJob or
+                active_job.manager is not self.manager or not isinstance(stop, threading.Event) or
+                type(active_job.reference_rights_current) is not _ReferenceGrant or
+                active_job.reference_rights_current.generation != snapshot['generation'] or
+                _identity(active_job.request) != identity):
+            raise LocalTTSError('REFERENCE_REQUIRED', 'Отзыв не соответствует активному заданию')
+        stop.set()
+        return store.revoke_selection(snapshot, confirmed=True)
 
     def job(self, snapshot, text, *, reference=None, transcript='', cancelled=lambda: False):
         with self.manager._exclusive_model_operation():

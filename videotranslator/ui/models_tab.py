@@ -9,7 +9,7 @@ import re
 from videotranslator.ui.notifications import show_topmost_notification
 import sys
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, simpledialog
 from videotranslator.ui import dialogs as messagebox
 
 from videotranslator.models.catalog import get_catalog
@@ -27,6 +27,32 @@ def _bind_translation_quality_controls(app, profile_button, consent):
             app.var_translation_context_online_consent.set(False)
     app.var_translation_quality.trace_add("write", update_quality_controls)
     update_quality_controls()
+
+
+class _QwenRightsDialog(simpledialog.Dialog):
+    """Select an existing receipt; the WebView never receives the receipt data."""
+    def __init__(self, parent, selections):
+        self.selections = selections
+        super().__init__(parent, title="Права на голос Qwen Base")
+
+    def body(self, master):
+        ttk.Label(master, text="Выберите подтверждение для отзыва. SHA-256 образца и текста:").pack(anchor="w")
+        frame = ttk.Frame(master)
+        frame.pack(fill="both", expand=True, pady=8)
+        self.listbox = tk.Listbox(frame, width=82, height=min(10, len(self.selections)), exportselection=False)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.listbox.yview)
+        self.listbox.configure(yscrollcommand=scroll.set)
+        self.listbox.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        for row in self.selections:
+            self.listbox.insert("end", f"{row['reference_sha256'][:20]}… / {row['transcript_sha256'][:12]}… / {row['generation'][:12]}…")
+        return self.listbox
+
+    def validate(self):
+        return len(self.listbox.curselection()) == 1
+
+    def apply(self):
+        self.result = self.selections[self.listbox.curselection()[0]]
 
 
 class UIModelsMixin:
@@ -229,6 +255,8 @@ class UIModelsMixin:
         self.btn_model_refresh = ttk.Button(controls, text="Обновить список", command=self.refresh_ai_models)
         for button in (self.btn_model_install, self.btn_model_remove, self.btn_model_verify, self.btn_model_update):
             button.pack(side="left", padx=(0, 5))
+        self.btn_model_rights = ttk.Button(controls, text="Права на голос", command=lambda: self._model_action("rights"))
+        self.btn_model_rights.pack(side="left", padx=(0, 5))
         self.btn_model_refresh.pack(side="right")
 
         self.lbl_model_action = ttk.Label(parent, text="Готово. Ничего не скачивается без команды пользователя.", foreground="#555")
@@ -508,10 +536,15 @@ class UIModelsMixin:
 
     def _refresh_model_selection_buttons(self):
         model_disabled = bool(getattr(self, "_model_action_running", False) or getattr(self, "_processing", False))
-        read_only = is_local_candidate_id(self._selected_model_id())
+        selected = self._selected_model_id()
+        read_only = is_local_candidate_id(selected)
+        qwen = selected in ("local-tts-qwen_custom", "local-tts-qwen_base")
+        if hasattr(self, "btn_model_rights"):
+            self.btn_model_rights.config(state="normal" if selected == "local-tts-qwen_base" and not model_disabled else "disabled")
         for name in ("btn_model_install", "btn_model_remove", "btn_model_verify", "btn_model_update", "btn_model_refresh"):
             try:
-                disabled = model_disabled or (read_only and name != "btn_model_refresh")
+                disabled = model_disabled or (read_only and name != "btn_model_refresh"
+                                              and not (qwen and name in ("btn_model_verify", "btn_model_remove")))
                 getattr(self, name).config(state="disabled" if disabled else "normal")
             except Exception:
                 pass
@@ -531,6 +564,73 @@ class UIModelsMixin:
         self._model_action_running = bool(busy)
         self._refresh_model_button_state()
 
+    def _qwen_model_action(self, action, model_id):
+        """Shared maintenance route for both UIs; install/selection remain gated."""
+        from videotranslator.tts.qwen_bridge import PrivateQwenBridge
+        engine = model_id.removeprefix("local-tts-")
+        if engine not in ("qwen_custom", "qwen_base") or action not in ("verify", "remove", "rights"):
+            raise ValueError("qwen maintenance")
+        if action == "rights" and engine != "qwen_base":
+            raise ValueError("qwen rights")
+        if action == "remove" and not messagebox.askyesno("Удаление", "Удалить файлы выбранной модели Qwen? Runtime и подтверждения прав останутся."):
+            return
+        service = PrivateQwenBridge(self.runtime_model_manager)
+        self._set_model_buttons_busy(True)
+        self.lbl_model_action.config(text="Qwen: операция с локальными данными…")
+
+        def finish(message, success=True):
+            if getattr(self, "_closing", False):
+                return
+            self._set_model_buttons_busy(False)
+            self.lbl_model_action.config(text=message)
+            if not success:
+                messagebox.showerror("Qwen", message)
+            self.refresh_ai_models()
+
+        def launch(work, done):
+            def run():
+                try:
+                    result = work()
+                except Exception as exc:
+                    self._safe_after(0, finish, f"Операция Qwen не выполнена: {type(exc).__name__}", False)
+                    return
+                self._safe_after(0, done, result)
+            try:
+                threading.Thread(target=run, daemon=True, name="qwen-model-maintenance").start()
+            except Exception as exc:
+                finish(f"Не удалось запустить операцию Qwen: {type(exc).__name__}", False)
+
+        def verified(state):
+            labels = {"verified": "проверено", "missing": "отсутствует", "invalid": "повреждено", "unverified": "не подтверждено"}
+            describe = lambda key: labels.get(state.get(key), "не подтверждено")
+            finish(f"Qwen: модель — {describe('model_files')}; runtime — {describe('runtime')}; worker — {describe('source')}; "
+                   f"лицензия — {'принята' if state.get('license_accepted') is True else 'не принята'}. Публичная озвучка закрыта.")
+
+        def choose(selections):
+            if getattr(self, "_closing", False):
+                return
+            if not selections:
+                finish("Qwen Base: действующих подтверждений прав нет.")
+                return
+            try:
+                selection = _QwenRightsDialog(self.root, selections).result
+                if selection is None or not messagebox.askyesno("Отзыв прав на голос", "Отозвать выбранное подтверждение? Старые задания с ним больше не смогут использовать голос."):
+                    finish("Qwen Base: отзыв отменён.")
+                    return
+            except Exception as exc:
+                finish(f"Не удалось выбрать подтверждение: {type(exc).__name__}", False)
+                return
+            launch(lambda: service.revoke_reference(selection, confirmed=True),
+                   lambda revoked: finish("Qwen Base: подтверждение отозвано." if revoked else "Qwen Base: подтверждение уже отсутствует или изменилось."))
+
+        if action == "verify":
+            launch(lambda: service.status(engine), verified)
+        elif action == "remove":
+            launch(lambda: service.remove_model(engine, confirmed=True),
+                   lambda removed: finish("Файлы модели Qwen удалены." if removed else "Файлы модели Qwen отсутствуют."))
+        else:
+            launch(service.reference_grants, choose)
+
     def _model_action(self, action: str, *, approved=None):
         if getattr(self, "_model_action_running", False):
             return
@@ -542,6 +642,10 @@ class UIModelsMixin:
             return
         model_id, language = approved or (self._selected_model_id(), "")
         if is_local_candidate_id(model_id):
+            if (model_id in ("local-tts-qwen_custom", "local-tts-qwen_base") and action in ("verify", "remove")
+                    or model_id == "local-tts-qwen_base" and action == "rights"):
+                self._qwen_model_action(action, model_id)
+                return
             self.lbl_model_action.config(text="Локальный TTS: runtime ещё не проверен, установка недоступна.")
             return
         if not model_id:

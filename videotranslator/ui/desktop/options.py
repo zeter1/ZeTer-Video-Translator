@@ -143,6 +143,13 @@ def model_action(a, data):
         raise ValueError("model")
     op,k=data
     rows={r["id"]:r for r in get_catalog()}
+    if k in ("local-tts-qwen_custom", "local-tts-qwen_base"):
+        allowed = ("verify", "remove", "rights") if k == "local-tts-qwen_base" else ("verify", "remove")
+        if op not in allowed or not a.ai_models_tree.exists(k):
+            raise ValueError("catalog")
+        a.ai_models_tree.selection_set(k)
+        a._model_action(op)
+        return
     if k not in rows or not a.ai_models_tree.exists(k) or op not in ("verify","remove","install","update","unplan"):
         raise ValueError("catalog")
     pending=a.__dict__.setdefault("_requested_model_installs",[])

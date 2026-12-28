@@ -22,7 +22,8 @@ function modelInfo(k){
  if(m.readOnly){box('model',esc(m.name),`<div class="stack">${hint('Info',esc(m.status))}
  <dl class="infoGrid"><dt>Загрузка</dt><dd>${esc(m.size)}</dd><dt>На диске</dt><dd>${esc(m.diskNote)}</dd><dt>Лицензия</dt><dd>${esc(m.license)}</dd></dl>
  ${m.licenseTerms.map(([name,url])=>`<p class="dim small">${esc(name)}: ${esc(url)}</p>`).join('')}
- <p class="dim small">Установка и выбор голоса пока недоступны.</p></div>`);return}
+ <p class="dim small">Установка и выбор голоса пока недоступны.</p></div>`,
+ ['qwen_custom','qwen_base'].includes(m.engine)?btn('verifyModel','Проверить','ShieldCheck',k,'',blocked)+btn('removeModel','Удалить','Trash2',k,'flat',blocked)+(m.engine==='qwen_base'?btn('rightsModel','Права на голос','ShieldCheck',k,'',blocked):''):'');return}
  box('model',esc(m.name),`<div class="stack">${hint('Boxes',esc(m.status))}
  <dl class="infoGrid"><dt>Загрузка</dt><dd>${esc(m.size)}</dd><dt>На диске</dt><dd>${esc(m.disk)} МБ</dd><dt>Лицензия</dt><dd>${esc(m.license)}</dd></dl>
  ${m.kind==='voice'&&m.engine==='piper'&&!component('piper-engine')?.available?hint('Info','Для работы этого голоса также установите движок Piper TTS.'):''}
@@ -31,6 +32,6 @@ function modelInfo(k){
  (m.available?btn('updateModel','Обновить','RefreshCw',k,'primary',blocked):btn('install',state.running?'Запланировать':'Установить','Download',k,'primary',state.busy||state.planned.includes(k))))
 }
 Object.assign(actions,{modelInfo,modelTab:k=>{modelTab=k;render()},scan:()=>send('scan'),refresh:()=>send('refresh')})
-for(const [a,op] of Object.entries({verifyModel:'verify',updateModel:'update',removeModel:'remove',install:'install',unplan:'unplan'})){
+for(const [a,op] of Object.entries({verifyModel:'verify',updateModel:'update',removeModel:'remove',rightsModel:'rights',install:'install',unplan:'unplan'})){
  actions[a]=k=>{closeBox();send('model',[op,k])}
 }

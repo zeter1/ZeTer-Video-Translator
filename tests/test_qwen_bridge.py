@@ -78,9 +78,67 @@ class QwenBridgeTests(unittest.TestCase):
             with self.assertRaises(LocalTTSError): reopened.job(selection, 'Привет', reference=ref, transcript=transcript)
         new = reopened.grant_reference(self.ref, 'Текст', confirmed=True)
         with self.assertRaises(LocalTTSError): reopened.job(selection, 'Привет', reference=self.ref, transcript='Текст')
-        self.assertFalse(reopened.revoke_reference(selection, self.ref, 'Текст'))
-        self.assertTrue(reopened.revoke_reference(new, self.ref, 'Текст'))
+        self.assertFalse(reopened.revoke_reference(selection, confirmed=True))
+        self.assertTrue(reopened.revoke_reference(new, confirmed=True))
         with self.assertRaises(LocalTTSError): reopened.job(new, 'Привет', reference=self.ref, transcript='Текст')
+
+    def test_revoke_after_reference_deletion_model_removal_and_pin_change(self):
+        self.install('qwen_base')
+        selection = self.service.grant_reference(self.ref, 'Текст', confirmed=True)
+        self.ref.unlink()
+        self.service.remove_model('qwen_base', confirmed=True)
+        reopened = bridge.PrivateQwenBridge(RuntimeModelManager(self.manager.root))
+        listed = reopened.reference_grants()
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]['generation'], selection['generation'])
+        self.assertNotIn('Текст', str(listed))
+        self.assertNotIn(str(self.ref), str(listed))
+        self.assertNotIn('runtime_tree', listed[0])
+        with patch.object(bridge, '_SOURCE_PIN', RuntimeArchivePin('a'*64, 'b'*64)):
+            with self.assertRaises(LocalTTSError):
+                reopened.revoke_reference(selection, confirmed=False)
+            self.assertFalse(reopened.revoke_reference(dict(selection, generation='0'*32), confirmed=True))
+            self.assertTrue(reopened.revoke_reference(listed[0], confirmed=True))
+            self.assertFalse(reopened.revoke_reference(selection, confirmed=True))
+        self.assertEqual(reopened.reference_grants(), [])
+        self.assertEqual(list((self.manager.root / '.reference-rights').glob('*.json')), [])
+
+    def test_revocation_rejects_malformed_identifiers_without_deleting_receipt(self):
+        self.install('qwen_base')
+        selection = self.service.grant_reference(self.ref, 'Текст', confirmed=True)
+        for override in ({'engine': 'qwen_custom'}, {'reference_sha256': '../escape'},
+                         {'transcript_sha256': None}, {'model_version': '../bad'}, {'schema': True}):
+            with self.assertRaises(LocalTTSError):
+                self.service.revoke_reference(dict(selection, **override), confirmed=True)
+        self.assertTrue(self.service.job(selection, 'Привет', reference=self.ref,
+                                         transcript='Текст').reference_rights_current())
+
+    def test_cancel_exact_active_job_then_revoke_after_store_unlock(self):
+        self.install('qwen_base')
+        selection = self.service.grant_reference(self.ref, 'Текст', confirmed=True)
+        job = self.service.job(selection, 'Привет', reference=self.ref, transcript='Текст')
+        stop = threading.Event()
+        for snapshot, confirmed in ((selection, False), (dict(selection, generation='0'*32), True)):
+            with self.assertRaises(LocalTTSError):
+                self.service.cancel_and_revoke_reference(snapshot, confirmed=confirmed, active_job=job, stop=stop)
+        self.assertFalse(stop.is_set())
+        started = threading.Event()
+        released = threading.Event()
+        def worker():
+            with self.manager._exclusive_model_operation():
+                started.set()
+                if stop.wait(3):
+                    released.set()
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        self.assertTrue(started.wait(2))
+        try:
+            self.assertTrue(self.service.cancel_and_revoke_reference(selection, confirmed=True, active_job=job, stop=stop))
+            self.assertTrue(released.is_set())
+            self.assertFalse(job.reference_rights_current())
+        finally:
+            stop.set(); thread.join(4)
+        self.assertFalse(thread.is_alive())
 
     def test_source_and_runtime_corruption_and_license_fail_closed(self):
         self.install()

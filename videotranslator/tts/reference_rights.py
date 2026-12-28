@@ -126,7 +126,67 @@ class ReferenceRightsStore:
         """Do not let a stale dialog revoke a newer authorization."""
         if not _generation(expected_generation):
             return False
-        identity = _identity(request)
+        return self._revoke_identity(_identity(request), expected_generation)
+
+    @staticmethod
+    def _selection_identity(snapshot):
+        if (type(snapshot) is not dict or type(snapshot.get('schema')) is not int or
+                snapshot['schema'] != 1 or snapshot.get('engine') != 'qwen_base' or
+                snapshot.get('voice') != 'reference'):
+            raise _denied()
+        for field, pattern in (('model_version', r'[0-9a-f]{40}'),
+                               ('model_sha256', r'[0-9a-f]{64}'),
+                               ('reference_sha256', r'[0-9a-f]{64}'),
+                               ('transcript_sha256', r'[0-9a-f]{64}')):
+            value = snapshot.get(field)
+            if not isinstance(value, str) or re.fullmatch(pattern, value) is None:
+                raise _denied()
+        if not _generation(snapshot.get('generation')):
+            raise _denied()
+        return {'schema': 1, 'engine': 'qwen_base', 'version': snapshot['model_version'],
+                'package_sha256': snapshot['model_sha256'],
+                'reference_sha256': snapshot['reference_sha256'],
+                'transcript_sha256': snapshot['transcript_sha256']}
+
+    def list_selections(self):
+        """List canonical current receipts without paths, transcripts or runtime pins."""
+        selections = []
+        try:
+            with self.manager._exclusive_model_operation():
+                _guard(self.manager.root, stat.S_ISDIR)
+                folder = self.manager.root / '.reference-rights'
+                if not _guard(folder, stat.S_ISDIR, missing=True):
+                    return selections
+                for path in sorted(folder.glob('*.json')):
+                    if not re.fullmatch(r'[0-9a-f]{64}\.json', path.name):
+                        continue
+                    _guard(path, stat.S_ISREG)
+                    with path.open('rb') as stream:
+                        raw = stream.read(8193)
+                    if len(raw) > 8192:
+                        raise _denied()
+                    row = json.loads(raw)
+                    if type(row) is not dict:
+                        raise _denied()
+                    selection = dict(schema=row.get('schema'), engine=row.get('engine'), voice='reference',
+                        model_version=row.get('version'), model_sha256=row.get('package_sha256'),
+                        reference_sha256=row.get('reference_sha256'), transcript_sha256=row.get('transcript_sha256'),
+                        generation=row.get('generation'))
+                    identity = self._selection_identity(selection)
+                    if self._path(identity) != path or self._read(identity) != selection['generation']:
+                        raise _denied()
+                    selections.append(selection)
+                return selections
+        except (OSError, ValueError, UnicodeError, RuntimeError, TypeError):
+            raise _denied() from None
+
+    def revoke_selection(self, snapshot, *, confirmed):
+        """Deletion only: obsolete runtime pins and missing sample/model do not prevent it."""
+        if confirmed is not True:
+            raise _denied()
+        return self._revoke_identity(self._selection_identity(snapshot), snapshot['generation'])
+
+    def _revoke_identity(self, identity, expected_generation):
         try:
             with self.manager._exclusive_model_operation():
                 if self._read(identity) != expected_generation:
