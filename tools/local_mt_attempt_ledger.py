@@ -1,12 +1,13 @@
-"""Experimental durable attempt budget, not a result store or consent authority.
+"""Experimental durable attempt budget and result checkpoint persistence backend.
 
 One trusted, dedicated local SQLite file per job. A committed reservation is
 never refunded or replayed, even if a process dies before fake dispatch. The
-caller still needs fresh guard authorization. This is not a production cache,
+caller still needs fresh guard authorization. Results are persisted by
+the existing guard; this is not a consent authority or a production cache,
 real transport gate, v1 checkpoint migration or distributed job lease.
 """
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 from math import isfinite
@@ -39,6 +40,14 @@ class Receipt:
     model_sha256: str
     calls: int
     online_chars: int
+
+
+@dataclass(frozen=True)
+class CheckpointResult:
+    status: str
+    text: str
+    receipt: Receipt | None
+    failures: tuple[str, ...]
 
 
 def _string(value):
@@ -85,10 +94,16 @@ class AttemptLedger:
                        'online_chars INTEGER NOT NULL CHECK(online_chars>=0), ordinal INTEGER UNIQUE NOT NULL, '
                        'total_chars INTEGER NOT NULL, PRIMARY KEY(segment, provider), '
                        'FOREIGN KEY(segment) REFERENCES segments(id))')
+            db.execute('CREATE TABLE IF NOT EXISTS result_checkpoints ('
+                       'segment TEXT PRIMARY KEY REFERENCES segments(id), '
+                       'version INTEGER NOT NULL CHECK(version=1), '
+                       "status TEXT NOT NULL CHECK(status IN ('DRAFT', 'MANUAL', 'ACCEPTED')), "
+                       'text TEXT NOT NULL, attempt_id TEXT REFERENCES attempts(attempt_id), '
+                       'failures TEXT NOT NULL, digest TEXT NOT NULL)')
             row = db.execute('SELECT value FROM config WHERE id=1').fetchone()
             if row is None:
                 if any(db.execute('SELECT 1 FROM ' + table + ' LIMIT 1').fetchone()
-                       for table in ('segments', 'attempts')):
+                       for table in ('segments', 'attempts', 'result_checkpoints')):
                     raise ValueError('Unbound persisted data')
                 db.execute('INSERT INTO config VALUES (1, ?)', (self._config,))
             self._verify(db)
@@ -159,6 +174,8 @@ class AttemptLedger:
         with self._transaction() as db:
             c = self._verify(db)
             self._check_bound(db, s.id, identity)
+            if db.execute('SELECT 1 FROM result_checkpoints WHERE segment=?', (s.id,)).fetchone():
+                raise ReservationDenied('RESULT_CHECKPOINT')
             model = c['models'].get(provider)
             if model is None or model[0] != kind:
                 raise ReservationDenied('UNPINNED_MODEL')
@@ -184,14 +201,109 @@ class AttemptLedger:
         """Recover audit metadata, never a result or permission to send."""
         with self._transaction() as db:
             c = self._verify(db)
-            row = db.execute('SELECT a.segment, a.provider, a.session, a.generation, a.ordinal, '
-                             'a.total_chars, s.identity FROM attempts a JOIN segments s ON s.id=a.segment '
-                             'WHERE a.attempt_id=?', (attempt_id,)).fetchone()
-            if row is None:
-                return None
-            segment, provider, session, generation, calls, chars, identity = row
-            start, end, source_hash, _, _ = json.loads(identity)
-            kind, revision, model_hash = c['models'][provider]
-            return Receipt(attempt_id, c['job'], tuple(c['pair']), c['policy_version'], session,
-                           generation, segment, start, end, source_hash, provider, kind, revision,
-                           model_hash, calls, chars)
+            return self._read_receipt(db, c, attempt_id)
+
+    @staticmethod
+    def _read_receipt(db, c, attempt_id):
+        row = db.execute('SELECT a.segment, a.provider, a.session, a.generation, a.ordinal, '
+                         'a.total_chars, s.identity FROM attempts a JOIN segments s ON s.id=a.segment '
+                         'WHERE a.attempt_id=?', (attempt_id,)).fetchone()
+        if row is None:
+            return None
+        segment, provider, session, generation, calls, chars, identity = row
+        start, end, source_hash, _, _ = json.loads(identity)
+        kind, revision, model_hash = c['models'][provider]
+        return Receipt(attempt_id, c['job'], tuple(c['pair']), c['policy_version'], session,
+                       generation, segment, start, end, source_hash, provider, kind, revision,
+                       model_hash, calls, chars)
+
+    def _validated_result(self, db, c, s, status, text, receipt, failures):
+        if (status not in ('DRAFT', 'MANUAL', 'ACCEPTED') or not isinstance(text, str)
+                or not isinstance(failures, tuple) or len(failures) > 128
+                or not all(_string(f) and len(f) <= 128 for f in failures)):
+            raise ValueError('Invalid checkpoint result')
+        if status == 'MANUAL':
+            if receipt is not None:
+                raise ValueError('Manual result cannot claim a model receipt')
+        elif receipt is None:
+            if s.source.strip() or text or failures:
+                raise ValueError('Model result requires a matching receipt')
+        elif (not isinstance(receipt, Receipt) or receipt.segment != s.id
+              or receipt != self._read_receipt(db, c, receipt.attempt_id)):
+            raise ValueError('Model result receipt mismatch')
+        return CheckpointResult(status, text, receipt, failures)
+
+    def _decode_checkpoint(self, db, c, s, row):
+        if row is None:
+            return None
+        version, status, text, attempt_id, failures_json, digest = row
+        if version != 1:
+            raise ValueError('Unsupported result checkpoint version')
+        failures = json.loads(failures_json)
+        if not isinstance(failures, list):
+            raise ValueError('Invalid result checkpoint failures')
+        receipt = self._read_receipt(db, c, attempt_id) if attempt_id is not None else None
+        if attempt_id is not None and receipt is None:
+            raise ValueError('Result checkpoint receipt missing')
+        result = self._validated_result(db, c, s, status, text, receipt, tuple(failures))
+        if digest != self._result_digest(s, version, result, failures_json):
+            raise ValueError('Result checkpoint integrity mismatch')
+        return result
+
+    @classmethod
+    def _result_digest(cls, s, version, result, failures_json):
+        receipt = asdict(result.receipt) if result.receipt is not None else None
+        return _hash(_json([s.id, cls._identity(s), version, result.status,
+                            result.text, receipt, failures_json]))
+
+    @staticmethod
+    def _checkpoint_row(db, segment):
+        return db.execute('SELECT version,status,text,attempt_id,failures,digest '
+                          'FROM result_checkpoints WHERE segment=?', (segment,)).fetchone()
+
+    def read_checkpoint(self, s):
+        """Return a validated saved result; never restore permission to send."""
+        with self._transaction() as db:
+            c = self._verify(db)
+            self._check_bound(db, s.id, self._identity(s))
+            return self._decode_checkpoint(db, c, s, self._checkpoint_row(db, s.id))
+
+    def save_checkpoint(self, s, status, text, receipt, failures):
+        """Commit the existing guard's result transition before publication.
+
+        Only trusted fake callers are supported. A manual edit can replace an
+        accepted result; acceptance requires the same saved draft. A new draft
+        cannot replace any saved result.
+        The SQLite lock is not a job lease or a real transport authorization.
+        """
+        identity = self._identity(s)
+        with self._transaction() as db:
+            c = self._verify(db)
+            self._check_bound(db, s.id, identity)
+            result = self._validated_result(db, c, s, status, text, receipt, failures)
+            old = self._decode_checkpoint(db, c, s, self._checkpoint_row(db, s.id))
+            if old == result:
+                return
+            if status == 'DRAFT' and old is not None:
+                raise ValueError('Saved result cannot be replaced by draft')
+            if status == 'ACCEPTED' and (old is None or old.status != 'DRAFT'
+                    or (old.text, old.receipt, old.failures) != (text, receipt, failures)):
+                raise ValueError('Acceptance requires the same saved draft')
+            attempt_id = receipt.attempt_id if receipt is not None else None
+            failures_json = _json(failures)
+            digest = self._result_digest(s, 1, result, failures_json)
+            db.execute('INSERT INTO result_checkpoints VALUES (?,1,?,?,?,?,?) '
+                       'ON CONFLICT(segment) DO UPDATE SET version=excluded.version, '
+                       'status=excluded.status, text=excluded.text, attempt_id=excluded.attempt_id, '
+                       'failures=excluded.failures, digest=excluded.digest',
+                       (s.id, status, text, attempt_id, failures_json, digest))
+
+    def has_previous_attempt(self, s, session):
+        """An earlier session's uncompleted reservation has unknown outcome."""
+        if not _string(session):
+            raise ValueError('Invalid session')
+        with self._transaction() as db:
+            self._verify(db)
+            self._check_bound(db, s.id, self._identity(s))
+            return db.execute('SELECT 1 FROM attempts WHERE segment=? AND session<>? LIMIT 1',
+                              (s.id, session)).fetchone() is not None

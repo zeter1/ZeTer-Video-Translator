@@ -1,5 +1,9 @@
 import threading
 import tempfile
+import sqlite3
+import os
+import subprocess
+import sys
 from pathlib import Path
 import unittest
 from dataclasses import replace
@@ -294,13 +298,16 @@ class DurableDispatchTests(unittest.TestCase):
         other = replace(self.s, id='other')
         self.assertEqual(second.run((other,))[0].provider, 'local')
         self.assertEqual(self.adapters['online'].calls, [])
-        second.set_allowed(frozenset({'online'}))
         result = second.run((self.s,))[0]
-        self.assertEqual(result.provider, 'local')
-        self.assertIn('DUPLICATE_ATTEMPT', result.failures)
+        self.assertEqual((result.status, result.provider), ('UNRESOLVED', 'online'))
+        self.assertEqual(result.receipt, old.receipt)
+        second.set_allowed(frozenset({'online'}))
+        self.assertEqual(second.run((self.s,))[0], result)
+        self.assertEqual(self.adapters['local'].calls, ['other'])
         self.assertEqual(self.adapters['online'].calls, [])
-        self.assertNotEqual(old.receipt.session, result.receipt.session)
-        self.assertEqual((second.calls, second.online_chars), (3, len(self.s.source)))
+        self.assertEqual((second.calls, second.online_chars), (2, len(self.s.source)))
+        with self.assertRaises(ValueError):
+            second.accept(self.s.id, result)
 
     def test_restart_rejects_rebinding_and_manual_edit_of_different_source(self):
         self.build().run((self.s,))
@@ -340,3 +347,96 @@ class DurableDispatchTests(unittest.TestCase):
     def test_ledger_requires_explicit_consent_authority(self):
         with self.assertRaises(ValueError):
             self.build(explicit=False)
+
+    def test_local_draft_resume_accept_and_resume_again_without_dispatch(self):
+        first = self.build()
+        old = first.run((self.s,))[0]
+        second = self.build()
+        restored = second.run((self.s,))[0]
+        self.assertEqual(restored, old)
+        self.assertEqual(self.adapters['local'].calls, [])
+        second.accept(self.s.id, restored)
+        third = self.build()
+        accepted = third.run((self.s,))[0]
+        self.assertEqual((accepted.status, accepted.receipt), ('ACCEPTED', old.receipt))
+        self.assertEqual(self.adapters['local'].calls, [])
+        self.assertEqual(self.ledger.counts(), (1, 0))
+
+    def test_accepted_online_resume_does_not_restore_authority(self):
+        first = self.build()
+        first.set_allowed(frozenset({'online'}))
+        old = first.run((self.s,))[0]
+        first.accept(self.s.id, old)
+        second = self.build()
+        restored = second.run((self.s,))[0]
+        self.assertEqual((restored.status, restored.provider, restored.receipt),
+                         ('ACCEPTED', 'online', old.receipt))
+        other = replace(self.s, id='other')
+        self.assertEqual(second.run((other,))[0].provider, 'local')
+        self.assertEqual(self.adapters['local'].calls, ['other'])
+        self.assertEqual(self.adapters['online'].calls, [])
+
+    def test_manual_conflict_survives_restart_and_preserves_no_model_claim(self):
+        first = self.build()
+        old = first.run((self.s,))[0]
+        first.accept(self.s.id, old)
+        manual = first.manual_edit(replace(self.s, manual_text='manual without protected token'))
+        self.assertEqual(manual.status, 'UNRESOLVED')
+        second = self.build()
+        self.assertEqual(second.run((self.s,))[0], manual)
+        self.assertIsNone(manual.receipt)
+        self.assertEqual(self.adapters['local'].calls, [])
+        self.assertEqual(self.ledger.counts(), (1, 0))
+
+    def test_unknown_previous_attempt_blocks_all_new_automatic_calls(self):
+        self.build()
+        self.ledger.bind(self.s)
+        self.ledger.reserve(self.s, 'online', 'online', 1, 'old')
+        second = self.build()
+        second.set_allowed(frozenset({'online'}))
+        result = second.run((self.s,))[0]
+        self.assertEqual((result.status, result.failures),
+                         ('UNRESOLVED', ('PREVIOUS_ATTEMPT_OUTCOME_UNKNOWN',)))
+        self.assertIsNone(result.candidate)
+        self.assertEqual(self.adapters['local'].calls, [])
+        self.assertEqual(self.adapters['online'].calls, [])
+        self.assertEqual(self.ledger.counts(), (1, len(self.s.source)))
+
+    def test_corrupt_saved_result_blocks_resume_before_dispatch(self):
+        self.build().run((self.s,))
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE result_checkpoints SET text='corrupted'")
+        second = self.build()
+        with self.assertRaisesRegex(ValueError, 'integrity mismatch'):
+            second.run((self.s,))
+        self.assertEqual(self.adapters['local'].calls, [])
+        self.assertEqual(self.adapters['online'].calls, [])
+
+    def test_checkpoint_write_failure_does_not_publish_and_resume_is_unresolved(self):
+        first = self.build()
+        def fail(*args):
+            raise OSError('synthetic checkpoint failure')
+        self.ledger.save_checkpoint = fail
+        with self.assertRaisesRegex(OSError, 'synthetic checkpoint failure'):
+            first.run((self.s,))
+        self.assertIsNone(first.read(self.s.id))
+        self.assertEqual(self.ledger.counts(), (1, 0))
+        second = self.build()
+        self.assertEqual(second.run((self.s,))[0].status, 'UNRESOLVED')
+        self.assertEqual(self.adapters['local'].calls, [])
+
+    def test_accepted_checkpoint_survives_abrupt_executor_exit(self):
+        root = str(Path(__file__).resolve().parents[1])
+        script = ('import os,sys,runpy; m=runpy.run_path("tests/test_local_mt_integrated_dispatch.py"); '
+                  't=m["DurableDispatchTests"](); t.setUp(); t.path=m["Path"](sys.argv[1]); '
+                  'e=t.build(); r=e.run((t.s,))[0]; e.accept(t.s.id,r); os._exit(7)')
+        env = dict(os.environ, TMP=self.tmp.name, TEMP=self.tmp.name, TMPDIR=self.tmp.name)
+        run = subprocess.run([sys.executable, '-c', script, str(self.path)], cwd=root, env=env,
+                             capture_output=True, timeout=20)
+        self.assertEqual(run.returncode, 7, run.stderr.decode(errors='replace'))
+        second = self.build()
+        result = second.run((self.s,))[0]
+        self.assertEqual(result.status, 'ACCEPTED')
+        self.assertEqual(result.candidate.text, 'local X')
+        self.assertEqual(self.adapters['local'].calls, [])
+        self.assertEqual(self.ledger.counts(), (1, 0))

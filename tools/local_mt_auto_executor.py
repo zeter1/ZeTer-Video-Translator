@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from tools.local_mt_auto_policy import rank_routes
 from tools.local_mt_attempt_ledger import AttemptLedger, Receipt, ReservationDenied
-from tools.local_mt_dispatch_guard import DispatchGuard
+from tools.local_mt_dispatch_guard import DispatchGuard, Draft
 from tools.local_mt_fake_transport import BoundedFakeAdapter, FakeTransportFailure
 from tools.local_mt_contracts import Candidate, Segment, assess_batch
 
@@ -92,7 +92,7 @@ class AutoExecutor:
             attempt_ledger.check_executor(pair, budget.max_calls, budget.max_online_chars)
             self.budget = _FrozenBudget(budget.max_calls, budget.max_online_chars, budget.deadline)
             self.calls, self.online_chars = attempt_ledger.counts()
-        self._guard = DispatchGuard()
+        self._guard = DispatchGuard(persist=self._persist_checkpoint if attempt_ledger is not None else None)
         self._explicit_consent = explicit_consent
         self._run_lock = Lock()
         self._consent_signature = None
@@ -147,6 +147,51 @@ class AutoExecutor:
             return replace(result, status='ACCEPTED')
         return result
 
+    def _persist_checkpoint(self, segment, identity, draft):
+        # The existing guard owns publication. Its trusted fake-only callback
+        # commits before exposing a draft, acceptance or manual transition.
+        sid, source, start, end, protected = identity
+        s = Segment(sid, source, start, end, protected)
+        result = draft.payload
+        if sid != segment or not isinstance(result, Result) or result.candidate != _candidate(s, draft.text):
+            raise ValueError('Checkpoint source or result mismatch')
+        receipt = result.receipt
+        if draft.status == 'MANUAL':
+            if result.provider != 'manual' or receipt is not None or draft.provider is not None:
+                raise ValueError('Invalid manual checkpoint provenance')
+        elif receipt is not None:
+            epoch = receipt.generation if receipt.kind == 'online' else None
+            if (result.provider, result.kind, result.consent_epoch, draft.provider, draft.generation) != (
+                    receipt.provider, receipt.kind, epoch,
+                    receipt.provider if receipt.kind == 'online' else None, receipt.generation):
+                raise ValueError('Checkpoint dispatch provenance mismatch')
+        elif result.provider != 'empty' or draft.provider is not None:
+            raise ValueError('Missing model checkpoint receipt')
+        self._attempt_ledger.save_checkpoint(s, draft.status, draft.text, receipt, result.failures)
+
+    def _restore_checkpoint(self, s):
+        stored = self._attempt_ledger.read_checkpoint(s)
+        if stored is None:
+            return None
+        # Reconstruct the candidate from the bound original, not from an
+        # independently serialized source or a stale consent snapshot.
+        c = _candidate(s, stored.text)
+        if stored.status == 'MANUAL':
+            findings = assess_batch((replace(s, manual_text=stored.text),), (c,))
+            if tuple(f.code for f in findings) != stored.failures:
+                raise ValueError('Manual checkpoint validation mismatch')
+            result = Result('UNRESOLVED' if findings else 'MANUAL', 'manual', c, stored.failures)
+            return Draft(stored.text, None, 0, 'MANUAL', result)
+        if len(stored.text) > _MAX_OUTPUT_CHARS or assess_batch((replace(s, manual_text=None),), (c,)):
+            raise ValueError('Saved model checkpoint fails structural validation')
+        receipt = stored.receipt
+        kind = receipt.kind if receipt is not None else None
+        provider = receipt.provider if receipt is not None else 'empty'
+        epoch = receipt.generation if kind == 'online' else None
+        result = Result('STRUCTURAL_PASS', provider, c, stored.failures, kind, epoch, receipt)
+        return Draft(stored.text, provider if kind == 'online' else None,
+                     receipt.generation if receipt is not None else 0, stored.status, result)
+
     def manual_edit(self, s):
         if not isinstance(s, Segment) or s.manual_text is None:
             raise ValueError('Expected manual segment')
@@ -193,6 +238,8 @@ class AutoExecutor:
             self._attempt_ledger.bind_many(rows)
         for s in rows:
             self._guard.bind(s.id, _identity(s))
+            if self._attempt_ledger is not None:
+                self._guard.restore(s.id, lambda: self._restore_checkpoint(s))
         if (any(type(n) is not int or n < 0 for n in (self.budget.max_calls, self.budget.max_online_chars))
                 or not isfinite(self.budget.deadline)):
             raise ValueError('Invalid budget')
@@ -208,9 +255,14 @@ class AutoExecutor:
             return self.manual_edit(s)
         old = self.read(s.id)
         if old is not None:
-            if old.kind == 'online':
+            if old.kind == 'online' and (not self._explicit_consent or old.status == 'STRUCTURAL_PASS'):
                 self._routes()
             return self.read(s.id)
+        if (self._attempt_ledger is not None
+                and self._attempt_ledger.has_previous_attempt(s, self._session)):
+            # We cannot know whether an earlier external request was sent.
+            # Do not silently repeat work with any other provider.
+            return Result('UNRESOLVED', failures=('PREVIOUS_ATTEMPT_OUTCOME_UNKNOWN',))
         if not s.source.strip():
             result = Result('STRUCTURAL_PASS', 'empty', _candidate(s, ''))
             started = self._guard.start(self._guard.prepare(s.id), None, lambda: None)

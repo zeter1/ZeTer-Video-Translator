@@ -3,7 +3,8 @@
 The start callback must synchronously initiate the request (not enqueue a
 future send), return promptly, and never reenter this guard. Waiting/decoding
 belongs outside the lock. This does not enforce that contract on real I/O.
-No network, persistence, timeout or provider implementation is supplied.
+The optional trusted persistence callbacks execute under this fake-only lock.
+No real network, timeout or provider implementation is supplied.
 """
 from dataclasses import dataclass, replace
 from threading import Lock
@@ -34,8 +35,9 @@ class Draft:
 
 
 class DispatchGuard:
-    def __init__(self):
+    def __init__(self, *, persist=None):
         self._lock = Lock()
+        self._persist = persist
         self._owner = object()
         self._generation = 0
         self._allowed = frozenset()
@@ -64,6 +66,27 @@ class DispatchGuard:
         with self._lock:
             if self._identities.setdefault(segment, identity) != identity:
                 raise ValueError('Source identity changed')
+
+    def restore(self, segment, load):
+        """Restore only the saved result, never permission or an active ticket."""
+        with self._lock:
+            if segment not in self._identities:
+                raise ValueError('Unbound source for restore')
+            if segment in self._drafts or segment in self._active:
+                return
+            draft = load()
+            if draft is None:
+                return
+            if (not isinstance(draft, Draft)
+                    or draft.status not in ('DRAFT', 'ACCEPTED', 'MANUAL')):
+                raise ValueError('Invalid checkpoint draft')
+            if draft.status == 'DRAFT' and draft.provider is not None:
+                # A session change invalidates every unaccepted online draft.
+                # A new allowlist never revives old permission.
+                draft = replace(draft, status='UNRESOLVED')
+            self._drafts[segment] = draft
+            if draft.status in ('ACCEPTED', 'MANUAL'):
+                self._protected.add(segment)
 
     def cancel(self):
         with self._lock:
@@ -131,7 +154,10 @@ class DispatchGuard:
             if ticket.provider is not None and (ticket.stamp.generation != self._generation
                                                 or ticket.provider not in self._allowed):
                 return False
-            self._drafts[key] = Draft(text, ticket.provider, ticket.stamp.generation, 'DRAFT', payload)
+            draft = Draft(text, ticket.provider, ticket.stamp.generation, 'DRAFT', payload)
+            if self._persist is not None:
+                self._persist(key, self._identities[key], draft)
+            self._drafts[key] = draft
             return True
 
     def protect(self, segment, text, status, expected=None, *, payload=None):
@@ -148,6 +174,8 @@ class DispatchGuard:
                 protected = replace(draft, status='ACCEPTED')
             else:
                 protected = Draft(text, None, self._generation, 'MANUAL', payload)
+            if self._persist is not None:
+                self._persist(segment, self._identities[segment], protected)
             self._revisions[segment] = self._revisions.get(segment, 0) + 1
             self._active.pop(segment, None)
             self._protected.add(segment)
