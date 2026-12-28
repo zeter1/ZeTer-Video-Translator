@@ -58,6 +58,12 @@ def corpus():
             for domain, rows in SCENES for i, (source, reference) in enumerate(rows, 1)]
 
 
+def expanded_corpus():
+    """Frozen synthetic dev-only scenes; expectations are review metadata."""
+    return json.loads(Path(__file__).with_name("terminology_expanded.json").read_text(
+        encoding="utf-8"))
+
+
 def scoped_terms(source, domain):
     """Only whole-word matches from the selected domain. No inferred scope."""
     return tuple((term, target) for term, target in GLOSSARY.get(domain, ())
@@ -138,15 +144,16 @@ def evaluate_terms(cases, translate, report, out):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--corpus", choices=("original", "expanded"), default="original")
     args = parser.parse_args()
     out = args.output.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    cases = corpus()
+    cases = expanded_corpus() if args.corpus == "expanded" else corpus()
     raw = json.dumps(cases, ensure_ascii=False, sort_keys=True).encode("utf-8")
     glossary_raw = json.dumps(GLOSSARY, ensure_ascii=False, sort_keys=True).encode("utf-8")
     report = dict(status="STARTED", quality_acceptance="NOT_EVALUATED",
                   backend="hy-mt3-1.8b", split="dev", device="cpu",
-                  commit=os.environ.get("GITHUB_SHA"), rows=[],
+                  commit=os.environ.get("GITHUB_SHA"), rows=[], corpus_mode=args.corpus,
                   corpus_sha256=hashlib.sha256(raw).hexdigest(),
                   glossary_sha256=hashlib.sha256(glossary_raw).hexdigest(),
                   reference_status="SYNTHETIC_DRAFT_NOT_INDEPENDENTLY_REVIEWED",

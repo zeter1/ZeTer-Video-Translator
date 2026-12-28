@@ -39,7 +39,7 @@ jobs:
       max-parallel: 1
       matrix:
         # Old frozen pilot remains explicitly runnable; push tests the new paired experiment.
-        backend: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["hy-mt3-1.8b","quickmt"]' || '["hy-terms-dev"]') }}
+        backend: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["hy-mt3-1.8b","quickmt"]' || '["hy-terms-expanded-dev"]') }}
     env:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
@@ -66,6 +66,8 @@ jobs:
             python -m tools.local_mt_quality.context_dev --output "$env:RUNNER_TEMP/mt-quality.json"
           } elseif ("${{ matrix.backend }}" -eq "hy-theme-dev") {
             python -m tools.local_mt_quality.context_dev --theme-only --output "$env:RUNNER_TEMP/mt-quality.json"
+          } elseif ("${{ matrix.backend }}" -eq "hy-terms-expanded-dev") {
+            python -m tools.local_mt_quality.terminology_dev --corpus expanded --output "$env:RUNNER_TEMP/mt-quality.json"
           } elseif ("${{ matrix.backend }}" -eq "hy-terms-dev") {
             python -m tools.local_mt_quality.terminology_dev --output "$env:RUNNER_TEMP/mt-quality.json"
           } else {
