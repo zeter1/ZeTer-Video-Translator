@@ -32,7 +32,9 @@ jobs:
         run: python tools/smoke_commercial_qwen.py prepare
       - name: Install relocated portable runtime and synthesize via actual worker
         shell: pwsh
-        run: python -m tools.probe_portable_qwen
+        run: |
+          & "$env:RUNNER_TEMP/zvt-qwen-smoke/venv/Scripts/python.exe" -m tools.probe_portable_qwen
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve only synthetic WAV and evidence, no runtime or model weights
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
