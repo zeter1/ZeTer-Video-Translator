@@ -1,0 +1,53 @@
+name: Local MT native CPU preview
+on:
+  push:
+    branches: [feature/local-neural-text-translation]
+    paths:
+      - 'videotranslator/translation/local/quickmt_engine.py'
+      - 'tools/quickmt_native_probe.py'
+      - 'tests/test_quickmt_engine.py'
+      - '.github/workflows/local-mt-native-preview.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: local-mt-native-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  quickmt-native:
+    if: github.ref == 'refs/heads/feature/local-neural-text-translation' && github.repository == 'zeter1/ZeTer-Video-Translator'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12'
+      - name: Install isolated CPU runtime
+        run: |
+          python -m pip install --only-binary=:all: "ctranslate2==4.6.0" "sentencepiece==0.2.1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Adapter contract
+        run: python -m unittest discover -s tests -p test_quickmt_engine.py -v
+      - name: Native inference and evidence
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -ne $env:GITHUB_SHA) { throw 'SHA mismatch' }
+          python -m tools.quickmt_native_probe | Tee-Object -FilePath "$env:RUNNER_TEMP/quickmt-native.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve probe evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: LOCAL-MT-QUICKMT-CPU-${{ github.sha }}
+          path: ${{ runner.temp }}/quickmt-native.json
+          if-no-files-found: warn
+          retention-days: 30
