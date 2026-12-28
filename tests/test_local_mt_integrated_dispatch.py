@@ -262,13 +262,85 @@ class DurableDispatchTests(unittest.TestCase):
         return Snapshot((self.local, self.online), self.policy, {'online': 0, 'local': 1}, 0)
 
     def build(self, *, budget=None, expires_at=4102444800, explicit=True):
+        # A simulated restart must close the previous owner, not create
+        # two live executors with independent in-memory result states.
+        previous = getattr(self, '_durable_executor', None)
+        if previous is not None:
+            previous.close()
         self.ledger = AttemptLedger(self.path, job='job', pair=PAIR, policy_version='fake-v1',
                                     max_calls=5, max_online_chars=100, expires_at=expires_at,
                                     models={'local': ('local', 'test-rev', 'a' * 64),
                                             'online': ('online', 'unknown', 'unknown')})
         self.adapters = {p: FakeAdapter(p) for p in ('local', 'online')}
+        executor = self.current_executor(budget=budget, explicit=explicit)
+        self._durable_executor = executor
+        self.addCleanup(executor.close)
+        return executor
+
+    def current_executor(self, *, budget=None, explicit=True):
         return AutoExecutor(PAIR, self.snapshot, self.adapters, budget or Budget(5, 100, 10),
                             lambda: 0, lambda: False, explicit_consent=explicit, attempt_ledger=self.ledger)
+
+    def test_concurrent_restore_cannot_acquire_ownership_during_active_dispatch(self):
+        first = self.build()
+        adapter = self.adapters['local']
+        adapter.block = True
+        results, errors = [], []
+        def work():
+            try:
+                results.extend(first.run((self.s,)))
+            except BaseException as exc:
+                errors.append(exc)
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(adapter.started.wait(2))
+            with self.assertRaisesRegex(RuntimeError, 'JOB_ALREADY_OWNED'):
+                self.current_executor()
+            with self.assertRaisesRegex(RuntimeError, 'JOB_BUSY'):
+                first.close()
+            self.assertEqual(adapter.calls, ['s'])
+        finally:
+            adapter.release.set()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].status, 'STRUCTURAL_PASS')
+        first.close()
+        second = self.build()
+        self.assertEqual(second.run((self.s,))[0], results[0])
+        self.assertEqual(self.adapters['local'].calls, [])
+        self.assertEqual(self.ledger.counts(), (1, 0))
+
+    def test_closed_owner_cannot_expose_stale_state_or_edit_new_owner_result(self):
+        first = self.build()
+        old = first.run((self.s,))[0]
+        second = self.build()
+        restored = second.run((self.s,))[0]
+        self.assertEqual(restored, old)
+        manual = second.manual_edit(replace(self.s, manual_text='confirmed X'))
+        for operation in (lambda: first.read(self.s.id),
+                          lambda: first.accept(self.s.id, old),
+                          lambda: first.manual_edit(replace(self.s, manual_text='stale X')),
+                          lambda: first.run((self.s,)),
+                          lambda: first.set_allowed(frozenset({'online'})),
+                          first.cancel):
+            with self.assertRaisesRegex(RuntimeError, 'JOB_CLOSED'):
+                operation()
+        self.assertEqual(second.read(self.s.id), manual)
+        self.assertEqual(self.ledger.read_checkpoint(self.s).text, 'confirmed X')
+        self.assertEqual(self.adapters['local'].calls, [])
+        self.assertEqual(self.ledger.counts(), (1, 0))
+
+    def test_failed_constructor_releases_job_lease(self):
+        first = self.build()
+        first.close()
+        with self.assertRaisesRegex(ValueError, 'Executor scope or budget mismatch'):
+            self.current_executor(budget=Budget(6, 100, 10))
+        second = self.build()
+        self.assertEqual(second.run((self.s,))[0].provider, 'local')
+        self.assertEqual(self.ledger.counts(), (1, 0))
 
     def test_committed_reservation_precedes_dispatch_and_freezes_limits(self):
         budget = Budget(5, 100, 10)

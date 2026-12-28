@@ -17,6 +17,8 @@ import sqlite3
 import time
 from uuid import uuid4
 
+from tools.local_mt_job_lease import JobLease
+
 
 class ReservationDenied(Exception):
     pass
@@ -124,6 +126,10 @@ class AttemptLedger:
         if db.execute('SELECT value FROM config WHERE id=1').fetchone() != (self._config,):
             raise ValueError('Persisted job configuration mismatch')
         return json.loads(self._config)
+
+    def acquire_job_lease(self):
+        """Exclusive lifetime ownership for cooperating executors, not a consent grant."""
+        return JobLease(self._path)
 
     def check_executor(self, pair, max_calls, max_online_chars):
         with self._transaction() as db:

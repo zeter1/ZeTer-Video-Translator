@@ -1,6 +1,8 @@
 """Experimental sequential executor for injected providers; no network I/O.
 
-One instance belongs to one job/pair; one run at a time. Explicit consent
+One instance belongs to one job/pair; one run at a time. Durable executors
+hold exclusive local job ownership until explicit close or process exit.
+Explicit consent
 uses the dispatch guard as authority and requires trusted two-phase fake adapters.
 Legacy synchronous fake adapters remain for regression only; they do not prove
 atomic send. Deadline and adapter wait are cooperative, not native I/O bounds.
@@ -16,6 +18,7 @@ from uuid import uuid4
 from tools.local_mt_auto_policy import rank_routes
 from tools.local_mt_attempt_ledger import AttemptLedger, Receipt, ReservationDenied
 from tools.local_mt_dispatch_guard import DispatchGuard, Draft
+from tools.local_mt_job_lease import JobLifecycle, job_operation
 from tools.local_mt_fake_transport import BoundedFakeAdapter, FakeTransportFailure
 from tools.local_mt_contracts import Candidate, Segment, assess_batch
 
@@ -89,13 +92,29 @@ class AutoExecutor:
         if attempt_ledger is not None:
             if not isinstance(attempt_ledger, AttemptLedger) or not explicit_consent:
                 raise ValueError('Durable reservations require explicit consent and a trusted ledger')
-            attempt_ledger.check_executor(pair, budget.max_calls, budget.max_online_chars)
             self.budget = _FrozenBudget(budget.max_calls, budget.max_online_chars, budget.deadline)
-            self.calls, self.online_chars = attempt_ledger.counts()
         self._guard = DispatchGuard(persist=self._persist_checkpoint if attempt_ledger is not None else None)
         self._explicit_consent = explicit_consent
         self._run_lock = Lock()
         self._consent_signature = None
+        lease = attempt_ledger.acquire_job_lease() if attempt_ledger is not None else None
+        try:
+            if attempt_ledger is not None:
+                attempt_ledger.check_executor(pair, self.budget.max_calls, self.budget.max_online_chars)
+                self.calls, self.online_chars = attempt_ledger.counts()
+            self._lifecycle = JobLifecycle(lease)
+        except BaseException:
+            if lease is not None:
+                lease.close()
+            raise
+
+    def close(self):
+        """End ownership explicitly after all operations finish.
+
+        Closing a busy executor is rejected. Cancel and join first; a closed
+        instance cannot publish, restore, read, edit or grant permission.
+        """
+        self._lifecycle.close()
 
     def _routes(self):
         supplied = self.snapshot()
@@ -121,17 +140,20 @@ class AutoExecutor:
                        allow_online=bool(allowed), allowed_online=allowed))
         return snap, rank_routes(snap.inventory, self.pair, snap.policy, snap.ranks)
 
+    @job_operation
     def set_allowed(self, providers):
         if not self._explicit_consent:
             raise RuntimeError('Explicit consent authority required')
         return self._guard.set_allowed(providers)
 
+    @job_operation
     def cancel(self):
         self._guard.cancel()
 
     def _cancelled(self):
         return self.cancelled() or self._guard.is_cancelled()
 
+    @job_operation
     def read(self, segment):
         return self._result(self._guard.read(segment))
 
@@ -192,6 +214,7 @@ class AutoExecutor:
         return Draft(stored.text, provider if kind == 'online' else None,
                      receipt.generation if receipt is not None else 0, stored.status, result)
 
+    @job_operation
     def manual_edit(self, s):
         if not isinstance(s, Segment) or s.manual_text is None:
             raise ValueError('Expected manual segment')
@@ -207,6 +230,7 @@ class AutoExecutor:
         self._guard.protect(s.id, c.text, 'MANUAL', payload=result)
         return result
 
+    @job_operation
     def accept(self, segment, expected):
         draft = self._guard.read(segment)
         if draft is None or draft.payload is not expected or expected.status != 'STRUCTURAL_PASS':
@@ -217,6 +241,7 @@ class AutoExecutor:
         return (self.clock() >= self.budget.deadline or
                 (self._attempt_ledger is not None and self._attempt_ledger.expired()))
 
+    @job_operation
     def run(self, rows):
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError('Executor is already running')
