@@ -11,7 +11,7 @@ import traceback
 from videotranslator.core.diagnostics import classify_exception, compact_exception
 from videotranslator.core.cancel import CancelledError
 from videotranslator.recovery.completion import (publication_hook, checkpoint_cleanup_hook,
-    make_receipt, matches_receipt)
+    make_receipt, matches_receipt, private_qwen_publication)
 from videotranslator.recovery.stages import _identity, _digest
 from videotranslator.media.mix_preview import MixTaskSnapshot
 from pathlib import Path
@@ -41,7 +41,7 @@ def output_has_video_and_audio(*args, **kwargs):
 class UIBatchWorkerMixin:
     """Focused behavior-preserving mixin extracted for AI-local navigation."""
 
-    def _worker(self, batch_state, out_folder, voice, model, keep, volume, target_info, review, audio_settings):
+    def _worker(self, batch_state, out_folder, voice, model, keep, volume, target_info, review, audio_settings, *, _qwen_dispatch=None):
 # CODEX-PHASE BW1 BATCH_INIT — restore persisted batch state and counters
         entries = list(batch_state.get("files") or [])
         total = len(entries)
@@ -64,8 +64,12 @@ class UIBatchWorkerMixin:
             queue_initialized and task_id and hasattr(self, "_on_task_batch_finished")
         )
         batch_started_at = time.monotonic()
-        receipt_settings = _digest([batch_state.get("settings") or {},
-            voice, model, keep, volume, target_info, review, audio_settings])
+        receipt_parts = [batch_state.get("settings") or {},
+            voice, model, keep, volume, target_info, review, audio_settings]
+        if 'private_qwen_selection' in batch_state:
+            receipt_parts.append(batch_state['private_qwen_selection'])
+        receipt_settings = _digest(receipt_parts)
+        qwen_job = None
         # Shared across all VideoTranslator instances in this batch.  If Google
         # repair hits a rate limit on one video, following videos keep using
         # local translation instead of reopening a fresh request storm.
@@ -129,10 +133,23 @@ class UIBatchWorkerMixin:
             return queue_initialized or legacy_saved
 
         def owned_output(entry, idx):
+            if qwen_job is not None:
+                with qwen_job.authorize(self._cancel_event):
+                    return (matches_receipt(entry, task_id, idx, receipt_settings, self._cancel_event)
+                            and verified_output(entry.get("output_path")))
             return (matches_receipt(entry, task_id, idx, receipt_settings, self._cancel_event)
                     and verified_output(entry.get("output_path")))
 
         try:
+            if 'private_qwen_selection' in batch_state or _qwen_dispatch is not None:
+                from videotranslator.tts.qwen_bridge import PrivateQwenQueueController
+                if (not queue_owned or type(_qwen_dispatch) is not tuple or len(_qwen_dispatch) != 2
+                        or type(_qwen_dispatch[0]) is not PrivateQwenQueueController):
+                    raise RuntimeError('Отсутствует приватная привязка задачи Qwen')
+                controller, dispatch = _qwen_dispatch
+                if dispatch.stop is not self._cancel_event:
+                    raise RuntimeError('Устаревший сигнал отмены Qwen')
+                qwen_job = controller.resolve(dispatch, batch_state)
             problem_log_path = str(self.problem_logger.problem_path) if self.problem_logger else "не создан"
             problem_summary_path = str(self.problem_logger.summary_path) if self.problem_logger else "не создан"
             problem_report_path = str(self.problem_logger.report_path) if self.problem_logger else "не создан"
@@ -175,7 +192,7 @@ class UIBatchWorkerMixin:
                     if file_path and os.path.isfile(file_path):
                         source_changed = input_signature_changed(input_info, input_file_signature(file_path))
                     try:
-                        receipt_ok = (owned_output(entry, idx) if "completion_receipt" in entry
+                        receipt_ok = (owned_output(entry, idx) if "completion_receipt" in entry or qwen_job is not None
                                       else verified_output(existing_output))
                     except CancelledError:
                         cancelled = True
@@ -354,6 +371,7 @@ class UIBatchWorkerMixin:
                 cleanups = []
                 token = publication_hook.set(record_publication)
                 cleanup_token = checkpoint_cleanup_hook.set(cleanups)
+                private_token = private_qwen_publication.set((qwen_job, record_publication) if qwen_job is not None else None)
                 try:
                     mix_kwargs = {}
                     if (queue_owned and total == 1 and isinstance(audio_settings, dict)
@@ -374,8 +392,14 @@ class UIBatchWorkerMixin:
                         review_before_tts=review,
                         audio_settings=audio_settings,
                         **mix_kwargs,
+                        **({'_qwen_job': qwen_job} if qwen_job is not None else {}),
                     )
                     effective_output_path = str(getattr(translator, "completed_output_path", "") or output_path)
+                    if file_ok and qwen_job is not None:
+                        receipt = entry.get('completion_receipt')
+                        if (not isinstance(receipt, dict) or receipt.get('kind') != 'encoded'
+                                or receipt.get('output_path') != os.path.abspath(effective_output_path)):
+                            raise RuntimeError('Qwen: отсутствует подтверждение публикации MP4')
                     if file_ok:
                         successful += 1
                         output_path = effective_output_path
@@ -438,6 +462,7 @@ class UIBatchWorkerMixin:
                         elapsed_sec=entry["elapsed_sec"],
                     )
                 finally:
+                    private_qwen_publication.reset(private_token)
                     publication_hook.reset(token)
                     checkpoint_cleanup_hook.reset(cleanup_token)
                     if self._active_translator is translator:
@@ -567,6 +592,10 @@ class UIBatchWorkerMixin:
                     f"Произошла ошибка. Подробности сохранены в логе:\n{log_path or 'лог не создан'}",
                 )
         finally:
+            if _qwen_dispatch is not None and type(_qwen_dispatch) is tuple and len(_qwen_dispatch) == 2:
+                from videotranslator.tts.qwen_bridge import PrivateQwenQueueController
+                if type(_qwen_dispatch[0]) is PrivateQwenQueueController:
+                    _qwen_dispatch[0].release(_qwen_dispatch[1])
             try:
                 if owned_file_logger:
                     owned_file_logger.close()

@@ -9,6 +9,9 @@ from videotranslator.core.cancel import CancelledError
 from videotranslator.recovery.stages import _identity
 
 publication_hook = ContextVar("batch_publication_hook", default=None)
+# Only an in-process private queue dispatch may pair its exact job with the
+# queue's actual publication callback. Never a value restored from JSON.
+private_qwen_publication = ContextVar("private_qwen_publication", default=None)
 checkpoint_cleanup_hook = ContextVar("batch_checkpoint_cleanup_hook", default=None)
 
 

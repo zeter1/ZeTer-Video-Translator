@@ -11,6 +11,7 @@ from uuid import uuid4
 from videotranslator.config import TASK_QUEUE_SCHEMA_VERSION
 from videotranslator.core.io import atomic_write_json, backup_corrupt_file
 from videotranslator.core.paths import get_translation_checkpoints_dir
+from videotranslator.recovery.batch import private_qwen_selection
 
 
 RUNNABLE_TASK_STATUSES = {"queued", "interrupted"}
@@ -60,6 +61,7 @@ def _backup_and_reset_queue(path: Path, *, label: str) -> dict:
 def create_translation_task(batch_state: dict) -> dict:
     """Wrap one durable batch state as a FIFO task without losing its checkpoints."""
     batch = deepcopy(dict(batch_state or {}))
+    private_qwen_selection(batch)
     batch_id = str(batch.get("batch_id") or "").strip()
     if not batch_id:
         batch_id = f"task_{datetime.now():%Y%m%d_%H%M%S_%f}_{os.getpid()}_{uuid4().hex}"
@@ -129,6 +131,10 @@ def _normalize_task(task: dict) -> dict | None:
         return None
     batch = task.get("batch_state")
     if not isinstance(batch, dict) or not isinstance(batch.get("files"), list):
+        return None
+    try:
+        private_qwen_selection(batch)
+    except (ValueError, TypeError):
         return None
     batch["files"] = [
         _normalize_batch_file_entry(entry, position)
@@ -253,6 +259,10 @@ def load_task_queue_state(path: Path | None = None) -> dict:
 
 
 def save_task_queue_state(state: dict, path: Path | None = None) -> None:
+    for task in state.get('tasks') or []:
+        batch = task.get('batch_state') if isinstance(task, dict) else None
+        if isinstance(batch, dict):
+            private_qwen_selection(batch)
     state["schema_version"] = TASK_QUEUE_SCHEMA_VERSION
     state["updated_at"] = _now_iso()
     atomic_write_json(path or get_task_queue_state_path(), state)
@@ -280,6 +290,7 @@ def recover_interrupted_tasks(state: dict) -> bool:
             entries = list(batch.get("files") or [])
             completed_on_disk = (
                 str(batch.get("status") or "") == "completed"
+                and "private_qwen_selection" not in batch
                 and bool(entries)
                 and all(
                     isinstance(entry, dict)

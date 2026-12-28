@@ -30,9 +30,38 @@ def get_batch_recovery_state_path() -> Path:
     return get_translation_checkpoints_dir() / "latest_batch_recovery.json"
 
 
-def create_batch_recovery_state(files: list[str], output_dir: str, settings: dict) -> dict:
+def private_qwen_selection(batch: dict):
+    """Optional identity-only private route; missing field means legacy batch."""
+    if 'private_qwen_selection' not in batch:
+        return None
+    from videotranslator.tts.qwen_bridge import validate_queue_selection
+    selection = validate_queue_selection(batch['private_qwen_selection'])
+    settings = batch.get('settings')
+    audio = settings.get('audio') if isinstance(settings, dict) else None
+    if (not isinstance(audio, dict) or settings.get('target_language') != 'ru'
+            or settings.get('language_label') not in (None, '', 'Русский')
+            or settings.get('voice') != selection['voice']
+            or audio.get('voice_mode') != selection['engine']):
+        raise ValueError('Выбор Qwen не соответствует настройкам задачи')
+    from videotranslator.config import DEFAULT_AUDIO_SETTINGS
+    allowed_settings = {'language_label', 'voice', 'model', 'target_language', 'review_before_tts',
+                        'keep_original_audio', 'original_volume_pct', 'audio'}
+    allowed_audio = set(DEFAULT_AUDIO_SETTINGS) | {'voice_mode', 'pronunciation', 'translation_quality',
+        'translation_profile', 'translation_context_online_consent', 'auto_ru', 'voice_artifact_version',
+        'mix_preview', 'duck_original'}
+    if (set(settings) - allowed_settings or set(audio) - allowed_audio
+            or any(type(value) not in (str, int, float, bool, type(None))
+                   for key, value in settings.items() if key != 'audio')
+            or any(type(value) not in (str, int, float, bool, type(None)) for value in audio.values())):
+        raise ValueError('Недопустимые поля приватной задачи Qwen')
+    return selection
+
+
+def create_batch_recovery_state(files: list[str], output_dir: str, settings: dict, *, _private_qwen_selection=None) -> dict:
+    if _private_qwen_selection is not None:
+        _private_qwen_selection = private_qwen_selection({'settings': settings, 'private_qwen_selection': _private_qwen_selection})
     now = datetime.now().astimezone().isoformat(timespec="seconds")
-    return {
+    state = {
         "schema_version": BATCH_RECOVERY_SCHEMA_VERSION,
         "batch_id": f"{datetime.now():%Y%m%d_%H%M%S_%f}_{os.getpid()}_{uuid4().hex}",
         "status": "running",
@@ -52,9 +81,14 @@ def create_batch_recovery_state(files: list[str], output_dir: str, settings: dic
             for index, path in enumerate(files, 1)
         ],
     }
+    if _private_qwen_selection is not None:
+        state['private_qwen_selection'] = _private_qwen_selection
+        state['private_qwen_selection'] = private_qwen_selection(state)
+    return state
 
 
 def save_batch_recovery_state(state: dict, path: Path | None = None):
+    private_qwen_selection(state)
     state["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
     atomic_write_json(path or resolve_legacy_override("get_batch_recovery_state_path", get_batch_recovery_state_path)(), state)
 
@@ -76,6 +110,7 @@ def load_batch_recovery_state(path: Path | None = None) -> dict:
             return {}
         if any(not isinstance(entry, dict) for entry in files):
             return {}
+        private_qwen_selection(data)
         return data
     except (OSError, ValueError, TypeError, OverflowError, UnicodeError):
         return {}

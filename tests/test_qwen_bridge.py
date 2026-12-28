@@ -170,3 +170,134 @@ class QwenBridgeTests(unittest.TestCase):
         for engine in ('chatterbox', 'xtts', 'silero', 'f5'):
             with self.assertRaises(LocalTTSError): self.service.install_model(engine, confirmed=True)
         with self.assertRaises(LocalTTSError): require_local_pipeline_ready('qwen_custom')
+
+    def test_durable_queue_dispatch_requires_fresh_reference_and_exact_generation(self):
+        from videotranslator.recovery.batch import create_batch_recovery_state
+        from videotranslator.recovery.tasks import create_task_queue_state, create_translation_task, save_task_queue_state, load_task_queue_state
+        self.install('qwen_base')
+        transcript = 'Синтетический контрольный текст'
+        selection = self.service.grant_reference(self.ref, transcript, confirmed=True)
+        settings = {'voice': 'reference', 'target_language': 'ru', 'audio': {'voice_mode': 'qwen_base'}}
+        batch = create_batch_recovery_state([], str(self.root), settings, _private_qwen_selection=selection)
+        state = create_task_queue_state(); state['tasks'].append(create_translation_task(batch))
+        path = self.root / 'queue.json'; save_task_queue_state(state, path)
+        saved = path.read_text(encoding='utf-8'); self.assertNotIn(str(self.ref), saved); self.assertNotIn(transcript, saved)
+        restored = load_task_queue_state(path)['tasks'][0]['batch_state']
+        controller = bridge.PrivateQwenQueueController(self.service)
+        stop = threading.Event()
+        with self.assertRaises(LocalTTSError): controller.take(restored, stop)
+        controller.bind(restored, reference=self.ref, transcript='Неверный текст')
+        dispatch = controller.take(restored, stop)
+        try:
+            with self.assertRaises(LocalTTSError): controller.resolve(dispatch, restored)
+        finally: controller.release(dispatch)
+        controller.bind(restored, reference=self.ref, transcript=transcript)
+        dispatch = controller.take(restored, stop)
+        job = controller.resolve(dispatch, restored)
+        self.assertEqual(job.reference_rights_current.generation, selection['generation'])
+        with self.assertRaises(LocalTTSError): controller.cancel_and_revoke(dict(selection, generation='0'*32), confirmed=True, expected_dispatch=dispatch, record_cancel=lambda task_id: True)
+        self.assertFalse(stop.is_set())
+        with self.assertRaises(LocalTTSError):
+            controller.cancel_and_revoke(selection, confirmed=True, expected_dispatch=object(), record_cancel=lambda _: True)
+        self.assertFalse(stop.is_set())
+        self.assertIs(controller.active_dispatch(restored['batch_id']), dispatch)
+        recorded = []
+        self.assertTrue(controller.cancel_and_revoke(selection, confirmed=True, expected_dispatch=dispatch, record_cancel=lambda task_id: recorded.append(task_id) or True))
+        self.assertEqual(recorded, [restored['batch_id']]); self.assertTrue(stop.is_set()); self.assertFalse(job.reference_rights_current())
+        controller.release(dispatch)
+        controller.bind(restored, reference=self.ref, transcript=transcript)
+        dispatch = controller.take(restored, threading.Event())
+        try:
+            with self.assertRaises(LocalTTSError): controller.resolve(dispatch, restored)
+        finally: controller.release(dispatch)
+
+    def test_durable_queue_rejects_raw_reference_and_mismatched_voice(self):
+        from videotranslator.recovery.batch import create_batch_recovery_state, save_batch_recovery_state
+        from videotranslator.recovery.tasks import create_task_queue_state, create_translation_task, save_task_queue_state
+        self.install(); selection = self.service.select('qwen_custom', 'vivian')
+        settings = {'voice': 'vivian', 'target_language': 'ru', 'audio': {'voice_mode': 'qwen_custom'}}
+        with self.assertRaises(ValueError):
+            create_batch_recovery_state([], str(self.root), settings, _private_qwen_selection=dict(selection, reference_path=str(self.ref)))
+        with self.assertRaises(ValueError):
+            create_batch_recovery_state([], str(self.root), dict(settings, voice='serena'), _private_qwen_selection=selection)
+        with self.assertRaises(ValueError):
+            create_batch_recovery_state([], str(self.root), dict(settings, audio=dict(settings['audio'], reference_path=str(self.ref))), _private_qwen_selection=selection)
+        batch = create_batch_recovery_state([], str(self.root), settings, _private_qwen_selection=selection)
+        state = create_task_queue_state(); state['tasks'].append(create_translation_task(batch))
+        state['tasks'][0]['batch_state']['private_qwen_selection']['transcript'] = 'private text'
+        path = self.root / 'queue.json'
+        with self.assertRaises(ValueError): save_task_queue_state(state, path)
+        self.assertFalse(path.exists())
+        with self.assertRaises(ValueError): save_batch_recovery_state(state['tasks'][0]['batch_state'], path)
+        self.assertFalse(path.exists())
+
+    def test_existing_worker_publishes_private_job_with_durable_receipt(self):
+        from test_task_queue_pass12 import BatchWorkerPass12Tests
+        from videotranslator.ui.batch_start import UIBatchStartMixin
+        from videotranslator.recovery.batch import create_batch_recovery_state, save_batch_recovery_state
+        from videotranslator.recovery.tasks import create_translation_task, create_task_queue_state, save_task_queue_state
+        from videotranslator.recovery.completion import publication_hook, private_qwen_publication
+        from videotranslator.media.final_video import publish_video_candidate
+        from unittest.mock import Mock
+        from copy import deepcopy
+        self.install(); selection = self.service.select('qwen_custom', 'vivian')
+        source = self.root / 'input.mp4'; source.write_bytes(b'input')
+        out = self.root / 'out'; out.mkdir()
+        settings = {'model': 'small', 'voice': 'vivian', 'target_language': 'ru', 'audio': {'voice_mode': 'qwen_custom'}}
+        batch = create_batch_recovery_state([str(source)], str(out), settings, _private_qwen_selection=selection)
+        task = create_translation_task(batch); task['status'] = 'running'; batch = task['batch_state']
+        state = create_task_queue_state(); state['tasks'].append(task)
+        queue_path = self.root / 'queue.json'; mirror = self.root / 'mirror.json'
+        controller = bridge.PrivateQwenQueueController(self.service)
+        controller.bind(batch)
+        test = self
+        class Harness(UIBatchStartMixin, BatchWorkerPass12Tests.Harness):
+            def __init__(self):
+                super().__init__()
+                self._private_qwen_queue = controller
+                self._task_queue_lock = threading.RLock(); self._task_queue_state = state
+                self._active_task_id = task['task_id']; self._closing = False
+                self._on_task_batch_finished = Mock(); self._on_task_worker_crashed = Mock()
+                self._task_start_failed = Mock(); self._open_batch_logger = Mock(); self._emit_batch_started = Mock()
+            def _save_task_queue_state_from_worker(self, value):
+                task['batch_state'] = deepcopy(value); save_task_queue_state(state, queue_path); return True
+            def _persist_task_queue_safely(self):
+                save_task_queue_state(state, queue_path); return True
+            def _start_batch_worker(self, thread, value):
+                thread.start(); thread.join(10); test.assertFalse(thread.is_alive()); return True
+        h = Harness(); calls = []
+        class Translator:
+            def __init__(self, *_a, **_kw): self.completed_output_path = ''
+            def process(self, _input, output, *_a, **kw):
+                job = kw['_qwen_job']; calls.append(job)
+                test.assertIs(private_qwen_publication.get()[0], job)
+                test.assertIs(private_qwen_publication.get()[1], publication_hook.get())
+                candidate = test.root / 'candidate.mp4'; candidate.write_bytes(b'encoded fixture')
+                publish_video_candidate(str(candidate), output, lambda _: True,
+                    _publication_guard=lambda: job.authorize(h._cancel_event))
+                self.completed_output_path = output
+                return True
+        with patch('videotranslator.ui.batch_start.save_batch_recovery_state', side_effect=lambda state: save_batch_recovery_state(state, mirror)), \
+             patch('videotranslator.ui.batch_worker.save_batch_recovery_state', side_effect=lambda state: save_batch_recovery_state(state, mirror)), \
+             patch('videotranslator.ui.batch_worker.VideoTranslator', Translator):
+            self.assertTrue(h._launch_queued_task(task))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(task['batch_state']['status'], 'completed', str(h.problems))
+        result = task['batch_state']['files'][0]
+        self.assertEqual(result['status'], 'succeeded')
+        self.assertEqual(result['completion_receipt']['kind'], 'encoded')
+        self.assertEqual(Path(result['output_path']).read_bytes(), b'encoded fixture')
+        self.assertIsNone(controller._active)
+        self.assertIsNone(private_qwen_publication.get()); self.assertIsNone(publication_hook.get())
+        self.assertTrue(queue_path.exists()); self.assertTrue(mirror.exists())
+
+    def test_unbound_private_queue_never_launches_worker(self):
+        from test_task_queue_pass11 import InvalidSavedSettingsPass11Tests
+        from videotranslator.recovery.batch import create_batch_recovery_state
+        from videotranslator.recovery.tasks import create_translation_task
+        self.install(); selection = self.service.select('qwen_custom', 'vivian')
+        settings = {'model': 'small', 'voice': 'vivian', 'target_language': 'ru', 'audio': {'voice_mode': 'qwen_custom'}}
+        task = create_translation_task(create_batch_recovery_state([], str(self.root), settings, _private_qwen_selection=selection))
+        h = InvalidSavedSettingsPass11Tests.Harness()
+        with patch('videotranslator.ui.batch_start.messagebox.showerror'), patch('videotranslator.ui.batch_start.threading.Thread') as thread:
+            self.assertFalse(h._launch_queued_task(task)); thread.assert_not_called()

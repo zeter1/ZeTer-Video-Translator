@@ -213,8 +213,12 @@ class ProcessMixin:
                 require_local_pipeline_ready(self.audio_settings.get("voice_mode", "auto"))
             else:
                 from videotranslator.pipeline.qwen_job import _PrivateQwenJob
-                from videotranslator.recovery.completion import publication_hook
-                if (type(_qwen_job) is not _PrivateQwenJob or publication_hook.get() is not None
+                from videotranslator.recovery.completion import publication_hook, private_qwen_publication
+                hook = publication_hook.get()
+                scope = private_qwen_publication.get()
+                queue_authorized = (type(scope) is tuple and len(scope) == 2
+                                    and scope[0] is _qwen_job and scope[1] is hook)
+                if (type(_qwen_job) is not _PrivateQwenJob or (hook is not None and not queue_authorized)
                         or self.target_info.get("code") != "ru" or voice != _qwen_job.request.voice
                         or self.audio_settings.get("voice_mode") != _qwen_job.request.engine):
                     raise RuntimeError("Недопустимый приватный контекст Qwen")

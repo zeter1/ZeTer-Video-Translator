@@ -26,6 +26,7 @@ from videotranslator.recovery.batch import (
     batch_recovery_pending_entries,
     create_batch_recovery_state,
     get_batch_recovery_state_path as _legacy_get_batch_recovery_state_path,
+    private_qwen_selection,
     save_batch_recovery_state,
 )
 
@@ -320,6 +321,12 @@ class UIBatchStartMixin:
             audio_settings = normalize_audio_settings(settings.get("audio") or {})
             if not target_info or not voice or not model:
                 raise ValueError("saved task settings are incomplete")
+            private_selection = private_qwen_selection(batch_state)
+            if private_selection is not None:
+                from videotranslator.tts.qwen_bridge import PrivateQwenQueueController
+                controller = getattr(self, '_private_qwen_queue', None)
+                if type(controller) is not PrivateQwenQueueController:
+                    raise ValueError('Для Qwen повторно выберите голос и предоставьте образец')
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             batch_state["status"] = "start_failed"
             self._problem(
@@ -340,36 +347,58 @@ class UIBatchStartMixin:
             except Exception:
                 pass
             return False
-        resumed = any(
-            str(entry.get("status") or "pending") != "pending" or str(entry.get("output_path") or "")
-            for entry in batch_state.get("files") or []
-        )
-        batch_state["status"] = "running"
-        self._resume_batch_state = batch_state
+        dispatch = None
+        if private_selection is not None:
+            from videotranslator.tts.local_contract import LocalTTSError
+            try:
+                dispatch = controller.take(batch_state, self._cancel_event)
+            except LocalTTSError:
+                batch_state['status'] = 'start_failed'
+                controller.discard(str(task.get('task_id') or ''))
+                self._task_start_failed(batch_state)
+                self._set_busy(False)
+                self._problem('private_qwen_binding_missing', level='warning',
+                              message='Для Qwen повторно выберите голос и предоставьте образец.')
+                return False
         try:
-            save_batch_recovery_state(batch_state)
-        except OSError as exc:
-            self._problem(
-                "batch_recovery_save_failed",
-                level="warning",
-                message="Не удалось сохранить совместимую контрольную точку активной задачи.",
-                exception={"type": type(exc).__name__, "category": classify_exception(exc), "message": compact_exception(exc)},
+            resumed = any(
+                str(entry.get("status") or "pending") != "pending" or str(entry.get("output_path") or "")
+                for entry in batch_state.get("files") or []
             )
-        self._open_batch_logger(batch_state, resumed=resumed)
-        # Keep the task monitor useful across the whole run. The path is diagnostic
-        # metadata only; queue persistence already owns/logs its own failure path.
-        task.setdefault("runtime", {})["log_path"] = str(self.last_log_path or "")
-        if hasattr(self, "_persist_task_queue_safely"):
-            self._persist_task_queue_safely()
-        self._emit_batch_started(batch_state, resumed=resumed)
+            batch_state["status"] = "running"
+            self._resume_batch_state = batch_state
+            try:
+                save_batch_recovery_state(batch_state)
+            except OSError as exc:
+                self._problem(
+                    "batch_recovery_save_failed",
+                    level="warning",
+                    message="Не удалось сохранить совместимую контрольную точку активной задачи.",
+                    exception={"type": type(exc).__name__, "category": classify_exception(exc), "message": compact_exception(exc)},
+                )
+            self._open_batch_logger(batch_state, resumed=resumed)
+            # Keep the task monitor useful across the whole run. The path is diagnostic
+            # metadata only; queue persistence already owns/logs its own failure path.
+            task.setdefault("runtime", {})["log_path"] = str(self.last_log_path or "")
+            if hasattr(self, "_persist_task_queue_safely"):
+                self._persist_task_queue_safely()
+            self._emit_batch_started(batch_state, resumed=resumed)
 
-        thread = threading.Thread(
-            target=self._worker,
-            args=(batch_state, out_folder, voice, model, keep, volume, target_info, review, audio_settings),
-            daemon=True,
-            name=f"video-translation-worker-{str(task.get('task_id') or '')[-12:]}",
-        )
-        return self._start_batch_worker(thread, batch_state)
+            thread = threading.Thread(
+                target=self._worker,
+                args=(batch_state, out_folder, voice, model, keep, volume, target_info, review, audio_settings),
+                **({'kwargs': {'_qwen_dispatch': (controller, dispatch)}} if dispatch is not None else {}),
+                daemon=True,
+                name=f"video-translation-worker-{str(task.get('task_id') or '')[-12:]}",
+            )
+            started = self._start_batch_worker(thread, batch_state)
+        except Exception:
+            if dispatch is not None:
+                controller.release(dispatch)
+            raise
+        if not started and dispatch is not None:
+            controller.release(dispatch)
+        return started
 
     def _start_batch_worker(self, thread, batch_state: dict) -> bool:
         """Activate a prepared worker and restore a usable UI if it cannot start."""

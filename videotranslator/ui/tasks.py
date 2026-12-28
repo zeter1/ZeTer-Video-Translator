@@ -243,6 +243,46 @@ class UITasksMixin:
                 for task in self._task_queue_state.get("tasks") or []
             )
 
+    def _bind_private_qwen_task(self, task_id, *, reference=None, transcript=''):
+        """Internal owner-side adapter; never invoked by persisted JSON/public UI."""
+        from videotranslator.tts.qwen_bridge import PrivateQwenBridge, PrivateQwenQueueController
+        from videotranslator.tts.local_contract import LocalTTSError
+        with self._task_queue_lock:
+            task = find_task(self._task_queue_state, task_id)
+            if not task or task.get('status') in ('running', 'completed'):
+                raise LocalTTSError('MODEL_IDENTITY', 'Задача Qwen недоступна для выбора')
+            batch = deepcopy(task['batch_state'])
+        controller = getattr(self, '_private_qwen_queue', None)
+        if controller is None:
+            controller = PrivateQwenQueueController(PrivateQwenBridge(self.runtime_model_manager))
+            self._private_qwen_queue = controller
+        controller.bind(batch, reference=reference, transcript=transcript)
+
+    def _record_private_cancel_intent(self, task_id):
+        # Maintenance worker may call this without interacting with Tk/WebView2.
+        with self._task_queue_lock:
+            if task_id != str(getattr(self, '_active_task_id', '') or ''):
+                return False
+            task = find_task(self._task_queue_state, task_id)
+            if not task or task.get('status') != 'running':
+                return False
+            task['batch_state']['status'] = 'cancellation_requested'
+            running_batch = getattr(self, '_resume_batch_state', None)
+            if isinstance(running_batch, dict) and running_batch.get('batch_id') == task_id:
+                running_batch['status'] = 'cancellation_requested'
+            task['updated_at'] = _now_iso()
+            task.setdefault('runtime', {})['status_text'] = 'Остановка...'
+            return self._persist_task_queue_safely()
+
+    def _cancel_private_qwen_reference(self, selection, *, confirmed, expected_dispatch):
+        from videotranslator.tts.qwen_bridge import PrivateQwenQueueController
+        from videotranslator.tts.local_contract import LocalTTSError
+        controller = getattr(self, '_private_qwen_queue', None)
+        if type(controller) is not PrivateQwenQueueController:
+            raise LocalTTSError('REFERENCE_REQUIRED', 'Нет активного задания Qwen Base')
+        return controller.cancel_and_revoke(selection, confirmed=confirmed, expected_dispatch=expected_dispatch,
+                                            record_cancel=self._record_private_cancel_intent)
+
     def _request_active_task_cancel(self) -> None:
         """Durably record user cancellation intent before the worker finishes cleanup."""
         task_id = str(getattr(self, "_active_task_id", "") or "")
@@ -684,6 +724,9 @@ class UITasksMixin:
             self._refresh_tasks_view(select_task_id=task_id)
             self._show_queue_save_error("удаление задачи")
             return
+        controller = getattr(self, '_private_qwen_queue', None)
+        if controller is not None:
+            controller.discard(task_id)
         self._refresh_tasks_view()
 
     def _clear_finished_tasks(self, only_completed=False):
@@ -691,6 +734,8 @@ class UITasksMixin:
         with self._task_queue_lock:
             previous_state = deepcopy(self._task_queue_state)
             previous_dirty = bool(getattr(self, "_task_queue_dirty", False))
+            removed_ids = [str(task.get('task_id') or '') for task in self._task_queue_state.get('tasks') or []
+                           if str(task.get('status') or '') in statuses]
             self._task_queue_state["tasks"] = [
                 task for task in self._task_queue_state.get("tasks") or []
                 if str(task.get("status") or "") not in statuses
@@ -703,6 +748,10 @@ class UITasksMixin:
             self._refresh_tasks_view()
             self._show_queue_save_error("очистка завершённых задач")
             return
+        controller = getattr(self, '_private_qwen_queue', None)
+        if controller is not None:
+            for task_id in removed_ids:
+                controller.discard(task_id)
         self._refresh_tasks_view()
 
     def _refresh_tasks_view(self, select_task_id: str = ""):
