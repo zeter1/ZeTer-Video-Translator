@@ -1,6 +1,7 @@
 import threading
 import tempfile
 import sqlite3
+from contextlib import closing
 import os
 import subprocess
 import sys
@@ -404,7 +405,7 @@ class DurableDispatchTests(unittest.TestCase):
 
     def test_corrupt_saved_result_blocks_resume_before_dispatch(self):
         self.build().run((self.s,))
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE result_checkpoints SET text='corrupted'")
         second = self.build()
         with self.assertRaisesRegex(ValueError, 'integrity mismatch'):

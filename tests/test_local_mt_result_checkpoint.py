@@ -1,3 +1,4 @@
+from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 import sqlite3
@@ -10,7 +11,7 @@ from tools.local_mt_attempt_ledger import AttemptLedger, ReservationDenied
 
 
 @dataclass(frozen=True)
-class Source:
+class ResultCheckpointSource:
     id: str = 's'
     source: str = 'source X'
     start_ms: int = 0
@@ -30,7 +31,7 @@ class ResultCheckpointTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / 'ledger.sqlite'
-        self.s = Source()
+        self.s = ResultCheckpointSource()
         self.ledger = open_ledger(self.path)
         self.ledger.bind(self.s)
 
@@ -70,7 +71,7 @@ class ResultCheckpointTests(unittest.TestCase):
 
     def test_corrupt_checkpoint_fails_closed(self):
         self.ledger.save_checkpoint(self.s, 'MANUAL', 'manual X', None, ())
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE result_checkpoints SET text='corrupted'")
         with self.assertRaises(ValueError):
             open_ledger(self.path).read_checkpoint(self.s)
@@ -79,7 +80,7 @@ class ResultCheckpointTests(unittest.TestCase):
         root = str(Path(__file__).resolve().parents[1])
         script = ('import os,sys,runpy; m=runpy.run_path("tests/test_local_mt_result_checkpoint.py"); '
                   'l=m["open_ledger"](sys.argv[1]); '
-                  'l.save_checkpoint(m["Source"](),"MANUAL","manual X",None,()); os._exit(7)')
+                  'l.save_checkpoint(m["ResultCheckpointSource"](),"MANUAL","manual X",None,()); os._exit(7)')
         run = subprocess.run([sys.executable, '-c', script, str(self.path)], cwd=root, capture_output=True)
         self.assertEqual(run.returncode, 7, run.stderr.decode(errors='replace'))
         self.assertEqual(open_ledger(self.path).read_checkpoint(self.s).text, 'manual X')
@@ -106,7 +107,7 @@ class ResultCheckpointTests(unittest.TestCase):
     def test_receipt_corruption_is_detected(self):
         receipt = self.ledger.reserve(self.s, 'local', 'local', 0, 'old')
         self.ledger.save_checkpoint(self.s, 'DRAFT', 'draft X', receipt, ())
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('UPDATE attempts SET generation=123')
         with self.assertRaisesRegex(ValueError, 'integrity mismatch'):
             open_ledger(self.path).read_checkpoint(self.s)
