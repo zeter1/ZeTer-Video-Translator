@@ -55,10 +55,10 @@ class PrivateQwenUIAdapter:
         # result or model-license receipt is fabricated for an incomplete install.
         with self.service.manager._exclusive_model_operation():
             progress('Qwen: проверка и установка исходников worker…')
-            self.service.install_source(source_archive, cancelled=stop.is_set)
+            self.service.install_source(source_archive, cancelled=stop.is_set, repair=True)
             self._check_stop(stop)
             progress('Qwen: проверка и установка runtime…')
-            self.service.install_runtime(runtime_archive, cancelled=stop.is_set)
+            self.service.install_runtime(runtime_archive, cancelled=stop.is_set, repair=True)
             self._check_stop(stop)
             progress('Qwen: установка модели…')
             previous_percent = -1

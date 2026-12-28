@@ -305,7 +305,7 @@ def _private_runtime_target(manager, pin, *, create=False):
     return path / ('runtime-' + pin.tree_sha256)
 
 
-def _install_private_qwen_runtime(manager, archive, pin, self_test, *, cancelled=lambda: False):
+def _install_private_qwen_runtime(manager, archive, pin, self_test, *, cancelled=lambda: False, repair=False):
     """Explicit private archive installation; pins and self-test are trusted code inputs."""
     from videotranslator.models.runtime_archive import _install_verified_archive
     from videotranslator.tts.local_clone import _cancel
@@ -318,7 +318,7 @@ def _install_private_qwen_runtime(manager, archive, pin, self_test, *, cancelled
                 if not (stage / 'python.exe').is_file():
                     raise ValueError('Missing Python interpreter')
                 self_test(stage)
-            installed = _install_verified_archive(archive, target, pin, probe, cancelled=cancelled)
+            installed = _install_verified_archive(archive, target, pin, probe, cancelled=cancelled, repair=repair)
             if not (installed / 'python.exe').is_file():
                 raise ValueError('Missing Python interpreter')
             return installed

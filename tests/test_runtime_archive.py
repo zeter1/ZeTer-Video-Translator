@@ -42,6 +42,83 @@ class RuntimeArchiveTests(unittest.TestCase):
             self.install()
         self.assertEqual((self.target / 'python.exe').read_bytes(), b'corrupt')
 
+    def test_explicit_repair_stages_and_verifies_before_replacing_corruption(self):
+        self.install()
+        broken = self.target / 'python.exe'
+        broken.write_bytes(b'corrupt')
+        def probe(stage):
+            self.assertEqual(broken.read_bytes(), b'corrupt')
+            self.assertEqual(runtime_tree_digest(stage), self.pin.tree_sha256)
+        self.install(probe, repair=True)
+        self.assertEqual(runtime_tree_digest(self.target), self.pin.tree_sha256)
+        self.assertFalse(list(self.root.glob('.runtime-repair-*')))
+
+    def test_failed_or_cancelled_repair_preserves_existing_directory(self):
+        self.install()
+        broken = self.target / 'python.exe'
+        broken.write_bytes(b'corrupt')
+        def fail(stage):
+            raise ValueError('failed self-test')
+        with self.assertRaises(ValueError):
+            self.install(fail, repair=True)
+        self.assertEqual(broken.read_bytes(), b'corrupt')
+        stop = False
+        def cancel(stage):
+            nonlocal stop
+            stop = True
+        with self.assertRaises(InterruptedError):
+            self.install(cancel, repair=True, cancelled=lambda: stop)
+        self.assertEqual(broken.read_bytes(), b'corrupt')
+        self.archive.write_bytes(b'wrong archive')
+        with self.assertRaises(ValueError):
+            self.install(repair=True)
+        self.assertEqual(broken.read_bytes(), b'corrupt')
+
+    def test_repair_rollback_on_publish_failure(self):
+        from unittest.mock import patch
+        self.install()
+        broken = self.target / 'python.exe'
+        broken.write_bytes(b'corrupt')
+        original = Path.rename
+        def rename(path, destination):
+            if path.name == 'runtime' and path.parent.name.startswith('.runtime-install-'):
+                raise OSError('fixture publication failure')
+            return original(path, destination)
+        with patch.object(Path, 'rename', rename):
+            with self.assertRaises(OSError):
+                self.install(repair=True)
+        self.assertEqual(broken.read_bytes(), b'corrupt')
+        self.assertFalse(list(self.root.glob('.runtime-repair-*')))
+
+    def test_interrupted_rollback_keeps_backup_and_allows_fresh_verified_install(self):
+        from unittest.mock import patch
+        self.install()
+        (self.target / 'python.exe').write_bytes(b'corrupt')
+        original = Path.rename
+        def rename(path, destination):
+            if path.name in ('runtime', 'previous'):
+                raise OSError('fixture rename failure')
+            return original(path, destination)
+        with patch.object(Path, 'rename', rename):
+            with self.assertRaises(OSError):
+                self.install(repair=True)
+        self.assertFalse(self.target.exists())
+        backups = list(self.root.glob('.runtime-repair-*/previous/python.exe'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), b'corrupt')
+        self.install(repair=True)
+        self.assertEqual(runtime_tree_digest(self.target), self.pin.tree_sha256)
+        self.assertEqual(backups[0].read_bytes(), b'corrupt')
+
+    def test_repair_refuses_unsafe_existing_tree(self):
+        self.install()
+        import shutil
+        shutil.rmtree(self.target)
+        self.target.write_bytes(b'not a directory')
+        with self.assertRaises(ValueError):
+            self.install(repair=True)
+        self.assertTrue(self.target.exists())
+
     def test_selftest_failure_or_mutation_never_publishes(self):
         def fail(stage):
             raise RuntimeError('fixture failure')

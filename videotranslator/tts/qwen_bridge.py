@@ -136,15 +136,15 @@ class PrivateQwenBridge:
             packages._guard(root, stat.S_ISDIR)
         return root / ('source-' + _SOURCE_PIN.tree_sha256)
 
-    def install_source(self, archive, *, cancelled=lambda: False):
+    def install_source(self, archive, *, cancelled=lambda: False, repair=False):
         with self.manager._exclusive_model_operation():
             return _install_verified_archive(archive, self._source(create=True), _SOURCE_PIN,
-                                             lambda stage: None, cancelled=cancelled)
+                                             lambda stage: None, cancelled=cancelled, repair=repair)
 
-    def install_runtime(self, archive, *, cancelled=lambda: False):
+    def install_runtime(self, archive, *, cancelled=lambda: False, repair=False):
         return _install_private_qwen_runtime(self.manager, archive, _RUNTIME_PIN,
                                              lambda stage: _runtime_probe(stage, cancelled=cancelled),
-                                             cancelled=cancelled)
+                                             cancelled=cancelled, repair=repair)
 
     def install_model(self, engine, *, confirmed, source_dir=None, cancelled=lambda: False, progress_cb=None):
         item, _ = _model(engine)

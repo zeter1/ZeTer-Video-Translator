@@ -40,6 +40,22 @@ class QwenUIAdapterTests(unittest.TestCase):
         reopened.controller.resolve(dispatch, batch)
         reopened.controller.release(dispatch)
 
+    def test_explicit_install_repairs_runtime_without_opening_public_gate(self):
+        from videotranslator.tts.qwen_bridge import _RUNTIME_PIN
+        from videotranslator.tts.qwen_runtime import _private_runtime_target
+        self.install()
+        runtime = _private_runtime_target(self.manager, _RUNTIME_PIN)
+        (runtime / 'python.exe').write_bytes(b'corrupt')
+        (self.service._source() / 'videotranslator/tts/qwen_runtime.py').write_bytes(b'corrupt')
+        adapter = PrivateQwenUIAdapter(self.service)
+        self.assertEqual(self.service.status('qwen_custom')['runtime'], 'invalid')
+        args = (self.root/'runtime.zip', self.root/'source.zip', self.model)
+        state = adapter.install('qwen_custom', *args, confirmed=True, stop=threading.Event(), progress=lambda _: None)
+        self.assertEqual(state['runtime'], 'verified')
+        self.assertEqual(state['source'], 'verified')
+        self.assertFalse(state['ready'])
+        adapter.select_custom('vivian', threading.Event())
+
     def test_base_consent_cancel_and_exact_rebind(self):
         self.install('qwen_base')
         adapter = PrivateQwenUIAdapter(self.service)

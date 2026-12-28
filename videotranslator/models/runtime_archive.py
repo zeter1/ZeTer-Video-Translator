@@ -5,6 +5,7 @@ No runtime is approved for production distribution yet.
 """
 from dataclasses import dataclass
 import hashlib
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -82,21 +83,25 @@ def runtime_tree_digest(root, cancelled=lambda: False):
     return h.hexdigest()
 
 
-def _install_verified_archive(archive, target, pin, self_test, *, cancelled=lambda: False):
+def _install_verified_archive(archive, target, pin, self_test, *, cancelled=lambda: False, repair=False):
     """Actual install transaction; pin/self-test are trusted internal inputs only.
 
-    Never removes an existing installation. A distinct versioned target is used
-    for updates; a corrupt existing target must be handled explicitly by the store.
+    Healthy installations are reused. Only an explicit repair can replace a
+    corrupt, safely traversable tree, after staging and probing the pinned archive.
+    The caller holds the store lock, including during both publication renames.
     """
     if not all(_SHA.fullmatch(x) for x in (pin.archive_sha256, pin.tree_sha256)):
         raise ValueError('Invalid runtime pin')
     archive, target = Path(archive), Path(target)
     _guard(target.parent, stat.S_ISDIR)
     _cancel(cancelled)
-    if target.exists() or target.is_symlink():
-        if runtime_tree_digest(target, cancelled) != pin.tree_sha256:
+    replacing = target.exists() or target.is_symlink()
+    if replacing:
+        # Unsafe/unreadable paths still fail closed, even during explicit repair.
+        if runtime_tree_digest(target, cancelled) == pin.tree_sha256:
+            return target
+        if repair is not True:
             raise ValueError('Existing runtime integrity mismatch')
-        return target
     _guard(archive, stat.S_ISREG)
     with archive.open('rb') as stream:
         if _digest(stream, cancelled) != pin.archive_sha256:
@@ -133,9 +138,33 @@ def _install_verified_archive(archive, target, pin, self_test, *, cancelled=lamb
                 if runtime_tree_digest(stage, cancelled) != pin.tree_sha256:
                     raise ValueError('Runtime self-test changed pinned tree')
                 _cancel(cancelled)
-                if target.exists() or target.is_symlink():
-                    raise FileExistsError(target)
-                stage.rename(target)
+                if replacing:
+                    _guard(target, stat.S_ISDIR)
+                    # Backup is outside the auto-cleaned staging directory. If
+                    # rollback itself fails or the process crashes, it survives.
+                    backup_dir = Path(tempfile.mkdtemp(prefix='.runtime-repair-', dir=target.parent))
+                    backup = backup_dir / 'previous'
+                    try:
+                        target.rename(backup)
+                        try:
+                            stage.rename(target)
+                        except BaseException:
+                            if not target.exists() and not target.is_symlink():
+                                backup.rename(target)
+                            raise
+                    finally:
+                        if not backup.exists() and not backup.is_symlink():
+                            backup_dir.rmdir()
+                    # The verified tree has been published. Cleanup failure must
+                    # not claim rollback; retain inaccessible-to-worker backup.
+                    try:
+                        shutil.rmtree(backup_dir)
+                    except OSError:
+                        logging.getLogger(__name__).warning('Runtime repaired; old backup could not be removed')
+                else:
+                    if target.exists() or target.is_symlink():
+                        raise FileExistsError(target)
+                    stage.rename(target)
     return target
 
 

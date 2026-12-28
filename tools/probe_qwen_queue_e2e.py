@@ -220,6 +220,15 @@ def exercise_adapter(adapter, engine, runtime, source, model, evidence, *, refer
     state = install()
     if state['ready'] or not progress or state['model_files'] != 'verified':
         raise RuntimeError('private UI install did not verify')
+    runtime_repair = 'not_run'
+    if engine == 'qwen_custom':
+        from videotranslator.tts.qwen_bridge import _RUNTIME_PIN
+        from videotranslator.tts.qwen_runtime import _private_runtime_target
+        runtime_root = _private_runtime_target(adapter.service.manager, _RUNTIME_PIN)
+        # Only mutate a small config in the disposable, previously verified tree.
+        (runtime_root / 'python313._pth').write_bytes(b'CI corruption fixture')
+        if adapter.service.status(engine)['runtime'] != 'invalid':
+            raise RuntimeError('runtime damage not detected')
     item, records = _item(engine, _VERSIONS[engine])
     target, _, _ = _paths(adapter.service.manager, item, records)
     # Damage a small installed file only in the disposable test store.
@@ -227,8 +236,13 @@ def exercise_adapter(adapter, engine, runtime, source, model, evidence, *, refer
     (target / record.name).write_bytes(b'CI corruption fixture')
     if adapter.service.status(engine)['model_files'] != 'invalid':
         raise RuntimeError('damage not detected')
-    if install()['model_files'] != 'verified':
+    repaired = install()
+    if repaired['model_files'] != 'verified':
         raise RuntimeError('private UI repair failed')
+    if engine == 'qwen_custom':
+        if repaired['runtime'] != 'verified':
+            raise RuntimeError('private runtime repair failed')
+        runtime_repair = 'pass'
     if reference is None:
         adapter.select_custom('vivian', stop)
     else:
@@ -243,6 +257,7 @@ def exercise_adapter(adapter, engine, runtime, source, model, evidence, *, refer
         destination = evidence / (engine + '-adapter-preview.wav')
         shutil.copyfile(wav, destination)
     return {'private_adapter_install_repair_select_preview': 'pass',
+            'private_runtime_repair': runtime_repair,
             'preview_sha256': digest(destination), 'preview_rate': rate, 'preview_frames': frames}
 
 
