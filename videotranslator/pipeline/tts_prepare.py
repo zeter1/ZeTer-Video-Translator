@@ -268,33 +268,64 @@ class TTSPrepareMixin:
         remaining_tempo_cap = max(1.0, self.speech_speed_limit / effective_speed)
         speed_needed_now = current_dur / target_slot if target_slot > 0 else 1.0
 
-        if speed_needed_now > 1.025 and remaining_tempo_cap > 1.025:
-            self._check_cancel()
-            tempo = min(speed_needed_now, remaining_tempo_cap, MAX_NATURAL_TEMPO)
-            if tempo > 1.025:
-                stretched = os.path.join(self.temp_dir, f"seg_{index:05d}_tempo.wav")
-                ok, method = time_stretch_audio(
-                    self.ffmpeg, current_path, stretched, tempo, log=segment_log, cancel_event=self.cancel
-                )
-                if ok:
-                    stretched_dur = get_audio_duration(self.ffprobe, stretched, segment_log)
-                    if (math.isfinite(stretched_dur) and 0 < stretched_dur < current_dur
-                            and base_dur / stretched_dur > self.speech_speed_limit):
-                        # One measured correction. Do not chain two stretch operations.
-                        tempo *= stretched_dur * self.speech_speed_limit / base_dur * 0.99
-                        if tempo > 1.025:
-                            self._check_cancel()
-                            ok, method = time_stretch_audio(
-                                self.ffmpeg, current_path, stretched, tempo, log=segment_log, cancel_event=self.cancel)
-                            stretched_dur = get_audio_duration(self.ffprobe, stretched, segment_log) if ok else 0
-                    if (math.isfinite(stretched_dur) and 0 < stretched_dur < current_dur
-                            and base_dur / stretched_dur <= self.speech_speed_limit):
-                        current_path = stretched
-                        current_dur = stretched_dur
-                        stats["tempo"] = tempo
-                        stats["tempo_method"] = method
-                    else:
-                        segment_log("⚠️ Длительность ускоренной фразы не подтверждена; сохранена исходная озвучка.")
+        # Private Qwen tempo output is staged, never overwritten before the
+        # current model/reference/receipt is verified again. Legacy routes keep
+        # their existing paths and behavior.
+        from contextlib import ExitStack
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        tempo_destination = os.path.join(self.temp_dir, f"seg_{index:05d}_tempo.wav")
+        with ExitStack() as stack:
+            private_scratch = (Path(stack.enter_context(TemporaryDirectory(
+                prefix=".qwen-tempo-", dir=self.temp_dir))) if _qwen_candidate is not None else None)
+            if speed_needed_now > 1.025 and remaining_tempo_cap > 1.025:
+                self._check_cancel()
+                tempo = min(speed_needed_now, remaining_tempo_cap, MAX_NATURAL_TEMPO)
+                if tempo > 1.025:
+                    stretched = str(private_scratch / "tempo.wav") if private_scratch is not None else tempo_destination
+                    ok, method = time_stretch_audio(
+                        self.ffmpeg, current_path, stretched, tempo, log=segment_log, cancel_event=self.cancel
+                    )
+                    if ok:
+                        stretched_dur = get_audio_duration(self.ffprobe, stretched, segment_log)
+                        if (math.isfinite(stretched_dur) and 0 < stretched_dur < current_dur
+                                and base_dur / stretched_dur > self.speech_speed_limit):
+                            # One measured correction. Do not chain two stretch operations.
+                            tempo *= stretched_dur * self.speech_speed_limit / base_dur * 0.99
+                            if tempo > 1.025:
+                                self._check_cancel()
+                                ok, method = time_stretch_audio(
+                                    self.ffmpeg, current_path, stretched, tempo, log=segment_log, cancel_event=self.cancel)
+                                stretched_dur = get_audio_duration(self.ffprobe, stretched, segment_log) if ok else 0
+                        if (math.isfinite(stretched_dur) and 0 < stretched_dur < current_dur
+                                and base_dur / stretched_dur <= self.speech_speed_limit):
+                            current_path = stretched
+                            current_dur = stretched_dur
+                            stats["tempo"] = tempo
+                            stats["tempo_method"] = method
+                        else:
+                            segment_log("⚠️ Длительность ускоренной фразы не подтверждена; сохранена исходная озвучка.")
+
+            if private_scratch is not None:
+                from videotranslator.core.cancel import CancelledError
+                from videotranslator.tts.local_contract import LocalTTSError
+                from videotranslator.tts.qwen_runtime import _verify_qwen_cache_trust
+                context = _qwen_candidate
+                manager = context["manager"]
+                try:
+                    with manager._exclusive_model_operation():
+                        _verify_qwen_cache_trust(context["request"], manager, context["reference_path"],
+                                                 context["runtime_root"], context["runtime_pin"],
+                                                 private_scratch, self.cancel.is_set)
+                        if self.cancel.is_set():
+                            raise CancelledError()
+                        if current_path == str(private_scratch / "tempo.wav"):
+                            os.replace(current_path, tempo_destination)
+                            current_path = tempo_destination
+                except LocalTTSError as exc:
+                    if exc.code == "CANCELLED":
+                        raise CancelledError() from None
+                    raise
 
         stats["total_speed"] = max(1.0, base_dur / current_dur) if current_dur > 0 else 1.0
         stats["source_provider"] = current_provider

@@ -214,3 +214,48 @@ class QwenCacheTests(unittest.TestCase):
         self.assertEqual(stats['source_provider'], 'qwen_custom')
         p._set_final_tts_provider.assert_called_once_with(1, 'qwen_custom')
         p.generate_tts.assert_not_called()
+
+    def test_private_post_tempo_publication_rechecks_trust_and_preserves_output(self):
+        p = TTSPrepareMixin()
+        p._voice_mode = 'qwen_custom'; p.target_info = {'code': 'ru'}
+        p.temp_dir = str(self.root); p.tts_cache = self.cache; p.cancel = self.stop
+        p.ffmpeg = 'ffmpeg'; p.ffprobe = 'ffprobe'; p.audio_settings = {}; p.generate_tts = Mock()
+        p.speech_speed_limit = 1.5; p._increment_tts_stat = Mock(); p._tts_segment_log = Mock()
+        p._check_cancel = Mock(); p._set_final_tts_provider = Mock()
+        destination = self.root / 'seg_00001_tempo.wav'
+        receipt = self.receipt.read_bytes()
+        def polish(ffmpeg, raw, output, *args, **kwargs):
+            Path(output).write_bytes(Path(raw).read_bytes()); return True
+        def stretch(ffmpeg, raw, output, tempo, **kwargs):
+            with wave.open(str(output), 'wb') as stream:
+                stream.setparams((1, 2, 24000, 0, 'NONE', ''))
+                stream.writeframes(b'\x11\x01'*18000)
+            if action == 'revoke':
+                self.receipt.unlink()
+            elif action == 'cancel':
+                self.stop.set()
+            return True, 'test'
+        for action in ('revoke', 'cancel', 'success'):
+            with self.subTest(action=action):
+                self.receipt.write_bytes(receipt); self.stop.clear()
+                destination.write_bytes(b'previous output')
+                p._set_final_tts_provider.reset_mock()
+                with (patch('videotranslator.pipeline.tts_prepare.polish_tts_audio', side_effect=polish),
+                      patch('videotranslator.pipeline.tts_prepare.time_stretch_audio', side_effect=stretch)):
+                    if action == 'success':
+                        result, duration, stats = p._prepare_tts_segment('Привет', 'vivian', 1, .7, .8,
+                                                                         _qwen_candidate=self.context)
+                        self.assertEqual(result, str(destination))
+                        self.assertAlmostEqual(duration, .75)
+                        self.assertEqual(stats['tempo_method'], 'test')
+                        p._set_final_tts_provider.assert_called_once_with(1, 'qwen_custom')
+                    else:
+                        with self.assertRaises(LocalTTSError if action == 'revoke' else CancelledError) as exc:
+                            p._prepare_tts_segment('Привет', 'vivian', 1, .7, .8, _qwen_candidate=self.context)
+                        if action == 'revoke':
+                            self.assertEqual(exc.exception.code, 'LICENSE_REQUIRED')
+                        self.assertEqual(destination.read_bytes(), b'previous output')
+                        p._set_final_tts_provider.assert_not_called()
+                self.assertFalse(list(self.root.glob('.qwen-tempo-*')))
+        self.synth.assert_called_once()
+        p.generate_tts.assert_not_called()
