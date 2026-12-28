@@ -9,18 +9,19 @@ import stat
 import urllib.request
 from urllib.parse import urlsplit
 
-from videotranslator.models.local_manifest import get_local_manifest, verify_model_file
+from videotranslator.models.local_manifest import QWEN_MANIFESTS, get_local_manifest, verify_model_file
 from videotranslator.tts.local_contract import LocalTTSError
 
 _VERSIONS = {'silero': 'v5_6_ru', 'xtts': 'v2.0.2',
              'f5': '4b9fcb51e68b0b7e96dbc8c9df3d80b4a835b914'}
+_VERSIONS.update({manifest.engine: manifest.version for manifest in QWEN_MANIFESTS})
 _CONSENT_FILE = '.license-consent.json'
 _CONSENT_LIMIT = 8192
 
 
 def _license_terms(item):
-    if item['engine'] == 'silero':
-        manifest = get_local_manifest('silero', item['source_revision'])
+    if item['engine'] in ('silero', 'qwen_custom', 'qwen_base'):
+        manifest = get_local_manifest(item['engine'], item['source_revision'])
         return [[manifest.license_id, manifest.license_url]]
     if item['engine'] == 'xtts':
         return [['CPML-1.0.0', 'https://huggingface.co/coqui/XTTS-v2/blob/6b5c4844e7dcd49d8c160fcd3c9a6e87de213fbe/LICENSE.txt']]
@@ -62,7 +63,7 @@ def _write_consent(staging, item):
 
 
 def package_records(engine, version):
-    if engine == 'silero':
+    if engine in ('silero', 'qwen_custom', 'qwen_base'):
         return get_local_manifest(engine, version).files
     from videotranslator.tts.local_clone import trusted_clone_files
     return trusted_clone_files(engine, version)[1]
@@ -91,7 +92,8 @@ def describe_local_candidates():
         'f5': ('F5-TTS Russian — голос по образцу', 'Локальное клонирование'),
     }
     rows = []
-    for engine, version in _VERSIONS.items():
+    for engine in names:  # Commercial packages remain private until T5.
+        version = _VERSIONS[engine]
         item, records = _item(engine, version)
         terms = _license_terms(item)
         size = sum(record.size_bytes for record in records)
