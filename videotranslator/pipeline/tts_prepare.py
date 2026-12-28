@@ -157,7 +157,7 @@ class TTSPrepareMixin:
         from pathlib import Path
         from videotranslator.core.cancel import CancelledError
         from videotranslator.tts.local_contract import LocalTTSError
-        from videotranslator.tts.qwen_runtime import synthesize_qwen_cached, _verify_qwen_cache_trust
+        from videotranslator.tts.qwen_runtime import synthesize_qwen_cached, _verify_qwen_cache_trust, _verify_qwen_source
         from videotranslator.tts.reference_rights import _check_reference_grant
 
         request = context["request"]
@@ -189,6 +189,7 @@ class TTSPrepareMixin:
             manager = context["manager"]
             try:
                 with manager._exclusive_model_operation():
+                    _verify_qwen_source(context["source_root"], context.get("source_tree_sha256"), self.cancel.is_set)
                     _verify_qwen_cache_trust(request, manager, context["reference_path"],
                                              context["runtime_root"], context["runtime_pin"],
                                              Path(folder), self.cancel.is_set)
@@ -311,12 +312,13 @@ class TTSPrepareMixin:
             if private_scratch is not None:
                 from videotranslator.core.cancel import CancelledError
                 from videotranslator.tts.local_contract import LocalTTSError
-                from videotranslator.tts.qwen_runtime import _verify_qwen_cache_trust
+                from videotranslator.tts.qwen_runtime import _verify_qwen_cache_trust, _verify_qwen_source
                 from videotranslator.tts.reference_rights import _check_reference_grant
                 context = _qwen_candidate
                 manager = context["manager"]
                 try:
                     with manager._exclusive_model_operation():
+                        _verify_qwen_source(context["source_root"], context.get("source_tree_sha256"), self.cancel.is_set)
                         _verify_qwen_cache_trust(context["request"], manager, context["reference_path"],
                                                  context["runtime_root"], context["runtime_pin"],
                                                  private_scratch, self.cancel.is_set)

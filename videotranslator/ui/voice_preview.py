@@ -28,12 +28,12 @@ _playing = threading.Lock()
 def render_sample(directory, text, engine, voice, settings, speed, stop, *, _qwen_candidate=None):
     """Publish a persisted-reference preview only while its current grant is valid."""
     grant = _qwen_candidate.get("reference_grant") if _qwen_candidate is not None else None
-    if grant is None:
+    if grant is None and not (_qwen_candidate or {}).get("source_tree_sha256"):
         return _render_sample(directory, text, engine, voice, settings, speed, stop,
                               _qwen_candidate=_qwen_candidate)
     from videotranslator.tts.local_contract import LocalTTSError
     from videotranslator.tts.reference_rights import _check_reference_grant
-    from videotranslator.tts.qwen_runtime import _verify_qwen_cache_trust
+    from videotranslator.tts.qwen_runtime import _verify_qwen_cache_trust, _verify_qwen_source
     context = _qwen_candidate
     manager, request = context["manager"], context["request"]
     try:
@@ -42,6 +42,7 @@ def render_sample(directory, text, engine, voice, settings, speed, stop, *, _qwe
             candidate = _render_sample(folder, text, engine, voice, settings, speed, stop,
                                        _qwen_candidate=context)
             with manager._exclusive_model_operation():
+                _verify_qwen_source(context["source_root"], context.get("source_tree_sha256"), stop.is_set)
                 _verify_qwen_cache_trust(request, manager, context["reference_path"],
                                          context["runtime_root"], context["runtime_pin"],
                                          Path(folder), stop.is_set)
@@ -114,6 +115,7 @@ def _render_sample(directory, text, engine, voice, settings, speed, stop, *, _qw
                                      runtime_pin=_qwen_candidate["runtime_pin"],
                                      source_root=_qwen_candidate["source_root"],
                                      timeout=600, cancelled=stop.is_set,
+                                     **({"source_tree_sha256": _qwen_candidate["source_tree_sha256"]} if _qwen_candidate.get("source_tree_sha256") else {}),
                                      **({"reference_grant": _qwen_candidate["reference_grant"]}
                                         if _qwen_candidate.get("reference_grant") is not None else {}))
         except LocalTTSError as exc:

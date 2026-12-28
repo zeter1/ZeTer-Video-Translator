@@ -9,7 +9,7 @@ from videotranslator.core.cancel import CancelledError
 from videotranslator.tts.local_contract import LocalTTSError, LocalTTSRequest
 from videotranslator.tts.reference_rights import ReferenceRightsStore, _ReferenceGrant, _check_reference_grant
 from videotranslator.tts.qwen_runtime import (
-    _private_runtime_target, _validate_qwen_request, _verify_qwen_cache_trust,
+    _private_runtime_target, _validate_qwen_request, _verify_qwen_cache_trust, _verify_qwen_source,
 )
 
 
@@ -22,6 +22,7 @@ class _PrivateQwenJob:
     source_root: Path
     source_revision: str
     reference_rights_current: object = None
+    source_tree_sha256: str | None = None
 
     def __post_init__(self):
         _validate_qwen_request(self.request, self.reference_path)
@@ -37,10 +38,10 @@ class _PrivateQwenJob:
 
     @classmethod
     def from_reference_grant(cls, manager, request, reference_path, runtime_pin,
-                             source_root, source_revision, *, expected_generation):
+                             source_root, source_revision, *, expected_generation, source_tree_sha256=None):
         grant = ReferenceRightsStore(manager).resolve(request, expected_generation)
         return cls(manager, request, reference_path, runtime_pin, source_root,
-                   source_revision, reference_rights_current=grant)
+                   source_revision, reference_rights_current=grant, source_tree_sha256=source_tree_sha256)
 
     def _check_rights(self):
         if type(self.reference_rights_current) is _ReferenceGrant:
@@ -60,12 +61,16 @@ class _PrivateQwenJob:
                 'runtime_archive': self.runtime_pin.archive_sha256,
                 'runtime_tree': self.runtime_pin.tree_sha256,
                 'segments': segments}
+        if self.source_tree_sha256 is not None:
+            identity['source_tree'] = self.source_tree_sha256
         if type(self.reference_rights_current) is _ReferenceGrant:
             identity['reference_grant_generation'] = self.reference_rights_current.generation
         return identity
 
     def segment_context(self, index, text, identity):
         self._check_rights()
+        if self.source_tree_sha256 is not None and identity.get('source_tree') != self.source_tree_sha256:
+            raise LocalTTSError('MODEL_INTEGRITY', 'Исходный код worker изменён')
         request = replace(self.request, text=text)
         _validate_qwen_request(request, self.reference_path)
         if (type(self.reference_rights_current) is _ReferenceGrant and
@@ -77,6 +82,8 @@ class _PrivateQwenJob:
                     runtime_root=_private_runtime_target(self.manager, self.runtime_pin),
                     runtime_pin=self.runtime_pin, source_root=self.source_root,
                     source_revision=self.source_revision)
+        if self.source_tree_sha256 is not None:
+            context["source_tree_sha256"] = self.source_tree_sha256
         if type(self.reference_rights_current) is _ReferenceGrant:
             context["reference_grant"] = self.reference_rights_current
         return context
@@ -89,6 +96,7 @@ class _PrivateQwenJob:
                 self._check_rights()
                 if cancel.is_set():
                     raise CancelledError()
+                _verify_qwen_source(self.source_root, self.source_tree_sha256, cancel.is_set)
                 runtime = _private_runtime_target(self.manager, self.runtime_pin)
                 with tempfile.TemporaryDirectory(prefix='.qwen-job-') as scratch:
                     _verify_qwen_cache_trust(self.request, self.manager, self.reference_path,

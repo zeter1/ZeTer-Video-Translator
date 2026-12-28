@@ -1,0 +1,207 @@
+"""Shared, private Qwen selection/install/preview/job bridge.
+
+Candidate pins are evidence identities, not release approval. Queue snapshots
+cannot supply executable paths, model identities or grant consent. No public UI
+or queue dispatch is enabled before real-engine and redistribution gates.
+"""
+import hashlib
+import os
+from pathlib import Path
+import stat
+import re
+import subprocess
+import tempfile
+
+from videotranslator.models import local_packages as packages
+from videotranslator.models.local_manifest import QWEN_MANIFESTS
+from videotranslator.models.runtime_archive import RuntimeArchivePin, _install_verified_archive, runtime_tree_digest
+from videotranslator.pipeline.qwen_job import _PrivateQwenJob
+from videotranslator.tts.local_contract import LocalTTSError, LocalTTSRequest
+from videotranslator.tts.qwen_runtime import (
+    _install_private_qwen_runtime, _private_runtime_target, _resolve_private_qwen_context,
+)
+from videotranslator.tts.reference_rights import ReferenceRightsStore
+
+# Actual private portable probe, artifact 18018877238. Archive itself was not
+# retained; never execute a rebuilt archive merely because its version matches.
+_RUNTIME_PIN = RuntimeArchivePin('f1c5dc90e2d427bdb1984b7813dc600bb4f4cfb066b5e6db19d8a1e507a4461a',
+                                 '03e86e3126a9d7af2e69fba4fa09ce4dc614f628dcf345b33378fa9124d32472')
+# Exact worker snapshot from verified CI #146 source artifact 18026154373.
+# Parent changes require a fresh reviewed source pin if worker code changes.
+_SOURCE_REVISION = 'bcd1aea66c45da7247d75431f7cf08ea86c0233c'
+_SOURCE_PIN = RuntimeArchivePin('07079472a6c8e81eaf84db68dcafae83bc8d240762c79238866af178e44064cc',
+                                'db30d276534ad401879c36562d326da7993124a3e66d871f46639953c9675c83')
+
+
+def _model(engine):
+    for manifest in QWEN_MANIFESTS:
+        if manifest.engine == engine:
+            return packages._item(engine, manifest.version)
+    raise LocalTTSError('UNSUPPORTED', 'Движок не принят для приватного маршрута Qwen')
+
+
+def _runtime_probe(root):
+    from videotranslator.tts.local_worker import private_runtime_env
+    with tempfile.TemporaryDirectory(prefix='.qwen-probe-') as home:
+        subprocess.run([root / 'python.exe', '-I', '-B', '-c',
+            'import sys, torch, qwen_tts, importlib.metadata as m; '
+            'assert sys.version_info[:3] == (3,13,17) and torch.version.cuda is None; '
+            'assert m.version("qwen-tts") == "0.1.1"; assert torch.ones(3).sum().item() == 3'],
+            cwd=home, env=private_runtime_env(root, Path(home), os.environ),
+            timeout=300, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _reference_digest(path, cancelled):
+    try:
+        path = Path(path)
+        packages._guard(path, stat.S_ISREG)
+        h = hashlib.sha256(); size = 0
+        with path.open('rb') as stream:
+            while chunk := stream.read(1024 * 1024):
+                packages._cancel(cancelled)
+                size += len(chunk)
+                if size > 64 * 1024**2:
+                    raise ValueError('reference limit')
+                h.update(chunk)
+        if not size:
+            raise ValueError('empty reference')
+        return h.hexdigest()
+    except (OSError, ValueError, TypeError):
+        raise LocalTTSError('REFERENCE_REQUIRED', 'Недопустимый образец речи') from None
+
+
+class PrivateQwenBridge:
+    """One internal service for future Tk/WebView2 adapters and queue recovery."""
+    def __init__(self, manager):
+        self.manager = manager
+
+    def _source(self, *, create=False):
+        root = self.manager.root.absolute()
+        packages._guard(root, stat.S_ISDIR)
+        for name in ('local_tts', 'qwen_source'):
+            root = root / name
+            if create:
+                root.mkdir(exist_ok=True)
+            packages._guard(root, stat.S_ISDIR)
+        return root / ('source-' + _SOURCE_PIN.tree_sha256)
+
+    def install_source(self, archive, *, cancelled=lambda: False):
+        with self.manager._exclusive_model_operation():
+            return _install_verified_archive(archive, self._source(create=True), _SOURCE_PIN,
+                                             lambda stage: None, cancelled=cancelled)
+
+    def install_runtime(self, archive, *, cancelled=lambda: False):
+        return _install_private_qwen_runtime(self.manager, archive, _RUNTIME_PIN,
+                                             _runtime_probe, cancelled=cancelled)
+
+    def install_model(self, engine, *, confirmed, source_dir=None, cancelled=lambda: False, progress_cb=None):
+        item, _ = _model(engine)
+        return packages.prepare(self.manager, engine, item['source_revision'], source_dir=source_dir,
+                                license_accepted=confirmed, cancelled=cancelled, progress_cb=progress_cb)
+
+    def remove_model(self, engine, *, confirmed):
+        item, _ = _model(engine)
+        if confirmed is not True:
+            raise LocalTTSError('UNSUPPORTED', 'Удаление модели не подтверждено')
+        return packages.remove(self.manager, engine, item['source_revision'])
+
+    def status(self, engine, *, cancelled=lambda: False):
+        item, _ = _model(engine)
+        with self.manager._exclusive_model_operation():
+            state = packages.status(self.manager, engine, item['source_revision'], cancelled=cancelled)
+            for name, resolve, pin in (
+                ('runtime', lambda: _private_runtime_target(self.manager, _RUNTIME_PIN), _RUNTIME_PIN),
+                ('source', self._source, _SOURCE_PIN),
+            ):
+                try:
+                    path = resolve()
+                    state[name] = 'verified' if runtime_tree_digest(path, cancelled) == pin.tree_sha256 else 'invalid'
+                except FileNotFoundError:
+                    state[name] = 'missing'
+                except (OSError, ValueError, LocalTTSError):
+                    packages._cancel(cancelled)
+                    state[name] = 'unverified'
+            state['ready'] = False  # public release gate deliberately remains closed
+            return state
+
+    def _request(self, engine, voice, text, *, reference=None, transcript='', cancelled=lambda: False, require_license=True):
+        item, records = _model(engine)
+        if require_license:
+            target, _, _ = packages._paths(self.manager, item, records)
+            if not packages._consent_valid(target, item):
+                raise LocalTTSError('LICENSE_REQUIRED', 'Нет согласия для установленного пакета')
+        if (engine == 'qwen_base' and reference is None) or (engine == 'qwen_custom' and reference is not None):
+            raise LocalTTSError('REFERENCE_REQUIRED', 'Некорректный образец речи')
+        sha = _reference_digest(reference, cancelled) if reference is not None else ''
+        request = LocalTTSRequest(text, 'ru', engine, voice, item['sha256'], item['source_revision'],
+            True, device='cpu', reference_sha256=sha, reference_authorized=reference is not None,
+            reference_text=transcript)
+        from videotranslator.tts.qwen_runtime import _validate_qwen_request
+        _validate_qwen_request(request, reference)
+        return request
+
+    @staticmethod
+    def _snapshot(request, generation=None):
+        return dict(schema=1, engine=request.engine, voice=request.voice,
+            model_sha256=request.model_sha256, model_version=request.model_version,
+            runtime_archive=_RUNTIME_PIN.archive_sha256, runtime_tree=_RUNTIME_PIN.tree_sha256,
+            source_revision=_SOURCE_REVISION, source_tree=_SOURCE_PIN.tree_sha256,
+            reference_sha256=request.reference_sha256,
+            transcript_sha256=hashlib.sha256(request.normalized_reference_text.encode('utf-8')).hexdigest(),
+            generation=generation)
+
+    def select(self, engine, voice):
+        if engine != 'qwen_custom':
+            raise LocalTTSError('REFERENCE_REQUIRED', 'Клон требует отдельного подтверждения')
+        with self.manager._exclusive_model_operation():
+            return self._snapshot(self._request(engine, voice, 'Выбор голоса'))
+
+    def grant_reference(self, reference, transcript, *, confirmed, cancelled=lambda: False):
+        if confirmed is not True:
+            raise LocalTTSError('REFERENCE_REQUIRED', 'Права на голос не подтверждены')
+        with self.manager._exclusive_model_operation():
+            request = self._request('qwen_base', 'reference', 'Выбор голоса', reference=reference,
+                                    transcript=transcript, cancelled=cancelled)
+            generation = ReferenceRightsStore(self.manager).grant(request, reference, confirmed=confirmed,
+                                                                   cancelled=cancelled)
+            return self._snapshot(request, generation)
+
+    def _restore(self, snapshot, text, reference, transcript, cancelled, *, require_license=True):
+        if type(snapshot) is not dict or type(snapshot.get('schema')) is not int:
+            raise LocalTTSError('MODEL_IDENTITY', 'Некорректный выбор голоса')
+        request = self._request(snapshot.get('engine'), snapshot.get('voice'), text,
+                                reference=reference, transcript=transcript, cancelled=cancelled, require_license=require_license)
+        generation = snapshot.get('generation')
+        if ((request.engine == 'qwen_custom' and generation is not None) or
+                (request.engine == 'qwen_base' and (not isinstance(generation, str) or not re.fullmatch(r'[0-9a-f]{32}', generation))) or
+                self._snapshot(request, generation) != snapshot):
+            raise LocalTTSError('MODEL_IDENTITY', 'Выбор голоса изменён или устарел')
+        return request, generation
+
+    def revoke_reference(self, snapshot, reference, transcript):
+        with self.manager._exclusive_model_operation():
+            request, generation = self._restore(snapshot, 'Выбор голоса', reference, transcript, lambda: False, require_license=False)
+            return ReferenceRightsStore(self.manager).revoke(request, expected_generation=generation)
+
+    def job(self, snapshot, text, *, reference=None, transcript='', cancelled=lambda: False):
+        with self.manager._exclusive_model_operation():
+            request, generation = self._restore(snapshot, text, reference, transcript, cancelled)
+            source = self._source()
+            from videotranslator.tts.qwen_runtime import _verify_qwen_source
+            _verify_qwen_source(source, _SOURCE_PIN.tree_sha256, cancelled)
+            args = (self.manager, request, reference, _RUNTIME_PIN, source, _SOURCE_REVISION)
+            if request.engine == 'qwen_base':
+                job = _PrivateQwenJob.from_reference_grant(*args, expected_generation=generation,
+                                                         source_tree_sha256=_SOURCE_PIN.tree_sha256)
+            else:
+                job = _PrivateQwenJob(*args, source_tree_sha256=_SOURCE_PIN.tree_sha256)
+            _resolve_private_qwen_context(self.manager, request, reference, runtime_pin=_RUNTIME_PIN,
+                source_root=source, source_revision=_SOURCE_REVISION, cancelled=cancelled)
+            return job
+
+    def preview(self, snapshot, directory, text, settings, speed, stop, *, reference=None, transcript=''):
+        from videotranslator.ui.voice_preview import render_sample
+        job = self.job(snapshot, text, reference=reference, transcript=transcript, cancelled=stop.is_set)
+        context = job.segment_context(1, text, job.identity(((1, text),)))
+        return render_sample(directory, text, job.request.engine, job.request.voice, settings, speed, stop,
+                             _qwen_candidate=context)

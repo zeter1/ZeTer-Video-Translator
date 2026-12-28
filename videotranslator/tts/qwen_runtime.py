@@ -188,8 +188,22 @@ def _external_qwen_entry():
         return 1
 
 
+def _verify_qwen_source(root, expected, cancelled=lambda: False):
+    """Optional pinned source for the private bridge; legacy private tests remain separate."""
+    if expected is None:
+        return
+    from videotranslator.models.runtime_archive import runtime_tree_digest
+    try:
+        if runtime_tree_digest(root, cancelled) != expected:
+            raise ValueError('source integrity mismatch')
+    except InterruptedError:
+        raise LocalTTSError('CANCELLED', 'Озвучивание отменено') from None
+    except (OSError, ValueError):
+        raise LocalTTSError('RUNTIME_MISSING', 'Исходный код worker не прошёл проверку') from None
+
+
 def synthesize_qwen_external(request, manager, reference_path, output, *, runtime_root,
-                             runtime_pin, source_root, timeout, cancelled=lambda: False, reference_grant=None):
+                             runtime_pin, source_root, timeout, cancelled=lambda: False, reference_grant=None, source_tree_sha256=None):
     """Internal candidate route only. Pin/source must come from trusted development code.
 
     No public runtime approved; not a UI API. Hold model manager lock until child exits.
@@ -218,6 +232,7 @@ def synthesize_qwen_external(request, manager, reference_path, output, *, runtim
             raise LocalTTSError('CANCELLED', 'Озвучивание отменено') from None
         except (OSError, ValueError):
             raise LocalTTSError('RUNTIME_MISSING', 'Runtime Qwen не прошёл проверку') from None
+        _verify_qwen_source(source_root, source_tree_sha256, cancelled)
         target, _, _ = _paths(manager, item, records)
         if not _consent_valid(target, item):
             raise LocalTTSError('LICENSE_REQUIRED', 'Нет согласия для установленного пакета')
@@ -343,7 +358,7 @@ def _resolve_private_qwen_context(manager, request, reference_path, *, runtime_p
 
 def synthesize_qwen_cached(cache, output, *, request, manager, reference_path,
                            runtime_root, runtime_pin, source_root, source_revision,
-                           timeout, cancelled=lambda: False, reference_grant=None):
+                           timeout, cancelled=lambda: False, reference_grant=None, source_tree_sha256=None):
     """Private raw PCM cache; return True on verified recovery, False on synthesis.
 
     Source revision and runtime pin are trusted development inputs, not public settings.
@@ -366,6 +381,8 @@ def synthesize_qwen_cached(cache, output, *, request, manager, reference_path,
     identity = {'schema': 1, 'request': request.fingerprint(), 'runtime_tree': runtime_pin.tree_sha256,
                 'runtime_archive': runtime_pin.archive_sha256, 'source_revision': source_revision}
     _check_reference_grant(reference_grant, manager, request)
+    if source_tree_sha256 is not None:
+        identity['source_tree'] = source_tree_sha256
     if reference_grant is not None:
         identity['reference_grant_generation'] = reference_grant.generation
     key = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
@@ -402,6 +419,7 @@ def synthesize_qwen_cached(cache, output, *, request, manager, reference_path,
             # Keep trust verification outside cache-corruption handling: a failure
             # cannot silently become a new synthesis or fall through to a cloud path.
             with manager._exclusive_model_operation():
+                _verify_qwen_source(source_root, source_tree_sha256, cancelled)
                 _verify_qwen_cache_trust(request, manager, reference_path, runtime_root,
                                          runtime_pin, scratch, cancelled)
                 _check_reference_grant(reference_grant, manager, request)
@@ -413,11 +431,13 @@ def synthesize_qwen_cached(cache, output, *, request, manager, reference_path,
         synthesize_qwen_external(request, manager, reference_path, raw, runtime_root=runtime_root,
                                  runtime_pin=runtime_pin, source_root=source_root,
                                  timeout=timeout, cancelled=cancelled,
+                                 **({"source_tree_sha256": source_tree_sha256} if source_tree_sha256 is not None else {}),
                                  **({"reference_grant": reference_grant} if reference_grant is not None else {}))
         _validate_wav(raw, request.sample_rate, guard)
         # Synthesis has released its store lock. A removal/revocation may have
         # occurred meanwhile; revalidate before publishing new audio as well.
         with manager._exclusive_model_operation():
+            _verify_qwen_source(source_root, source_tree_sha256, cancelled)
             _verify_qwen_cache_trust(request, manager, reference_path, runtime_root,
                                      runtime_pin, scratch, cancelled)
             _check_reference_grant(reference_grant, manager, request)
