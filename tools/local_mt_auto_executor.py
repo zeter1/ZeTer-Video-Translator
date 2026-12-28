@@ -1,4 +1,4 @@
-"""Experimental sequential executor for injected providers; no network or disk I/O.
+"""Experimental sequential executor for injected providers; no network I/O.
 
 One instance belongs to one job/pair; one run at a time. Explicit consent
 uses the dispatch guard as authority and requires trusted two-phase fake adapters.
@@ -11,8 +11,10 @@ from math import isfinite
 from hashlib import sha256
 from threading import Lock
 from types import MappingProxyType
+from uuid import uuid4
 
 from tools.local_mt_auto_policy import rank_routes
+from tools.local_mt_attempt_ledger import AttemptLedger, Receipt, ReservationDenied
 from tools.local_mt_dispatch_guard import DispatchGuard
 from tools.local_mt_fake_transport import BoundedFakeAdapter, FakeTransportFailure
 from tools.local_mt_contracts import Candidate, Segment, assess_batch
@@ -20,6 +22,13 @@ from tools.local_mt_contracts import Candidate, Segment, assess_batch
 
 @dataclass
 class Budget:
+    max_calls: int
+    max_online_chars: int
+    deadline: float
+
+
+@dataclass(frozen=True)
+class _FrozenBudget:
     max_calls: int
     max_online_chars: int
     deadline: float
@@ -41,6 +50,7 @@ class Result:
     failures: tuple[str, ...] = ()
     kind: str | None = None
     consent_epoch: int | None = None
+    receipt: Receipt | None = None
 
 
 class ProviderFailure(Exception):
@@ -68,11 +78,20 @@ def _allowed(snapshot, provider):
 
 
 class AutoExecutor:
-    def __init__(self, pair, snapshot, providers, budget, clock, cancelled, *, explicit_consent=False):
+    def __init__(self, pair, snapshot, providers, budget, clock, cancelled, *, explicit_consent=False,
+                 attempt_ledger=None):
         self.pair, self.snapshot = pair, snapshot
         self.providers = dict(providers)
         self.budget, self.clock, self.cancelled = budget, clock, cancelled
         self.calls = self.online_chars = 0
+        self._attempt_ledger = attempt_ledger
+        self._session = uuid4().hex if attempt_ledger is not None else None
+        if attempt_ledger is not None:
+            if not isinstance(attempt_ledger, AttemptLedger) or not explicit_consent:
+                raise ValueError('Durable reservations require explicit consent and a trusted ledger')
+            attempt_ledger.check_executor(pair, budget.max_calls, budget.max_online_chars)
+            self.budget = _FrozenBudget(budget.max_calls, budget.max_online_chars, budget.deadline)
+            self.calls, self.online_chars = attempt_ledger.counts()
         self._guard = DispatchGuard()
         self._explicit_consent = explicit_consent
         self._run_lock = Lock()
@@ -135,6 +154,8 @@ class AutoExecutor:
         findings = assess_batch((s,), (c,))
         if any(f.code == 'INVALID_SOURCE' for f in findings):
             raise ValueError('Invalid source')
+        if self._attempt_ledger is not None:
+            self._attempt_ledger.bind(s)
         self._guard.bind(s.id, _identity(s))
         result = Result('UNRESOLVED' if findings else 'MANUAL', 'manual', c,
                         tuple(f.code for f in findings))
@@ -148,7 +169,8 @@ class AutoExecutor:
         self._guard.protect(segment, draft.text, 'ACCEPTED', expected=draft)
 
     def _expired(self):
-        return self.clock() >= self.budget.deadline
+        return (self.clock() >= self.budget.deadline or
+                (self._attempt_ledger is not None and self._attempt_ledger.expired()))
 
     def run(self, rows):
         if not self._run_lock.acquire(blocking=False):
@@ -166,6 +188,9 @@ class AutoExecutor:
             raise ValueError('Invalid source')
         if any(f.code == 'INVALID_SOURCE' for f in assess_batch(rows, tuple(_candidate(s, s.source) for s in rows))):
             raise ValueError('Invalid source or duplicate ID')
+        if self._attempt_ledger is not None:
+            self._attempt_ledger.check_executor(self.pair, self.budget.max_calls, self.budget.max_online_chars)
+            self._attempt_ledger.bind_many(rows)
         for s in rows:
             self._guard.bind(s.id, _identity(s))
         if (any(type(n) is not int or n < 0 for n in (self.budget.max_calls, self.budget.max_online_chars))
@@ -244,18 +269,34 @@ class AutoExecutor:
             if kind == 'online' and stamp.generation != snap.consent_epoch:
                 failures.append('CONSENT_CHANGED')
                 continue
-            scope = (self.pair, p, kind, s.id, s.start_ms, s.end_ms,
-                     sha256(s.source.encode('utf-8')).hexdigest(),
-                     self.calls + 1, self.online_chars + (len(s.source) if kind == 'online' else 0))
-            def initiate():
-                self.calls += 1
-                if kind == 'online':
-                    self.online_chars += len(s.source)
+            identity = (self.pair, p, kind, s.id, s.start_ms, s.end_ms,
+                        sha256(s.source.encode('utf-8')).hexdigest())
+            scope = (identity + (self._session,) if self._attempt_ledger is not None else
+                     identity + (self.calls + 1, self.online_chars + (len(s.source) if kind == 'online' else 0)))
+            receipt = None
+            def initiate(start_ticket):
+                nonlocal receipt
+                if self._attempt_ledger is not None:
+                    # Commit reservation while the same guard owns authorization.
+                    # SQLite can block: this is a fake-only boundary, not a real I/O guarantee.
+                    receipt = self._attempt_ledger.reserve(s, p, kind, start_ticket.stamp.generation, self._session)
+                    actual = (receipt.pair, receipt.provider, receipt.kind, receipt.segment,
+                              receipt.start_ms, receipt.end_ms, receipt.source_sha256, receipt.session)
+                    if actual != start_ticket.scope or receipt.generation != start_ticket.stamp.generation:
+                        raise ValueError('Receipt does not match active dispatch scope')
+                    self.calls, self.online_chars = receipt.calls, receipt.online_chars
+                    if self._expired():
+                        raise ProviderFailure('TIMEOUT')
+                else:
+                    self.calls += 1
+                    if kind == 'online':
+                        self.online_chars += len(s.source)
                 # Legacy callables are fake-only; no atomic send claim for them.
                 return adapter.initiate(s, self.budget.deadline) if two_phase else None
             ticket = None
             try:
-                started = self._guard.start(stamp, p if kind == 'online' else None, initiate, scope=scope)
+                started = self._guard.start(stamp, p if kind == 'online' else None, initiate,
+                                            scope=scope, with_ticket=True)
                 if started is None:
                     old = self.read(s.id)
                     if old is not None:
@@ -289,13 +330,18 @@ class AutoExecutor:
                     failures.append('INVALID_OUTPUT')
                     continue
                 result = Result('STRUCTURAL_PASS', p, c, tuple(failures), kind,
-                                ticket.stamp.generation if kind == 'online' else None)
+                                ticket.stamp.generation if kind == 'online' else None, receipt)
                 if self._guard.publish(ticket, c.text, payload=result):
                     return self.read(s.id)
                 old = self.read(s.id)
                 if old is not None:
                     return old
                 failures.append('CONSENT_CHANGED')
+            except ReservationDenied as exc:
+                if self._attempt_ledger is None or receipt is not None:
+                    raise
+                self.calls, self.online_chars = self._attempt_ledger.counts()
+                failures.append(str(exc))
             except (ProviderFailure, FakeTransportFailure) as exc:
                 code = exc.args[0] if len(exc.args) == 1 else None
                 failures.append(code if isinstance(code, str) and code in _FAILURES else 'PROVIDER_FAILURE')

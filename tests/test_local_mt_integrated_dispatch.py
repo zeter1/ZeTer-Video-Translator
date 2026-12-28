@@ -1,8 +1,11 @@
 import threading
+import tempfile
+from pathlib import Path
 import unittest
 from dataclasses import replace
 
-from tools.local_mt_auto_executor import AutoExecutor, Budget, Snapshot
+from tools.local_mt_auto_executor import AutoExecutor, Budget, Snapshot, ProviderFailure
+from tools.local_mt_attempt_ledger import AttemptLedger
 from tools.local_mt_auto_policy import InventoryEntry, RoutePolicy
 from tools.local_mt_contracts import Candidate, Segment
 from tools.local_mt_fake_transport import BoundedFakeAdapter
@@ -239,3 +242,101 @@ class IntegratedDispatchTests(unittest.TestCase):
         self.assertEqual(result.status, 'BLOCKED')
         self.assertIn('DEADLINE', result.failures)
         self.assertEqual(self.adapters['local'].calls, [])
+
+class DurableDispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'attempts.sqlite'
+        self.s = Segment('s', 'source X', 0, 100, ('X',))
+        self.local = InventoryEntry('local', 'local', frozenset({PAIR}), True, True, True, 1, 0)
+        self.online = replace(self.local, id='online', kind='online')
+        self.policy = RoutePolicy(True, frozenset({'online'}), 10, 0)
+
+    def snapshot(self):
+        return Snapshot((self.local, self.online), self.policy, {'online': 0, 'local': 1}, 0)
+
+    def build(self, *, budget=None, expires_at=4102444800, explicit=True):
+        self.ledger = AttemptLedger(self.path, job='job', pair=PAIR, policy_version='fake-v1',
+                                    max_calls=5, max_online_chars=100, expires_at=expires_at,
+                                    models={'local': ('local', 'test-rev', 'a' * 64),
+                                            'online': ('online', 'unknown', 'unknown')})
+        self.adapters = {p: FakeAdapter(p) for p in ('local', 'online')}
+        return AutoExecutor(PAIR, self.snapshot, self.adapters, budget or Budget(5, 100, 10),
+                            lambda: 0, lambda: False, explicit_consent=explicit, attempt_ledger=self.ledger)
+
+    def test_committed_reservation_precedes_dispatch_and_freezes_limits(self):
+        budget = Budget(5, 100, 10)
+        executor = self.build(budget=budget)
+        budget.max_calls = 0
+        budget.max_online_chars = 0
+        executor.set_allowed(frozenset({'online'}))
+        original = self.adapters['online'].initiate
+
+        def initiate(row, deadline):
+            self.assertEqual(self.ledger.counts(), (1, len(row.source)))
+            return original(row, deadline)
+
+        self.adapters['online'].initiate = initiate
+        result = executor.run((self.s,))[0]
+        self.assertEqual(result.provider, 'online')
+        self.assertEqual(result.receipt, self.ledger.read_receipt(result.receipt.attempt_id))
+        self.assertEqual(result.receipt.generation, result.consent_epoch)
+        self.assertEqual((result.receipt.job, result.receipt.pair, result.receipt.segment), ('job', PAIR, 's'))
+        executor.accept(self.s.id, result)
+        self.assertEqual(executor.read(self.s.id).receipt, result.receipt)
+
+    def test_restart_default_deny_then_fresh_consent_cannot_replay_attempt(self):
+        first = self.build()
+        first.set_allowed(frozenset({'online'}))
+        old = first.run((self.s,))[0]
+        second = self.build()
+        other = replace(self.s, id='other')
+        self.assertEqual(second.run((other,))[0].provider, 'local')
+        self.assertEqual(self.adapters['online'].calls, [])
+        second.set_allowed(frozenset({'online'}))
+        result = second.run((self.s,))[0]
+        self.assertEqual(result.provider, 'local')
+        self.assertIn('DUPLICATE_ATTEMPT', result.failures)
+        self.assertEqual(self.adapters['online'].calls, [])
+        self.assertNotEqual(old.receipt.session, result.receipt.session)
+        self.assertEqual((second.calls, second.online_chars), (3, len(self.s.source)))
+
+    def test_restart_rejects_rebinding_and_manual_edit_of_different_source(self):
+        self.build().run((self.s,))
+        executor = self.build()
+        altered = replace(self.s, source='changed X')
+        with self.assertRaises(ValueError):
+            executor.run((altered,))
+        with self.assertRaises(ValueError):
+            executor.manual_edit(replace(altered, manual_text='manual X'))
+        self.assertEqual(self.adapters['local'].calls, [])
+        self.assertEqual(self.adapters['online'].calls, [])
+        self.assertEqual(self.ledger.counts(), (1, 0))
+
+    def test_failed_fake_initiation_does_not_refund_reservation(self):
+        executor = self.build()
+        executor.set_allowed(frozenset({'online'}))
+
+        def fail(row, deadline):
+            self.assertEqual(self.ledger.counts(), (1, len(row.source)))
+            raise ProviderFailure('TIMEOUT')
+
+        self.adapters['online'].initiate = fail
+        result = executor.run((self.s,))[0]
+        self.assertEqual(result.provider, 'local')
+        self.assertIn('TIMEOUT', result.failures)
+        self.assertEqual((result.receipt.calls, result.receipt.online_chars), (2, len(self.s.source)))
+
+    def test_expired_persisted_deadline_blocks_all_adapters(self):
+        executor = self.build(expires_at=1)
+        executor.set_allowed(frozenset({'online'}))
+        result = executor.run((self.s,))[0]
+        self.assertEqual((result.status, result.failures), ('BLOCKED', ('DEADLINE',)))
+        self.assertEqual(self.adapters['local'].calls, [])
+        self.assertEqual(self.adapters['online'].calls, [])
+        self.assertEqual(self.ledger.counts(), (0, 0))
+
+    def test_ledger_requires_explicit_consent_authority(self):
+        with self.assertRaises(ValueError):
+            self.build(explicit=False)

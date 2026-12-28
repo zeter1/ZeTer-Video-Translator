@@ -93,7 +93,7 @@ class DispatchGuard:
             return Stamp(self._owner, self._generation, segment,
                          self._revisions.get(segment, 0))
 
-    def start(self, stamp, provider, initiate, *, scope=()):
+    def start(self, stamp, provider, initiate, *, scope=(), with_ticket=False):
         """Linearize fake send against policy changes; return ticket and handle.
 
         Provider None is local. The caller must enforce route eligibility,
@@ -113,7 +113,7 @@ class DispatchGuard:
             self._revisions[key] = revision
             self._active.pop(key, None)
             ticket = Ticket(Stamp(self._owner, self._generation, key, revision), provider, scope)
-            handle = initiate()  # trusted immediate fake transport start; no waiting
+            handle = initiate(ticket) if with_ticket else initiate()  # trusted fake start
             self._active[key] = ticket
             return ticket, handle
 
