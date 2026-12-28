@@ -1,8 +1,10 @@
 """Experimental MT structural contracts; no inference, routing or quality acceptance."""
 from dataclasses import dataclass
 import re
+import unicodedata
+from collections.abc import Mapping, Set
 
-VERSION = 'mt-structure-v1'
+VERSION = 'mt-structure-v2'
 
 
 @dataclass(frozen=True)
@@ -32,10 +34,29 @@ class Finding:
     version: str = VERSION
 
 
+def _word_char(char):
+    return char == '_' or char.isalnum() or unicodedata.category(char).startswith('M')
+
+
 def _literal_count(text, token):
-    left = r'(?<!\w)' if re.match(r'\w', token[0]) else ''
-    right = r'(?!\w)' if re.match(r'\w', token[-1]) else ''
-    return len(re.findall(left + re.escape(token) + right, text))
+    count = 0
+    for match in re.finditer(re.escape(token), text):
+        start, end = match.span()
+        if start and _word_char(token[0]) and _word_char(text[start - 1]):
+            continue
+        if end < len(text) and _word_char(token[-1]) and _word_char(text[end]):
+            continue
+        count += 1
+    return count
+
+
+def _snapshot(rows):
+    if isinstance(rows, (str, bytes, bytearray, Mapping, Set)):
+        return None
+    try:
+        return tuple(rows)
+    except TypeError:
+        return None
 
 
 def _valid_timing(row):
@@ -53,26 +74,28 @@ def _valid_source(row):
 
 
 def assess_batch(sources, candidates):
-    """Return structural blockers only; an empty tuple is not a semantic PASS.
+    """Return structural findings only; an empty tuple is not a semantic PASS.
 
     Callers must supply the original snapshot, in order, and explicitly protected
     literals. The function never guesses segment mapping or rewrites a translation.
     No text is included in findings; the caller owns the meaning review.
     """
-    sources, candidates = tuple(sources), tuple(candidates)
-    if not all(_valid_source(s) for s in sources):
+    sources = _snapshot(sources)
+    if sources is None or not all(_valid_source(s) for s in sources):
         return (Finding('INVALID_SOURCE'),)
     ids = tuple(s.id for s in sources)
     if len(set(ids)) != len(ids):
         return (Finding('INVALID_SOURCE'),)
-    if (not all(isinstance(c, Candidate) for c in candidates)
+    candidates = _snapshot(candidates)
+    if (candidates is None
+            or not all(isinstance(c, Candidate) and isinstance(c.id, str) for c in candidates)
             or tuple(c.id for c in candidates) != ids):
         return (Finding('BATCH_MAPPING'),)
     findings = []
     for s, c in zip(sources, candidates):
-        def flag(code):
-            findings.append(Finding(code, s.id))
-        if (not _valid_timing(c) or (s.source, s.start_ms, s.end_ms)
+        def flag(code, severity='critical'):
+            findings.append(Finding(code, s.id, severity))
+        if (not isinstance(c.source, str) or not _valid_timing(c) or (s.source, s.start_ms, s.end_ms)
                 != (c.source, c.start_ms, c.end_ms)):
             flag('SOURCE_METADATA_CHANGED')
         if not isinstance(c.text, str):
@@ -84,5 +107,9 @@ def assess_batch(sources, candidates):
             flag('MANUAL_CHANGED')
         if any(_literal_count(s.source, t) != _literal_count(c.text, t)
                for t in s.protected):
-            flag('PROTECTED_LITERAL_CHANGED')
+            if s.manual_text is not None and c.text == s.manual_text:
+                # Preserve the approved text; unresolved literal conflicts need review.
+                flag('MANUAL_LITERAL_CONFLICT', 'warning')
+            else:
+                flag('PROTECTED_LITERAL_CHANGED')
     return tuple(findings)
