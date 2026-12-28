@@ -8,6 +8,7 @@ function fileRow(v){
 }
 const target=()=>s.auto?'Русский':s.lang
 function voiceField(){
+ if(s.policy==='chatterbox')return `<div class="voxel"><button class="flex stretch" ${act('selectVoice')}><span class="stretch"><strong>Сохранённый голос недоступен</strong><span class="small dim">Выберите другой голос явно</span></span>${ic('ChevronDown',17,'muted')}</button></div>`
  const ru=target()==='Русский',v=preferred(),automatic=s.policy==='auto'
  const name=ru?(automatic?'Автоматически':v.name):s.edge
  const desc=!ru?'Edge · Онлайн':automatic?(s.reserve?'С резервным голосом':'С автоматической заменой'):v.engine==='edge'?'Edge · Онлайн':'Piper · На компьютере'

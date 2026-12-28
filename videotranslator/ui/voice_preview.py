@@ -129,6 +129,9 @@ def _render_sample(directory, text, engine, voice, settings, speed, stop, *, _qw
             await asyncio.wait_for(edge_tts.Communicate(text, voice).save(str(raw)), timeout=18)
         asyncio.run(generate())
     else:
+        from videotranslator.tts.local_contract import RETIRED_TTS_MODE, RETIRED_TTS_MESSAGE
+        if engine == RETIRED_TTS_MODE:
+            raise ValueError(RETIRED_TTS_MESSAGE)
         raise ValueError("Не выбран русский голос")
     if stop.is_set():
         raise CancelledError()
@@ -244,7 +247,11 @@ def voice_dialog(app):
     ttk.Label(panel, text="Голос для новых заданий", font=("Segoe UI", 11, "bold")).pack(anchor="w")
     mode = ttk.Combobox(panel, state="readonly", values=list(_MODES))
     mode.pack(fill="x", pady=6)
-    mode.current(list(_MODES.values()).index(getattr(app, "voice_mode", "auto")))
+    current_mode = getattr(app, "voice_mode", "auto")
+    if current_mode in _MODES.values():
+        mode.current(list(_MODES.values()).index(current_mode))
+    else:
+        mode.set("Сохранённый движок недоступен — выберите другой")
     ttk.Label(panel, text="При автоматическом переводе программа сначала проверяет установленный Piper. "
               "В режиме «Только» при недоступности голоса обработка остановится. "
               "Готовые реплики сохранятся. Выбор не меняет задания в очереди.",
@@ -274,7 +281,8 @@ def voice_dialog(app):
         except ValueError as exc:
             messagebox.showwarning("Проверьте словарь", str(exc), parent=dialog)
             return
-        app.voice_mode = _MODES[mode.get()]
+        if mode.get() in _MODES:
+            app.voice_mode = _MODES[mode.get()]
         app.save_settings()
         dialog.destroy()
 

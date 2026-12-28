@@ -126,7 +126,8 @@ class UISettingsMixin:
             self.light_theme = data.get("light_theme") is True
             self.show_notifications = data.get("show_notifications") is not False
             mode = data.get("voice_mode")
-            self.voice_mode = mode if mode in ("edge", "piper") else "auto"
+            from videotranslator.tts.local_contract import RETIRED_TTS_MODE
+            self.voice_mode = mode if mode in ("edge", "piper", RETIRED_TTS_MODE) else "auto"
             from videotranslator.tts.pronunciation import parse_pronunciation
             words = data.get("pronunciation", "")
             try:

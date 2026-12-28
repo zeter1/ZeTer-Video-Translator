@@ -45,6 +45,15 @@ jobs:
           $env:TMP = $env:RUNNER_TEMP
           python -m coverage run --branch --source=. -m unittest discover -s tests -v
 
+      - name: Exercise actual Windows Tk and WebView2 private Qwen UI (no model download)
+        if: github.event_name == 'pull_request' && github.head_ref == 'feature/local-tts-engines' && github.event.pull_request.head.repo.full_name == github.repository
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          VT_RUN_PRIVATE_TK_TEST: "1"
+          VT_RUN_PRIVATE_WEBVIEW2_TEST: "1"
+        run: python -m unittest discover -s tests -p test_qwen_startup.py -v
+
       - name: Install FFmpeg for mixer PR
         if: success() && ((github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'feature/local-tts-engines') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]')))))
         shell: pwsh

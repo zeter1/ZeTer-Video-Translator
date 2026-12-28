@@ -1,9 +1,11 @@
 """Owner-side Qwen vertical route for a trusted private acceptance contour.
 
-Normal app startup never attaches this adapter. No config, JS payload, environment
+Normal app startup never attaches this adapter. Only an explicit trusted in-process
+service may attach it before UI construction. No config, JS payload, environment
 variable or queue record can enable it or supply runtime/source pins. Native UI
 collects explicit consent and reference inputs; only identity snapshots persist.
 """
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -21,6 +23,33 @@ def private_adapter(owner):
             and getattr(owner, '_private_qwen_queue', adapter.controller) is adapter.controller):
         return adapter
     return None
+
+
+def attach_private_startup(owner, service):
+    """Bind only a trusted in-process service to a dedicated acceptance profile.
+
+    The runtime-directory environment variable selects state storage, not access.
+    Normal startup passes no service. This is not a native security sandbox.
+    """
+    from videotranslator.models.manager_v8 import RuntimeModelManager
+    if type(service) is not PrivateQwenBridge or type(service.manager) is not RuntimeModelManager:
+        raise TypeError('Expected trusted PrivateQwenBridge and RuntimeModelManager')
+    configured = os.environ.get('VIDEO_TRANSLATOR_RUNTIME_DIR', '')
+    state = Path(configured)
+    store = service.manager.root
+    if (not configured or not state.is_absolute() or not store.is_absolute()
+            or not state.is_dir() or not store.is_dir()
+            or state.is_symlink() or store.is_symlink()
+            or state.resolve() == store.resolve()
+            or state.resolve().parent != store.resolve().parent):
+        raise ValueError('Expected separate sibling store and private runtime profile')
+    if any(hasattr(owner, name) for name in ('runtime_model_manager', '_private_qwen_ui', '_private_qwen_queue')):
+        raise ValueError('Private startup must precede model/UI construction')
+    adapter = PrivateQwenUIAdapter(service)
+    owner.runtime_model_manager = service.manager
+    owner._private_qwen_ui = adapter
+    owner._private_qwen_queue = adapter.controller
+    return state / 'private-qwen-settings.json'
 
 
 class PrivateQwenUIAdapter:

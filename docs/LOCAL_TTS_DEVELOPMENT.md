@@ -1,6 +1,6 @@
 # Local TTS development (T1–T6)
 
-> **Current scope (2026-12-27):** owner approved commercially usable replacements. See [commercial Local TTS scope](LOCAL_TTS_COMMERCIAL_SCOPE.md). All model-specific selections and next actions below are historical; shared safety/quality evidence remains valid.
+> **Current scope (2026-12-28):** only Qwen CustomVoice and Qwen Base. T4 Chatterbox EXCLUDED_BY_OWNER / N/A, not a gate or future plan. See [commercial Local TTS scope](LOCAL_TTS_COMMERCIAL_SCOPE.md). All model-specific selections and next actions below are historical; shared safety/quality evidence remains valid.
 
 Base: e0b8f261decf5fb2b48f21db155cb83ff9195b25. PR #5. Do not merge before acceptance.
 

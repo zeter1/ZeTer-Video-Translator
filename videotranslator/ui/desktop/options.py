@@ -149,6 +149,9 @@ def model_action(a, data):
     if not isinstance(data,list) or len(data)!=2:
         raise ValueError("model")
     op,k=data
+    from videotranslator.tts.local_contract import RETIRED_TTS_MODE, RETIRED_TTS_MESSAGE
+    if k == "local-tts-" + RETIRED_TTS_MODE:
+        raise ValueError(RETIRED_TTS_MESSAGE)
     if op == "cancel":
         if not cancel_private_operation(a, k):
             raise ValueError("private Qwen operation")

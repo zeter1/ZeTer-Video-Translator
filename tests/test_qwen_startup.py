@@ -1,0 +1,171 @@
+"""Private startup contract and opt-in real Tk widget smoke, no real inference."""
+import os
+import json
+import time
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from videotranslator.models.manager_v8 import RuntimeModelManager
+from videotranslator.tts.qwen_bridge import PrivateQwenBridge
+from videotranslator.ui.app import App
+from videotranslator.ui.qwen_private import private_adapter
+
+
+class QwenStartupTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.profile = Path(temporary.name).resolve()
+        self.state = self.profile / 'app-state'; self.state.mkdir()
+        self.home = self.profile / 'home'; self.home.mkdir()
+        self.manager = RuntimeModelManager(self.profile / 'store')
+        self.service = PrivateQwenBridge(self.manager)
+        env = patch.dict(os.environ, {'VIDEO_TRANSLATOR_RUNTIME_DIR': str(self.state),
+                                     'VIDEO_TRANSLATOR_MODELS_DIR': str(self.manager.root),
+                                     'HOME': str(self.home), 'USERPROFILE': str(self.home),
+                                     'LOCALAPPDATA': str(self.home / 'LocalAppData'),
+                                     'APPDATA': str(self.home / 'RoamingAppData')})
+        env.start(); self.addCleanup(env.stop)
+        argv = patch.object(sys, 'argv', ['video_translator.py', '--classic'])
+        argv.start(); self.addCleanup(argv.stop)
+
+    def mocked_app(self, **kwargs):
+        root = Mock(); root.winfo_screenheight.return_value = 900
+        with patch.multiple(App, _build_ui=Mock(), load_settings=Mock(), _show_translation_mode=Mock(),
+                            _load_task_queue=Mock(), _apply_keep_state=Mock()), \
+             patch('videotranslator.ui.app.ProblemLogger'):
+            return App(root, **kwargs)
+
+    def test_explicit_startup_binds_exact_manager_and_fresh_controller(self):
+        first = self.mocked_app(_private_qwen_service=self.service)
+        adapter = private_adapter(first)
+        self.assertIsNotNone(adapter)
+        self.assertIs(first.runtime_model_manager, self.manager)
+        self.assertIs(first._private_qwen_queue, adapter.controller)
+        self.assertEqual(first.config_file, self.state / 'private-qwen-settings.json')
+        second = self.mocked_app(_private_qwen_service=self.service)
+        self.assertIsNot(private_adapter(second), adapter)
+        self.assertIsNot(second._private_qwen_queue, first._private_qwen_queue)
+        self.assertIsNone(private_adapter(second).selection)
+
+    def test_environment_alone_never_attaches_adapter(self):
+        normal = self.mocked_app()
+        self.assertIsNone(private_adapter(normal))
+        self.assertEqual(normal.config_file, self.home / '.video_translator_max_quality_sync.json')
+
+    def test_invalid_service_or_mismatched_profile_fails_before_ui(self):
+        root = Mock()
+        with self.assertRaisesRegex(TypeError, 'trusted PrivateQwenBridge'):
+            App(root, _private_qwen_service={'service': self.service})
+        self.assertEqual(root.mock_calls, [])
+        with patch.dict(os.environ, {'VIDEO_TRANSLATOR_RUNTIME_DIR': str(self.state / 'other')}):
+            with self.assertRaisesRegex(ValueError, 'private runtime profile'):
+                App(root, _private_qwen_service=self.service)
+        self.assertEqual(root.mock_calls, [])
+
+    @unittest.skipUnless(os.environ.get('VT_RUN_PRIVATE_TK_TEST') == '1', 'opt-in actual Tk display')
+    def test_real_tk_widget_startup_and_reopen(self):
+        import tkinter as tk
+        from videotranslator.core.instance_lock import ApplicationInstanceLock
+        from videotranslator.ui.desktop.options import read_catalog
+        first_controller = None
+        for private in (False, True, True):
+            with ApplicationInstanceLock():
+                root = tk.Tk()
+                app = None
+                try:
+                    app = App(root, _private_qwen_service=self.service if private else None)
+                    root.update_idletasks()
+                    self.assertNotIn('local-tts-chatterbox', app.ai_models_tree.get_children())
+                    self.assertTrue(app.ai_models_tree.exists('local-tts-qwen_base'))
+                    app.ai_models_tree.selection_set('local-tts-qwen_custom')
+                    app._refresh_model_selection_buttons()
+                    adapter = private_adapter(app)
+                    self.assertEqual(adapter is not None, private)
+                    self.assertEqual(str(app.btn_model_install['state']), 'normal' if private else 'disabled')
+                    self.assertEqual(bool(app.btn_qwen_select.winfo_manager()), private)
+                    if private:
+                        self.assertEqual(str(app.btn_qwen_preview['state']), 'disabled')
+                    catalog = read_catalog(app)
+                    row = next(item for item in catalog['items'] if item['id'] == 'local-tts-qwen_custom')
+                    self.assertEqual(row['privateQwen'], private)
+                    self.assertFalse(row['available'])
+                    self.assertNotIn('local-tts-chatterbox', {m['id'] for m in catalog['items']})
+                    if private:
+                        self.assertIs(app.runtime_model_manager, self.manager)
+                        self.assertIsNot(adapter.controller, first_controller)
+                        first_controller = adapter.controller
+                        self.assertIsNone(adapter.selection)
+                        # Native button dispatch, scripted decline, no downloads or consent.
+                        with patch('videotranslator.ui.dialogs.askyesno', return_value=False) as confirm, \
+                             patch('tkinter.filedialog.askopenfilename') as pick:
+                            app.btn_model_install.invoke()
+                            confirm.assert_called_once(); pick.assert_not_called()
+                        self.assertFalse(app._model_action_running)
+                        self.assertEqual(self.service.status('qwen_custom')['model_files'], 'missing')
+                finally:
+                    if app is not None:
+                        app._on_close()
+                    else:
+                        root.destroy()
+        self.assertTrue((self.state / 'private-qwen-settings.json').is_file())
+
+    @unittest.skipUnless(os.name == 'nt' and os.environ.get('VT_RUN_PRIVATE_WEBVIEW2_TEST') == '1',
+                         'opt-in actual Windows WebView2')
+    def test_real_webview2_model_catalog_and_install_decline(self):
+        import tkinter as tk
+        from videotranslator.core.instance_lock import ApplicationInstanceLock
+
+        def wait_until(root, predicate, label, timeout=25):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                root.update()
+                if predicate():
+                    return
+                time.sleep(.025)
+            self.fail(label)
+
+        with patch.object(sys, 'argv', ['video_translator.py']), ApplicationInstanceLock(), \
+                patch.object(App, 'schedule_model_maintenance'):
+            root = tk.Tk()
+            app = None
+            try:
+                app = App(root, _private_qwen_service=self.service)
+                desktop = app.desktop
+                self.assertIsNotNone(desktop)
+                wait_until(root, lambda: desktop.painted or desktop.closed, 'WebView2 paint timed out')
+                self.assertTrue(desktop.painted and desktop.active and not desktop.closed,
+                                'Native WebView2 unavailable or fell back to Tk')
+                self.assertTrue(desktop.controller.IsVisible)
+
+                def script(source):
+                    task = desktop.core.ExecuteScriptAsync(source)
+                    wait_until(root, lambda: task.IsCompleted, 'WebView2 script timed out')
+                    self.assertFalse(task.IsFaulted or task.IsCanceled)
+                    return json.loads(str(task.Result))
+
+                self.assertTrue(script("document.querySelector('[data-a=go][data-v=models]').click(); true"))
+                self.assertEqual(script("Array.from(document.querySelectorAll('[data-a=modelInfo]')).map(x=>x.dataset.v).filter(x=>x.startsWith('local-tts-')).sort()"),
+                                 ['local-tts-qwen_base', 'local-tts-qwen_custom'])
+                self.assertTrue(script("document.querySelector('[data-a=modelInfo][data-v=local-tts-qwen_custom]').click(); true"))
+                with patch('videotranslator.ui.dialogs.askyesno', return_value=False) as confirm, \
+                        patch('tkinter.filedialog.askopenfilename') as pick:
+                    self.assertTrue(script("document.querySelector('[data-a=install][data-v=local-tts-qwen_custom]').click(); true"))
+                    wait_until(root, lambda: confirm.called, 'Renderer install action did not reach native dialog')
+                    confirm.assert_called_once()
+                    pick.assert_not_called()
+                self.assertFalse(app._model_action_running)
+                self.assertIsNone(private_adapter(app).selection)
+                self.assertEqual(self.service.status('qwen_custom')['model_files'], 'missing')
+            finally:
+                if app is not None:
+                    app._on_close()
+                else:
+                    root.destroy()
+
+
+if __name__ == '__main__':
+    unittest.main()

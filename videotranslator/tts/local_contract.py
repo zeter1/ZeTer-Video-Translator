@@ -20,8 +20,11 @@ SILERO_VOICES = MappingProxyType({
 
 
 QWEN_VOICES = ("vivian", "serena", "uncle_fu", "dylan", "eric", "ryan", "aiden", "ono_anna", "sohee")
-COMMERCIAL_TTS_MODES = ("qwen_custom", "qwen_base", "chatterbox")
-LOCAL_TTS_MODES = ("silero", "xtts", "f5", *COMMERCIAL_TTS_MODES)
+COMMERCIAL_TTS_MODES = ("qwen_custom", "qwen_base")
+# Reserved for fail-closed loading of historical settings/tasks, not a supported engine.
+RETIRED_TTS_MODE = "chatterbox"
+RETIRED_TTS_MESSAGE = "Chatterbox больше не поддерживается. Выберите другой голос явно."
+LOCAL_TTS_MODES = ("silero", "xtts", "f5", *COMMERCIAL_TTS_MODES, RETIRED_TTS_MODE)
 
 
 class LocalTTSError(RuntimeError):
@@ -54,6 +57,8 @@ class LocalTTSRequest:
     def validate(self) -> None:
         if not isinstance(self.text, str) or not self.text.strip():
             raise LocalTTSError("EMPTY_TEXT", "Не задан текст для озвучивания")
+        if self.engine == RETIRED_TTS_MODE:
+            raise LocalTTSError("UNSUPPORTED", RETIRED_TTS_MESSAGE)
         if self.engine not in LOCAL_TTS_MODES or self.language != "ru":
             raise LocalTTSError("UNSUPPORTED", "Неподдерживаемый движок или язык")
         if self.license_accepted is not True:
@@ -109,5 +114,7 @@ class LocalTTSRequest:
 
 def require_local_pipeline_ready(mode) -> None:
     """Block reserved local modes until verified synthesis is wired end to end."""
+    if mode == RETIRED_TTS_MODE:
+        raise LocalTTSError("RUNTIME_UNAVAILABLE", RETIRED_TTS_MESSAGE)
     if mode in LOCAL_TTS_MODES:
         raise LocalTTSError("RUNTIME_UNAVAILABLE", "Локальный движок пока недоступен. Выберите другой голос явно.")

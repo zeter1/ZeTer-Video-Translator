@@ -5,12 +5,21 @@ on:
     branches: [feature/local-tts-engines]
     paths:
       - '.github/workflows/local-tts-commercial-evidence.yml'
+      - 'tools/review_piper_baseline.py'
+      - 'tests/test_piper_baseline_evidence.py'
+  workflow_dispatch:
+    inputs:
+      repeat_qwen_evidence:
+        description: 'Explicitly repeat historical Qwen model identities and CPU lock'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   model-identities:
+    if: ${{ github.repository == 'zeter1/ZeTer-Video-Translator' && github.ref == 'refs/heads/feature/local-tts-engines' && github.event_name == 'workflow_dispatch' && inputs.repeat_qwen_evidence }}
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -94,17 +103,6 @@ jobs:
               (evidence / f'{engine}.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
               print(engine, revision, len(rows), sum(r['size_bytes'] for r in rows))
 
-          repo = 'ResembleAI/chatterbox'
-          revision = '5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18'
-          info = json.loads(fetch(f'api/models/{repo}/revision/{revision}?blobs=true'))
-          if info['sha'] != revision or info.get('cardData', {}).get('license') != 'mit':
-              raise RuntimeError('Chatterbox revision or license mismatch')
-          # Inventory only: V3 local loader/API and weight formats still require review.
-          rows = [{key: r[key] for key in ('rfilename', 'size', 'blobId', 'lfs') if key in r}
-                  for r in info['siblings']]
-          (evidence / 'chatterbox-inventory.json').write_text(json.dumps(dict(repo=repo,
-              revision=revision, license='MIT', checkout=os.environ['GITHUB_SHA'], files=rows,
-              model_weights_downloaded=False, exact_runtime_file_set='pending'), indent=2), encoding='utf-8')
       - name: Preserve metadata only
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -115,6 +113,7 @@ jobs:
           retention-days: 7
 
   qwen-cpu-lock:
+    if: ${{ github.repository == 'zeter1/ZeTer-Video-Translator' && github.ref == 'refs/heads/feature/local-tts-engines' && github.event_name == 'workflow_dispatch' && inputs.repeat_qwen_evidence }}
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -183,5 +182,26 @@ jobs:
         with:
           name: commercial-qwen-cpu-lock
           path: ${{ runner.temp }}/commercial-qwen-lock/evidence/*
+          if-no-files-found: warn
+          retention-days: 7
+
+  piper-baseline-evidence:
+    if: ${{ github.repository == 'zeter1/ZeTer-Video-Translator' && github.ref == 'refs/heads/feature/local-tts-engines' && (github.event_name == 'push' || !inputs.repeat_qwen_evidence) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test exact revision and fail-closed identity checks
+        run: python3 -m unittest discover -s tests -p test_piper_baseline_evidence.py
+      - name: Collect exact pinned and retrained Piper metadata only
+        run: python3 -m tools.review_piper_baseline --output "$RUNNER_TEMP/piper-baseline/evidence.json"
+      - name: Preserve exact metadata only (no weights or runtime)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: commercial-piper-baseline-identity
+          path: ${{ runner.temp }}/piper-baseline/evidence.json
           if-no-files-found: warn
           retention-days: 7

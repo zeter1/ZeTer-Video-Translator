@@ -1,16 +1,15 @@
 name: Local TTS F5 exact EnCodec source license evidence
 
+# Historical excluded commercial candidates: retain evidence/steps, never execute.
 on:
-  push:
-    branches: [feature/local-tts-engines]
-    paths:
-      - '.github/workflows/local-tts-f5-source-review.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   source-review:
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

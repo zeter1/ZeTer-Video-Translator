@@ -4,10 +4,20 @@ from unittest.mock import Mock
 from videotranslator.config import normalize_audio_settings
 from videotranslator.pipeline.tts_generate import TTSGenerateMixin
 from videotranslator.pipeline.tts_prepare import TTSPrepareMixin
-from videotranslator.tts.local_contract import LocalTTSError, LOCAL_TTS_MODES
+from videotranslator.tts.local_contract import LocalTTSError, LocalTTSRequest, LOCAL_TTS_MODES, COMMERCIAL_TTS_MODES
 
 
 class LocalModeGateTests(unittest.TestCase):
+    def test_retired_chatterbox_stays_reserved_but_cannot_validate(self):
+        self.assertNotIn('chatterbox', COMMERCIAL_TTS_MODES)
+        self.assertIn('chatterbox', LOCAL_TTS_MODES)
+        request = LocalTTSRequest('Привет', 'ru', 'chatterbox', 'reference',
+                                  'a'*64, 'old', license_accepted=True,
+                                  reference_sha256='b'*64, reference_authorized=True)
+        with self.assertRaises(LocalTTSError) as exc:
+            request.validate()
+        self.assertEqual(exc.exception.code, 'UNSUPPORTED')
+
     def test_explicit_mode_survives_normalization(self):
         for mode in LOCAL_TTS_MODES:
             with self.subTest(mode=mode):

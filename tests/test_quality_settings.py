@@ -78,6 +78,18 @@ class QualitySettingsTests(unittest.TestCase):
         self.addCleanup(app.close)
         return app
 
+    def test_retired_mode_does_not_restore_as_auto(self):
+        self.path.write_text(json.dumps({'voice_mode': 'chatterbox'}), encoding='utf-8')
+        app = self.harness()
+        app.load_settings()
+        self.assertEqual(app.voice_mode, 'chatterbox')
+        self.assertEqual(app._get_audio_settings()['voice_mode'], 'chatterbox')
+        self.assertEqual(read_form(app)['policy'], 'chatterbox')
+        with self.assertRaises(ValueError):
+            set_option(app, ['policy', 'chatterbox'])
+        set_option(app, ['policy', 'edge'])
+        self.assertEqual(app.voice_mode, 'edge')
+
     def test_desktop_settings_and_task_snapshot_roundtrip(self):
         app = self.harness()
         self.assertEqual(read_form(app)["translationQuality"], "fast")

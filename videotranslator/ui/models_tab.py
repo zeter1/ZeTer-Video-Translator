@@ -107,7 +107,10 @@ class UIModelsMixin:
         return True
 
     def _build_ai_models_panel(self, parent):
-        self.runtime_model_manager = RuntimeModelManager(defer_local_recovery=True)
+        # The private acceptance startup has already bound the exact manager.
+        # Ordinary startup creates the same default manager as before.
+        if private_adapter(self) is None:
+            self.runtime_model_manager = RuntimeModelManager(defer_local_recovery=True)
         self._local_package_recovery_pending = True
 
         intro = ttk.LabelFrame(parent, text="Hybrid AI v9 — локальные переводчики и голоса", padding=10)
@@ -727,7 +730,9 @@ class UIModelsMixin:
                     or model_id == "local-tts-qwen_base" and action == "rights"):
                 self._qwen_model_action(action, model_id)
                 return
-            self.lbl_model_action.config(text="Локальный TTS: runtime ещё не проверен, установка недоступна.")
+            from videotranslator.tts.local_contract import RETIRED_TTS_MODE, RETIRED_TTS_MESSAGE
+            self.lbl_model_action.config(text=RETIRED_TTS_MESSAGE if model_id == "local-tts-" + RETIRED_TTS_MODE
+                                         else "Локальный TTS: runtime ещё не проверен, установка недоступна.")
             return
         if not model_id:
             messagebox.showinfo("Выберите модель", "Сначала выберите переводчик, движок или голос в таблице.")

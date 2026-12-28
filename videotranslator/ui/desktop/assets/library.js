@@ -14,7 +14,7 @@ function preferred(){
 }
 function voiceRows(all=false){
  return voices().filter(v=>all||s.voiceTab==='all'||s.voiceTab===v.engine).map(v=>{
-   const sel=v.id===preferred().id&&target()==='Русский',playing=voicePlaying===v.id
+   const sel=s.policy!=='chatterbox'&&v.id===preferred().id&&target()==='Русский',playing=voicePlaying===v.id
    const pending=state.planned.includes(v.needed)
    return `<article class="vline ${sel?'chosen':''} ${playing?'speaking':''}">
    ${ib('sample',playing?'Остановить образец':'Пример голоса '+v.name,playing?'Pause':'Play',v.id,'listen',15,!v.ok)}
@@ -33,7 +33,7 @@ function voicePage(){
  <div class="between"><span class="muted">Темп образца</span>${pick('sampleSpeed',['1.00',...s.speeds].map(v=>[v,v.replace('.',',')+'×']),s.sampleSpeed,'Темп образца')}</div>
  ${btn('sample','Образец · '+esc(v.name),'Play',v.id,'primary full',!v.ok)}
  <div class="small dim" data-sound>${local?'Piper озвучивает текст на компьютере.':'Перед отправкой текста в Edge программа спросит разрешение.'}</div></section>
- <section class="panel pad stack"><h3>Для новых переводов</h3>${target()!=='Русский'?'<p class="small muted">Для других языков замена голосов автоматическая. Режимы Edge и Piper настраиваются для русского языка.</p>':`${pick('policy',[['auto','Автоматически, с заменой'],['edge','Только выбранный Edge'],...(target()==='Русский'?[['piper','Только выбранный Piper']]:[])],s.policy,'Если голос недоступен')}
+ <section class="panel pad stack"><h3>Для новых переводов</h3>${s.policy==='chatterbox'?hint('CircleHelp','Сохранённый движок недоступен. Выберите новый голос или явно включите автоматический режим.'):''}${target()!=='Русский'?'<p class="small muted">Для других языков замена голосов автоматическая. Режимы Edge и Piper настраиваются для русского языка.</p>':`${pick('policy',[['auto','Автоматически, с заменой'],['edge','Только выбранный Edge'],...(target()==='Русский'?[['piper','Только выбранный Piper']]:[])],s.policy,'Если голос недоступен')}
  <p class="small muted">${s.policy!=='auto'?'Если диктор недоступен, задача остановится. Готовые реплики сохранятся.':'Если основной голос недоступен, программа сможет подобрать другой.'} Задания в очереди сохраняют свой голос.</p>`}
  ${field('Резервный голос Piper',pick('local',voices().filter(v=>v.engine==='piper').map(v=>[v.id,v.name]),s.local,'Голос Piper'))}</section></div></div></div>`
 }

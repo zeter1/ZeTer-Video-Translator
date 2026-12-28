@@ -1,17 +1,14 @@
 name: Local TTS portable XTTS candidate
+# Historical excluded commercial candidates: retain evidence/steps, never execute.
 on:
-  push:
-    branches: [feature/local-tts-engines]
-    paths:
-      - '.github/workflows/local-tts-portable-xtts.yml'
-      - 'tools/probe_portable_xtts.py'
-      - 'videotranslator/models/local_runtime.py'
-      - 'videotranslator/models/runtime_archive.py'
+  workflow_dispatch:
+
 permissions:
   contents: read
   actions: read
 jobs:
   portable:
+    if: ${{ false }}
     runs-on: windows-latest
     timeout-minutes: 45
     env:

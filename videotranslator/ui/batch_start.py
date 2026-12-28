@@ -160,6 +160,11 @@ class UIBatchStartMixin:
             messagebox.showinfo("Qwen", "Для восстановления Qwen повторно привяжите задачу во вкладке задач.")
             return
         adapter = private_adapter(self)
+        from videotranslator.tts.local_contract import RETIRED_TTS_MODE, RETIRED_TTS_MESSAGE
+        if ((adapter is None or adapter.selection is None)
+                and batch_settings.get('audio', {}).get('voice_mode') == RETIRED_TTS_MODE):
+            messagebox.showerror("Голос недоступен", RETIRED_TTS_MESSAGE)
+            return
         if adapter is not None and adapter.selection is not None:
             from videotranslator.tts.local_contract import LocalTTSError
             if not queue_mode:
@@ -346,6 +351,13 @@ class UIBatchStartMixin:
             volume = int(settings.get("original_volume_pct", 15))
             review = bool(settings.get("review_before_tts"))
             audio_settings = normalize_audio_settings(settings.get("audio") or {})
+            from videotranslator.tts.local_contract import RETIRED_TTS_MODE, RETIRED_TTS_MESSAGE
+            if audio_settings.get("voice_mode") == RETIRED_TTS_MODE:
+                batch_state["status"] = "start_failed"
+                self._task_start_failed(batch_state)
+                self._set_busy(False)
+                messagebox.showerror("Голос недоступен", RETIRED_TTS_MESSAGE)
+                return False
             if not target_info or not voice or not model:
                 raise ValueError("saved task settings are incomplete")
             private_selection = private_qwen_selection(batch_state)

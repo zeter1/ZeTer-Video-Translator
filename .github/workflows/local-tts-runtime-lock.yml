@@ -1,17 +1,15 @@
 name: Local TTS CPU runtime candidate locks
 
+# Historical excluded commercial candidates: retain evidence/steps, never execute.
 on:
-  push:
-    branches: [feature/local-tts-engines]
-    paths:
-      - '.github/workflows/local-tts-runtime-lock.yml'
-      - 'tools/lock_local_tts_runtime.py'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   resolve:
+    if: ${{ false }}
     runs-on: windows-latest
     timeout-minutes: 45
     strategy:

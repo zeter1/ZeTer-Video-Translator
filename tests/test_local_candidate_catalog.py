@@ -11,10 +11,9 @@ from videotranslator.ui.models_tab import UIModelsMixin
 class LocalCandidateCatalogTests(unittest.TestCase):
     def test_candidate_metadata_and_legacy_catalog_separation(self):
         rows = {r['engine']: r for r in describe_local_candidates()}
-        self.assertEqual(set(rows), {'qwen_custom', 'qwen_base', 'chatterbox'})
+        self.assertEqual(set(rows), {'qwen_custom', 'qwen_base'})
         self.assertEqual(rows['qwen_custom']['size_bytes'], 2498383610)
         self.assertEqual(rows['qwen_base']['size_bytes'], 2516100892)
-        self.assertEqual(rows['chatterbox']['size_bytes'], 1056381804 + 2143989928 + 5695784)
         legacy = {row['id'] for row in get_catalog()}
         for row in rows.values():
             self.assertNotIn(row['id'], legacy)
@@ -26,9 +25,7 @@ class LocalCandidateCatalogTests(unittest.TestCase):
             self.assertIn('модел', row['license_note'])
             self.assertIn('не', row['status'].lower())
             self.assertTrue(all(url.startswith('https://') for _, url in row['license_terms']))
-        self.assertIn('не менее', rows['chatterbox']['size_note'])
-        self.assertIn('MIT', rows['chatterbox']['license_note'])
-        for engine in ('silero', 'xtts', 'f5'):
+        for engine in ('silero', 'xtts', 'f5', 'chatterbox'):
             self.assertTrue(is_local_candidate_id('local-tts-' + engine))
         self.assertFalse(is_local_candidate_id('piper-engine'))
         self.assertFalse(is_local_candidate_id('local-tts-other'))
@@ -40,7 +37,7 @@ class LocalCandidateCatalogTests(unittest.TestCase):
         a.ai_models_tree.item.return_value = ('', '', '', '', '', 'Установлено')
         data = read_catalog(a)['items']
         candidates = [m for m in data if m.get('readOnly')]
-        self.assertEqual({m['engine'] for m in candidates}, {'qwen_custom', 'qwen_base', 'chatterbox'})
+        self.assertEqual({m['engine'] for m in candidates}, {'qwen_custom', 'qwen_base'})
         for m in candidates:
             self.assertFalse(m['available'])
             self.assertNotEqual(m['kind'], 'voice')
@@ -58,7 +55,7 @@ class LocalCandidateCatalogTests(unittest.TestCase):
                         model_action(a, [op, m['id']])
                     a._model_action.assert_not_called()
         a._model_action.reset_mock()
-        for engine in ('silero', 'xtts', 'f5'):
+        for engine in ('silero', 'xtts', 'f5', 'chatterbox'):
             with self.assertRaises(ValueError):
                 model_action(a, ['install', 'local-tts-' + engine])
         a._model_action.assert_not_called()

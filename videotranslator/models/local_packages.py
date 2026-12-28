@@ -80,12 +80,6 @@ def _item(engine, version):
             'source_revision': version, 'sha256': digest}, records
 
 
-# Candidate-only V3 identity: the three pinned upstream weight pointers are
-# a lower bound, not an approved install manifest or verified runtime.
-_CHATTERBOX_V3_REVISION = '5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18'
-_CHATTERBOX_V3_MIN_BYTES = 1056381804 + 2143989928 + 5695784
-
-
 def is_local_candidate_id(model_id):
     # Keep retired IDs blocked even after removing their catalog rows.
     return isinstance(model_id, str) and model_id in {
@@ -97,25 +91,16 @@ def describe_local_candidates():
     names = {
         'qwen_custom': ('Qwen3-TTS CustomVoice', 'Готовые голоса; качество русской речи ещё проверяется'),
         'qwen_base': ('Qwen3-TTS Base', 'Клонирование по разрешённому образцу и его тексту'),
-        'chatterbox': ('Chatterbox Multilingual V3', 'Клонирование; совместимость V3 ещё не подтверждена'),
     }
     rows = []
     for engine, (name, quality) in names.items():
-        if engine == 'chatterbox':
-            version = _CHATTERBOX_V3_REVISION
-            size = _CHATTERBOX_V3_MIN_BYTES
-            terms = [['MIT', 'https://huggingface.co/ResembleAI/chatterbox/blob/' + version + '/README.md']]
-            size_note = f'не менее {size / 1_000_000:.1f} МБ веса; состав пакета уточняется'
-            disk_note = f'не менее {size / 1_000_000:.1f} МБ + дополнительные файлы и runtime'
-            status = 'V3 runtime не подтверждён'
-        else:
-            version = _VERSIONS[engine]
-            item, records = _item(engine, version)
-            terms = _license_terms(item)
-            size = sum(record.size_bytes for record in records)
-            size_note = f'{size / 1_000_000:.1f} МБ веса; runtime отдельно'
-            disk_note = f'не менее {size / 1_000_000:.1f} МБ + runtime'
-            status = 'Приёмка runtime и качества не завершена'
+        version = _VERSIONS[engine]
+        item, records = _item(engine, version)
+        terms = _license_terms(item)
+        size = sum(record.size_bytes for record in records)
+        size_note = f'{size / 1_000_000:.1f} МБ веса; runtime отдельно'
+        disk_note = f'не менее {size / 1_000_000:.1f} МБ + runtime'
+        status = 'Приёмка runtime и качества не завершена'
         rows.append(dict(id='local-tts-' + engine, name=name, engine=engine, type='local_tts_candidate',
                          quality=quality, version=version, size_bytes=size,
                          size_download_mb=size / 1_000_000, size_disk_mb=size / 1_000_000,

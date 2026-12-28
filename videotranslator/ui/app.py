@@ -19,12 +19,17 @@ from videotranslator.ui.controls import UIControlsMixin
 from videotranslator.ui.settings import UISettingsMixin
 from videotranslator.ui.models_tab import UIModelsMixin
 from videotranslator.ui.tasks import UITasksMixin
+from videotranslator.ui.qwen_private import attach_private_startup
 
 
 class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixin, UIReviewMixin, UIControlsMixin, UISettingsMixin, UIModelsMixin):
     """Tkinter application composition root."""
 
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, *, _private_qwen_service=None):
+        # Private acceptance callers explicitly supply an in-process service.
+        # The public bootstrap supplies none and never reads a service from state.
+        self.config_file = (Path.home() / ".video_translator_max_quality_sync.json"
+                            if _private_qwen_service is None else attach_private_startup(self, _private_qwen_service))
         self.root = root
         self.root.title("ZeTer Video Translator")
         height = min(750, max(570, self.root.winfo_screenheight() - 115))
@@ -44,7 +49,6 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
         self.root.minsize(690, 540)
         self.root.resizable(True, True)
 
-        self.config_file = Path.home() / ".video_translator_max_quality_sync.json"
         self.video_files = []
         self._cancel_event = threading.Event()
         self._processing = False
