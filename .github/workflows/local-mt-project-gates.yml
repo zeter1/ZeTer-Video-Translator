@@ -1,0 +1,83 @@
+name: Local MT project gates
+
+on:
+  push:
+    branches: [feature/local-neural-text-translation]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: local-mt-project-gates-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  project-gates:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/feature/local-neural-text-translation'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - name: Checkout isolated feature source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install existing project dependencies
+        shell: pwsh
+        run: |
+          python -m pip install -r requirements.txt -r requirements-optional-ai.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run owner routing and project gates
+        id: gates
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'local-mt-project-evidence'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @("expected=$env:GITHUB_SHA", "actual=$actual") | Set-Content -Encoding utf8 (Join-Path $evidence 'checkout.txt')
+          if ($actual -ne $env:GITHUB_SHA) { throw 'Unexpected checkout SHA' }
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
+          function Invoke-Gate {
+            param([string]$LogName, [string[]]$PythonArgs)
+            & python @PythonArgs 2>&1 | Tee-Object -FilePath (Join-Path $evidence $LogName)
+            $code = $LASTEXITCODE
+            "exit=$code" | Add-Content -Path (Join-Path $evidence $LogName) -Encoding utf8
+            if ($code -ne 0) { exit $code }
+          }
+          foreach ($card in @('translation_requests', 'local_ai_models', 'translation_checkpoint')) {
+            Invoke-Gate -LogName "$card-owner.txt" -PythonArgs @('tools/find_owner.py', $card)
+            Invoke-Gate -LogName "$card-context.txt" -PythonArgs @('tools/codex_context.py', $card)
+            Invoke-Gate -LogName "$card-code.txt" -PythonArgs @('tools/codex_context.py', $card, '--code')
+            Invoke-Gate -LogName "$card-verify.txt" -PythonArgs @('tools/verify_task.py', '--card', $card)
+          }
+          Invoke-Gate -LogName 'verify-project.txt' -PythonArgs @('tools/verify_project.py')
+          git status --short | Set-Content -Encoding utf8 (Join-Path $evidence 'workspace-status.txt')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Preserve gate and navigation evidence
+        if: always() && steps.gates.outcome != 'skipped'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: local-mt-project-gates-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/local-mt-project-evidence/
+            docs/CODE_MAP.json
+            docs/CODE_INDEX.md
+            docs/TASK_CARDS.md
+            docs/CONTEXT_BENCHMARK.md
+          if-no-files-found: error
+          retention-days: 30
