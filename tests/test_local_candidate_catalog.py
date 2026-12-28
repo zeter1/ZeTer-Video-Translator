@@ -11,10 +11,10 @@ from videotranslator.ui.models_tab import UIModelsMixin
 class LocalCandidateCatalogTests(unittest.TestCase):
     def test_candidate_metadata_and_legacy_catalog_separation(self):
         rows = {r['engine']: r for r in describe_local_candidates()}
-        self.assertEqual(set(rows), {'silero', 'xtts', 'f5'})
-        self.assertEqual(rows['silero']['size_bytes'], 147664410)
-        self.assertEqual(rows['xtts']['size_bytes'], 1863601630 + 7754818 + 4355 + 335171)
-        self.assertEqual(rows['f5']['size_bytes'], 1348435761 + 565 + 13800 + 461 + 54365991)
+        self.assertEqual(set(rows), {'qwen_custom', 'qwen_base', 'chatterbox'})
+        self.assertEqual(rows['qwen_custom']['size_bytes'], 2498383610)
+        self.assertEqual(rows['qwen_base']['size_bytes'], 2516100892)
+        self.assertEqual(rows['chatterbox']['size_bytes'], 1056381804 + 2143989928 + 5695784)
         legacy = {row['id'] for row in get_catalog()}
         for row in rows.values():
             self.assertNotIn(row['id'], legacy)
@@ -23,8 +23,13 @@ class LocalCandidateCatalogTests(unittest.TestCase):
             self.assertFalse(row['ready'])
             self.assertTrue(row['read_only'])
             self.assertIn('runtime', row['disk_note'])
-            self.assertIn('Некоммерческое', row['license_note'])
+            self.assertIn('модел', row['license_note'])
+            self.assertIn('не', row['status'].lower())
             self.assertTrue(all(url.startswith('https://') for _, url in row['license_terms']))
+        self.assertIn('не менее', rows['chatterbox']['size_note'])
+        self.assertIn('MIT', rows['chatterbox']['license_note'])
+        for engine in ('silero', 'xtts', 'f5'):
+            self.assertTrue(is_local_candidate_id('local-tts-' + engine))
         self.assertFalse(is_local_candidate_id('piper-engine'))
         self.assertFalse(is_local_candidate_id('local-tts-other'))
 
@@ -35,7 +40,7 @@ class LocalCandidateCatalogTests(unittest.TestCase):
         a.ai_models_tree.item.return_value = ('', '', '', '', '', 'Установлено')
         data = read_catalog(a)['items']
         candidates = [m for m in data if m.get('readOnly')]
-        self.assertEqual(len(candidates), 3)
+        self.assertEqual({m['engine'] for m in candidates}, {'qwen_custom', 'qwen_base', 'chatterbox'})
         for m in candidates:
             self.assertFalse(m['available'])
             self.assertNotEqual(m['kind'], 'voice')
@@ -43,6 +48,9 @@ class LocalCandidateCatalogTests(unittest.TestCase):
             for op in ('install', 'verify', 'remove', 'update', 'unplan'):
                 with self.assertRaises(ValueError):
                     model_action(a, [op, m['id']])
+        for engine in ('silero', 'xtts', 'f5'):
+            with self.assertRaises(ValueError):
+                model_action(a, ['install', 'local-tts-' + engine])
         a._model_action.assert_not_called()
         self.assertTrue(next(m for m in data if m['id'] == 'piper-engine')['available'])
 
@@ -50,7 +58,7 @@ class LocalCandidateCatalogTests(unittest.TestCase):
         a = UIModelsMixin()
         a._processing = False
         a.ai_models_tree = Mock()
-        a.ai_models_tree.selection.return_value = ('local-tts-xtts',)
+        a.ai_models_tree.selection.return_value = ('local-tts-chatterbox',)
         a.lbl_model_action = Mock()
         buttons = ('btn_model_install', 'btn_model_remove', 'btn_model_verify', 'btn_model_update')
         for attr in (*buttons, 'btn_model_refresh'):

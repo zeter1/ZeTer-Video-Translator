@@ -33,7 +33,11 @@ class CommercialQwenPackageTests(unittest.TestCase):
                 self.assertTrue(is_local_candidate_id(item['id']))
                 with self.assertRaises(LocalTTSError):
                     _item(engine, 'main')
-        self.assertFalse(any(row['engine'].startswith('qwen') for row in describe_local_candidates()))
+        rows = {row['engine']: row for row in describe_local_candidates()}
+        for engine in ('qwen_custom', 'qwen_base'):
+            self.assertTrue(rows[engine]['read_only'])
+            self.assertFalse(rows[engine]['ready'])
+            self.assertEqual(rows[engine]['license_terms'][0][0], 'Apache-2.0')
 
     def test_consent_and_transaction_are_bound_to_exact_engine(self):
         with tempfile.TemporaryDirectory() as tmp:
