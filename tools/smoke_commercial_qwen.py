@@ -56,6 +56,13 @@ def restore():
         raise RuntimeError("Lock checkout mismatch")
 
 
+def wheel_notice_entries(wheel):
+    return [item.filename for item in wheel.infolist() if not item.is_dir() and
+            (any(k in Path(item.filename).name.lower() for k in
+                 ("license", "licence", "notice", "copying", "copyright")) or
+             ".dist-info/licenses/" in item.filename.lower())]
+
+
 def prepare():
     if sys.version_info[:3] != (3, 13, 17) or sys.maxsize < 2**32:
         raise RuntimeError("Expected CPython 3.13.17 x64")
@@ -104,8 +111,7 @@ def prepare():
         elif h != row["sha256"] or p.stat().st_size != row["size_bytes"]:
             raise RuntimeError(f"Wheel mismatch: {name}")
         with zipfile.ZipFile(p) as z:
-            entries = [n for n in z.namelist() if any(k in Path(n).name.lower()
-                       for k in ("license", "notice", "copying", "copyright"))]
+            entries = wheel_notice_entries(z)
         notices.append({"wheel": name, "sha256": h, "license_metadata": row["license_expression"] or row["license"],
                         "license_classifiers": row["license_classifiers"], "notice_entries": entries})
     if not sox_hash:
