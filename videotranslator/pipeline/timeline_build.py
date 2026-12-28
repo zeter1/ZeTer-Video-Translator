@@ -27,10 +27,36 @@ def master_voice_audio(*args, **kwargs):
 def run_subprocess(*args, **kwargs):
     return call_legacy_override('run_subprocess', _legacy_run_subprocess, *args, **kwargs)
 
+def _timeline_text(translator, seg, hard_slot, is_russian):
+    raw = seg.get("translated") or ""
+    if is_russian:
+        if getattr(translator, "course_topic", "") and not seg.get("manual"):
+            raw = concise_speech(raw, hard_slot)
+        raw = russian_speech(raw, translator.audio_settings.get("pronunciation", ""))
+    return normalize_tts_text(raw)
+
+
+def _private_qwen_plan(translator, segments, video_dur):
+    ordered = sorted((dict(seg) for seg in segments), key=lambda seg: float(seg.get("start", 0.0)))
+    plan = []
+    for index, seg in enumerate(ordered):
+        if seg.get("skip_tts") is True:
+            continue
+        _, _, hard_slot = calc_quality_slot(ordered, index, video_dur)
+        text = _timeline_text(translator, seg, hard_slot, True)
+        if not text:
+            raise RuntimeError("Пустая фраза в задании Qwen")
+        plan.append((index + 1, text))
+    if not plan:
+        raise RuntimeError("Нет фраз в задании Qwen")
+    return tuple(plan)
+
+
 class TimelineBuildMixin:
     """Focused behavior-preserving mixin extracted for AI-local navigation."""
 
-    def build_timeline(self, segments: list, video_dur: float, voice: str) -> tuple[str, list, float]:
+    def build_timeline(self, segments: list, video_dur: float, voice: str, *,
+                       _qwen_job=None, _qwen_identity=None) -> tuple[str, list, float]:
         total = len(segments or [])
         if total == 0:
             raise RuntimeError("Нет сегментов для озвучки.")
@@ -92,12 +118,7 @@ class TimelineBuildMixin:
             start = float(seg.get("start", 0.0))
             end = float(seg.get("end", 0.0))
             spoken_slot, target_slot, hard_slot = calc_quality_slot(segments, zero_index, video_dur)
-            raw = seg.get("translated") or ""
-            if is_russian:
-                if getattr(self, "course_topic", "") and not seg.get("manual"):
-                    raw = concise_speech(raw, hard_slot)
-                raw = russian_speech(raw, self.audio_settings.get("pronunciation", ""))
-            text = normalize_tts_text(raw)
+            text = _timeline_text(self, seg, hard_slot, is_russian)
             if not text:
                 self.log(f"      ⏭️ [{i}] пропуск: пустой перевод")
                 self._increment_tts_stat("skipped")
@@ -107,12 +128,27 @@ class TimelineBuildMixin:
         if not jobs:
             raise RuntimeError("Нужна хотя бы одна фраза для озвучки.")
         jobs_by_index = {job[1]: job for job in jobs}
+        if _qwen_job is not None:
+            if (not is_russian or self._voice_mode != _qwen_job.request.engine
+                    or voice != _qwen_job.request.voice
+                    or _qwen_identity != _qwen_job.identity(_private_qwen_plan(self, segments, video_dur))):
+                raise RuntimeError("Задание Qwen не соответствует плану озвучки")
+            # Dedicated serial route avoids concurrent heavyweight workers and
+            # never enters Edge/gTTS recovery. Each segment revalidates trust.
+            def prepare(text, voice, i, target_slot, hard_slot):
+                context = _qwen_job.segment_context(i, text, _qwen_identity)
+                result = self._prepare_tts_segment(text, voice, i, target_slot, hard_slot,
+                                                   _qwen_candidate=context)
+                if not result[0] or result[2].get("source_provider") != _qwen_job.request.engine:
+                    raise RuntimeError("Не подтверждён сегмент выбранного Qwen")
+                return result
 
         self._problem(
             "tts_parallel_preparation_started",
-            message="Начата параллельная подготовка сегментов озвучки.",
+            message=("Начата последовательная подготовка Qwen." if _qwen_job is not None
+                     else "Начата параллельная подготовка сегментов озвучки."),
             segments=len(jobs),
-            workers=TTS_PREPARE_WORKERS,
+            workers=1 if _qwen_job is not None else TTS_PREPARE_WORKERS,
             cache_dir=str(self.tts_cache.directory),
             speed_limit=self.speech_speed_limit,
         )
@@ -153,43 +189,50 @@ class TimelineBuildMixin:
                 raise RuntimeError("Закреплённый голос недоступен. Проверьте голос во вкладке «Переводчики и голоса».")
             else:
                 preparation_failures.append(i)
-        with ThreadPoolExecutor(max_workers=TTS_PREPARE_WORKERS, thread_name_prefix="tts-prepare") as executor:
-            future_by_index = {
-                i: executor.submit(self._prepare_tts_segment, text, voice, i, target_slot, hard_slot)
-                for _zero_index, i, _seg, text, _start, _end, _spoken_slot, target_slot, hard_slot in jobs if i not in prepared
-            }
+        if _qwen_job is not None:
             for completed, job in enumerate(jobs, 1):
                 self._check_cancel()
-                zero_index, i, seg, text, start, end, spoken_slot, target_slot, hard_slot = job
-                self.set_progress(55 + int(completed / max(1, len(jobs)) * 28), f"Озвучка {completed}/{len(jobs)}...")
-                if i in prepared:
-                    continue
-                try:
-                    final_path, tts_dur, stats = future_by_index[i].result()
-                    prepared[i] = (final_path, tts_dur, stats)
-                    if not final_path:
+                _, i, _, text, _, _, _, target_slot, hard_slot = job
+                self.set_progress(55 + int(completed / len(jobs) * 28), f"Озвучка {completed}/{len(jobs)}...")
+                prepared[i] = prepare(text, voice, i, target_slot, hard_slot)
+        else:
+            with ThreadPoolExecutor(max_workers=TTS_PREPARE_WORKERS, thread_name_prefix="tts-prepare") as executor:
+                future_by_index = {
+                    i: executor.submit(self._prepare_tts_segment, text, voice, i, target_slot, hard_slot)
+                    for _zero_index, i, _seg, text, _start, _end, _spoken_slot, target_slot, hard_slot in jobs if i not in prepared
+                }
+                for completed, job in enumerate(jobs, 1):
+                    self._check_cancel()
+                    zero_index, i, seg, text, start, end, spoken_slot, target_slot, hard_slot = job
+                    self.set_progress(55 + int(completed / max(1, len(jobs)) * 28), f"Озвучка {completed}/{len(jobs)}...")
+                    if i in prepared:
+                        continue
+                    try:
+                        final_path, tts_dur, stats = future_by_index[i].result()
+                        prepared[i] = (final_path, tts_dur, stats)
+                        if not final_path:
+                            preparation_failures.append(i)
+                    except CancelledError:
+                        raise
+                    except Exception as exc:
                         preparation_failures.append(i)
-                except CancelledError:
-                    raise
-                except Exception as exc:
-                    preparation_failures.append(i)
-                    prepared[i] = (None, 0.0, {})
-                    self.log(f"      ⚠️ TTS-сегмент {i} не подготовлен: {compact_exception(exc)}")
-                    self._problem(
-                        "tts_segment_failed",
-                        level="warning",
-                        message="Первый проход подготовки TTS-сегмента завершился исключением; будет второй проход.",
-                        tts_segment_index=i,
-                        voice=voice,
-                        text_length=len(text),
-                        text_sha256=hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest(),
-                        exception={
-                            "type": type(exc).__name__,
-                            "category": classify_exception(exc),
-                            "message": compact_exception(exc, max_len=1000),
-                            "chain": exception_chain(exc),
-                        },
-                    )
+                        prepared[i] = (None, 0.0, {})
+                        self.log(f"      ⚠️ TTS-сегмент {i} не подготовлен: {compact_exception(exc)}")
+                        self._problem(
+                            "tts_segment_failed",
+                            level="warning",
+                            message="Первый проход подготовки TTS-сегмента завершился исключением; будет второй проход.",
+                            tts_segment_index=i,
+                            voice=voice,
+                            text_length=len(text),
+                            text_sha256=hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest(),
+                            exception={
+                                "type": type(exc).__name__,
+                                "category": classify_exception(exc),
+                                "message": compact_exception(exc, max_len=1000),
+                                "chain": exception_chain(exc),
+                            },
+                        )
 
 # CODEX-PHASE TL3 RECOVERY — sequential retry and controlled gTTS fallback
 # CODEX-PHASE TL3A EDGE_RECOVERY — sequential selected-voice recovery for first-pass failures
@@ -562,13 +605,14 @@ class TimelineBuildMixin:
             message="Итог подготовки TTS-сегментов.",
             **tts_summary,
             failed_indices=preparation_failures,
-            workers=TTS_PREPARE_WORKERS,
+            workers=1 if _qwen_job is not None else TTS_PREPARE_WORKERS,
             cache_dir=str(self.tts_cache.directory),
         )
-        self._finish_edge_voice_preservation(
-            reason="tts_stage_finished",
-            notify_action="stage_finished",
-        )
+        if _qwen_job is None:
+            self._finish_edge_voice_preservation(
+                reason="tts_stage_finished",
+                notify_action="stage_finished",
+            )
 
         if preparation_failures:
             preview = ", ".join(str(index) for index in preparation_failures[:20])

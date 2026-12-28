@@ -189,7 +189,7 @@ class ProcessMixin:
     def process(self, input_path: str, output_path: str, voice: str, model_size: str,
                 keep_original: bool, orig_vol_pct: int, target_info: dict | None = None,
                 review_before_tts: bool = False, audio_settings: dict | None = None, *,
-                mix_preview=None, mix_preview_state=None) -> bool:
+                mix_preview=None, mix_preview_state=None, _qwen_job=None) -> bool:
         video = None
         tts_clip = None
         final_audio = None
@@ -209,7 +209,17 @@ class ProcessMixin:
             self.target_info = dict(target_info or get_target_language(DEFAULT_TARGET_LANGUAGE))
             self.audio_settings = normalize_audio_settings(audio_settings)
             from videotranslator.tts.local_contract import require_local_pipeline_ready
-            require_local_pipeline_ready(self.audio_settings.get("voice_mode", "auto"))
+            if _qwen_job is None:
+                require_local_pipeline_ready(self.audio_settings.get("voice_mode", "auto"))
+            else:
+                from videotranslator.pipeline.qwen_job import _PrivateQwenJob
+                from videotranslator.recovery.completion import publication_hook
+                if (type(_qwen_job) is not _PrivateQwenJob or publication_hook.get() is not None
+                        or self.target_info.get("code") != "ru" or voice != _qwen_job.request.voice
+                        or self.audio_settings.get("voice_mode") != _qwen_job.request.engine):
+                    raise RuntimeError("Недопустимый приватный контекст Qwen")
+                with _qwen_job.authorize(self.cancel):
+                    pass
             automatic = self.audio_settings.get("auto_ru") is True and self.target_info.get("code") == "ru"
             if model_size == "auto":
                 from videotranslator.speech.whisper import automatic_whisper_model
@@ -544,6 +554,8 @@ class ProcessMixin:
                 and not result.get("uncertain_language")
                 and not any(s.get("_language") not in (None, "", "ru") for s in segs_raw)
             ):
+                if _qwen_job is not None:
+                    raise RuntimeError("Приватное задание Qwen не допускает перенос исходного видео")
                 self._problem(
                     "stage_finished",
                     message="Русская речь подтверждена; полный ASR и перевод не требуются.",
@@ -1191,13 +1203,25 @@ class ProcessMixin:
                 voice, self.target_info, self.audio_settings, video_dur, translated,
                 neutral_version=voice_artifact_version(self.audio_settings),
             )
+            qwen_identity = None
+            if _qwen_job is not None:
+                from videotranslator.pipeline.timeline_build import _private_qwen_plan
+                qwen_identity = _qwen_job.identity(_private_qwen_plan(self, translated, video_dur))
+                audio_recovery_settings["private_qwen_job"] = qwen_identity
+                audio_recovery_settings["course_topic"] = self.course_topic
             cached_audio = None
             if stage_recovery is not None:
                 try:
-                    cached_audio = stage_recovery.load_audio(audio_recovery_settings)
+                    if _qwen_job is None:
+                        cached_audio = stage_recovery.load_audio(audio_recovery_settings)
+                    else:
+                        with _qwen_job.authorize(self.cancel):
+                            cached_audio = stage_recovery.load_audio(audio_recovery_settings)
                 except CancelledError:
                     raise
                 except Exception as exc:
+                    if _qwen_job is not None:
+                        raise
                     self.log(f"   ⚠️ Контрольная точка озвучки недоступна: {exc}")
             if cached_audio is not None:
                 tts_wav, pause_plan, final_dur, saved_stats = cached_audio
@@ -1207,14 +1231,23 @@ class ProcessMixin:
                 self.log("   💾 Готовая озвучка и Pause Sync восстановлены.")
                 self._problem("voice_checkpoint_restored", message="Готовая озвучка восстановлена.")
             else:
-                tts_wav, pause_plan, final_dur = self.build_timeline(translated, video_dur, voice)
+                tts_wav, pause_plan, final_dur = self.build_timeline(
+                    translated, video_dur, voice, **({"_qwen_job": _qwen_job, "_qwen_identity": qwen_identity}
+                                                    if _qwen_job is not None else {}))
                 if stage_recovery is not None:
                     try:
-                        stage_recovery.save_audio(audio_recovery_settings, tts_wav, pause_plan,
-                                                  final_dur, dict(self.tts_stats))
+                        if _qwen_job is None:
+                            stage_recovery.save_audio(audio_recovery_settings, tts_wav, pause_plan,
+                                                      final_dur, dict(self.tts_stats))
+                        else:
+                            with _qwen_job.authorize(self.cancel):
+                                stage_recovery.save_audio(audio_recovery_settings, tts_wav, pause_plan,
+                                                          final_dur, dict(self.tts_stats))
                     except CancelledError:
                         raise
                     except Exception as exc:
+                        if _qwen_job is not None:
+                            raise
                         self.log(f"   ⚠️ Не удалось сохранить готовую озвучку: {exc}")
             self._problem(
                 "stage_finished",
@@ -1361,6 +1394,7 @@ class ProcessMixin:
                 diagnostic=final_diagnostic,
                 audio_stream_index=audio_stream_index,
                 **({"accepted_mix_plan": accepted_mix_plan} if accepted_mix_plan is not None else {}),
+                **({"_publication_guard": lambda: _qwen_job.authorize(self.cancel)} if _qwen_job is not None else {}),
             )
 
 # CODEX-PHASE VT7 REPORTS — translated text + segment/pause diagnostics

@@ -5,6 +5,7 @@ from __future__ import annotations
 from videotranslator.core.compat_bridge import call_legacy_override
 
 import math
+from contextlib import nullcontext
 import os
 import shutil
 import subprocess
@@ -35,22 +36,24 @@ class FinalVideoSaveError(RuntimeError):
                          f"Файл для восстановления: {self.candidate_path}")
 
 
-def publish_video_candidate(source: str, destination: str, validate) -> None:
+def publish_video_candidate(source: str, destination: str, validate, *, _publication_guard=None) -> None:
     """Publish without exposing an incomplete copy or replacing another file."""
     proof = prepare_publication(source, destination)
     if proof is not None:
         # FFmpeg has closed the validated candidate. Flush it before publishing.
         with open(source, "r+b") as durable:
             os.fsync(durable.fileno())
-    try:
-        # Atomic, no overwrite, and no bulk I/O on the same filesystem.
-        os.link(source, destination)
-        return
-    except FileExistsError:
-        raise
-    except OSError:
-        # Cross-device or a filesystem without hard links.
-        pass
+    guard = _publication_guard or nullcontext
+    with guard():
+        try:
+            # Atomic, no overwrite, and no bulk I/O on the same filesystem.
+            os.link(source, destination)
+            return
+        except FileExistsError:
+            raise
+        except OSError:
+            # Cross-device or a filesystem without hard links.
+            pass
     fd, staged = tempfile.mkstemp(prefix='.vt-video-', suffix='.partial.mp4',
                                   dir=os.path.dirname(os.path.abspath(destination)))
     os.close(fd)
@@ -63,11 +66,12 @@ def publish_video_candidate(source: str, destination: str, validate) -> None:
                 raise OSError("staged output differs from publication receipt")
         if os.path.getsize(source) != os.path.getsize(staged) or not validate(staged):
             raise RuntimeError('Копия видео не прошла проверку; исходный результат сохранён.')
-        if os.name == 'nt':
-            # Windows rename refuses an existing destination.
-            os.rename(staged, destination)
-        else:
-            os.link(staged, destination)
+        with guard():
+            if os.name == 'nt':
+                # Windows rename refuses an existing destination.
+                os.rename(staged, destination)
+            else:
+                os.link(staged, destination)
     finally:
         if os.path.exists(staged):
             os.remove(staged)
@@ -143,7 +147,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                          audio_stream_index: int | None = None,
                          duck_original: bool | None = None, *,
                          voice_artifact_version=_VOICE_VERSION_ABSENT, voice_volume_pct: int = 100,
-                         accepted_mix_plan=None) -> str:
+                         accepted_mix_plan=None, _publication_guard=None) -> str:
     """
     Финальная сборка только через ffmpeg.
     Важно: MoviePy write_videofile здесь не используется, поэтому не появляются
@@ -417,7 +421,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                     ffprobe, path, log=log,
                     expected_video_duration=expected_video_duration,
                     expected_audio_duration=expected_audio_duration,
-                ))
+                ), **({"_publication_guard": _publication_guard} if _publication_guard is not None else {}))
 
             if not output_has_video_and_audio(
                 ffprobe, output_path, log=log,
