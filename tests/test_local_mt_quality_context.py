@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from tools.local_mt_quality.context_dev import corpus, background_for, evaluate_context
+from tools.local_mt_quality.context_dev import corpus, background_for, evaluate_context, topic_for
 
 
 class ContextDevContracts(unittest.TestCase):
@@ -36,6 +36,33 @@ class ContextDevContracts(unittest.TestCase):
                 self.assertEqual(set(row["variants"]), {"plain", "context"})
                 if not row["source"]:
                     self.assertTrue(all(v["output"] == "" for v in row["variants"].values()))
+
+    def test_theme_only_has_no_neighbor_or_reference_text(self):
+        rows = corpus()
+        calls = []
+        def translate(src, background):
+            calls.append((src, background))
+            return "Проверка" if src else ""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            report = {"rows": [], "quality_acceptance": "NOT_EVALUATED"}
+            evaluate_context(rows, translate, report, out, theme_only=True)
+            self.assertEqual(len(calls), 2 * len(rows))
+            for i, row in enumerate(rows):
+                topic = topic_for(rows, i)
+                expected = [(row["source"], None), (row["source"], topic)]
+                self.assertEqual(calls[i*2:i*2+2], expected if i % 2 == 0 else expected[::-1])
+                self.assertEqual(set(report["rows"][i]["variants"]), {"plain", "theme"})
+                if row["scene"] == "literal":
+                    self.assertIsNone(topic)
+                if topic:
+                    for case in rows:
+                        if case["source"]:
+                            self.assertNotIn(case["source"], topic)
+                        if case["reference"]:
+                            self.assertNotIn(case["reference"], topic)
+            self.assertEqual(report["status"], "OUTPUTS_READY_FOR_REVIEW")
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8")), report)
 
     def test_holdout_rejected_before_inference(self):
         rows = corpus()

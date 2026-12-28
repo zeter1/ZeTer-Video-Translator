@@ -69,7 +69,22 @@ def background_for(cases, index):
     return json.dumps(neighbors, ensure_ascii=False)
 
 
-def evaluate_context(cases, translate, report, out):
+# Controlled manual topic labels; no reference translations or neighboring
+# sentences. The literal scene intentionally uses no topic hint.
+TOPICS = {
+    "studio": "Audio engineering and musical instruments.",
+    "software": "Software development and version control.",
+    "travel": "Travel and outdoor activities.",
+    "electric": "Electrical engineering and electronics.",
+    "support": "Administrative applications and customer support.",
+}
+
+
+def topic_for(cases, index):
+    return TOPICS.get(cases[index]["domain"])
+
+
+def evaluate_context(cases, translate, report, out, *, theme_only=False):
     if any(row["split"] != "dev" for row in cases):
         raise ValueError("Only development scenes are allowed")
     if len({row["id"] for row in cases}) != len(cases):
@@ -77,13 +92,16 @@ def evaluate_context(cases, translate, report, out):
     for i, case in enumerate(cases):
         row = dict(case, variants={})
         # Alternate order to reduce systematic warm-cache/order bias.
-        order = ("plain", "context") if i % 2 == 0 else ("context", "plain")
+        variant_name = "theme" if theme_only else "context"
+        order = ("plain", variant_name) if i % 2 == 0 else (variant_name, "plain")
         row["order"] = order = list(order)
         for variant in order:
             started = time.perf_counter()
             result = {}
             try:
-                background = background_for(cases, i) if variant == "context" else None
+                background = None
+                if variant != "plain":
+                    background = topic_for(cases, i) if theme_only else background_for(cases, i)
                 output = translate(case["source"], background)
                 if not isinstance(output, str):
                     raise TypeError("Expected text")
@@ -106,6 +124,7 @@ def evaluate_context(cases, translate, report, out):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--theme-only", action="store_true")
     args = parser.parse_args()
     out = args.output.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -116,12 +135,16 @@ def main():
                   commit=os.environ.get("GITHUB_SHA"), rows=[],
                   corpus_sha256=hashlib.sha256(raw).hexdigest(),
                   reference_status="SYNTHETIC_DRAFT_NOT_INDEPENDENTLY_REVIEWED",
-                  comparison="same model; source-only vs same-scene neighbors",
+                  comparison=("same model; source-only vs manual topic only"
+                              if args.theme_only else "same model; source-only vs same-scene neighbors"),
+                  topic_source="MANUAL_DEV_LABELS" if args.theme_only else None,
                   network_isolation="LOOPBACK_ONLY_NOT_OS_ENFORCED")
     try:
         with tempfile.TemporaryDirectory(prefix="zeter-mt-context-dev-") as directory:
             run_hy(Path(directory), cases, report, out,
-                   evaluate_fn=evaluate_context, token_budget=True)
+                   evaluate_fn=lambda cases, translate, report, out: evaluate_context(
+                       cases, translate, report, out, theme_only=args.theme_only),
+                   token_budget=True)
     except Exception as exc:
         report.update(status="BLOCKED_OR_ERROR", error=f"{type(exc).__name__}: {exc}")
     finally:
