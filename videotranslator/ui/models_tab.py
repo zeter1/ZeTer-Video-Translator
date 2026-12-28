@@ -15,6 +15,7 @@ from videotranslator.ui import dialogs as messagebox
 from videotranslator.models.catalog import get_catalog
 from videotranslator.models.local_packages import describe_local_candidates, is_local_candidate_id
 from videotranslator.models.manager_v8 import RuntimeModelManager
+from videotranslator.ui.qwen_private import private_adapter, owner_model_action, cancel_private_operation
 
 
 def _bind_translation_quality_controls(app, profile_button, consent):
@@ -257,6 +258,10 @@ class UIModelsMixin:
             button.pack(side="left", padx=(0, 5))
         self.btn_model_rights = ttk.Button(controls, text="Права на голос", command=lambda: self._model_action("rights"))
         self.btn_model_rights.pack(side="left", padx=(0, 5))
+        self.btn_qwen_select = ttk.Button(controls, text="Выбрать Qwen", command=lambda: self._model_action("select"))
+        self.btn_qwen_preview = ttk.Button(controls, text="Прослушать Qwen", command=lambda: self._model_action("preview"))
+        self.btn_qwen_clear = ttk.Button(controls, text="Снять выбор Qwen", command=lambda: self._model_action("clear"))
+        self.btn_qwen_cancel = ttk.Button(controls, text="Отменить Qwen", command=lambda: cancel_private_operation(self, getattr(self, "_private_qwen_operation", "")))
         self.btn_model_refresh.pack(side="right")
 
         self.lbl_model_action = ttk.Label(parent, text="Готово. Ничего не скачивается без команды пользователя.", foreground="#555")
@@ -500,6 +505,10 @@ class UIModelsMixin:
                     "local_tts_candidate": "TTS движок"}.get(item.get("type"), item.get("type", ""))
             if item.get("read_only"):
                 status = item["status"]
+                if private_adapter(self) is not None:
+                    state = getattr(self, "_private_qwen_status", {}).get(item.get("engine"), {})
+                    if state:
+                        status = "Проверено (приватно)" if all(state.get(k) == "verified" for k in ("model_files", "runtime", "source")) and state.get("license_accepted") is True else "Требуется проверка (приватно)"
             elif item.get("installed"):
                 status = "Установлено" if item.get("integrity") == "ok" else f"Проблема: {item.get('integrity')}"
             else:
@@ -524,8 +533,10 @@ class UIModelsMixin:
                 terms = "\n".join(f"{name}: {url}" for name, url in row["license_terms"])
                 messagebox.showinfo(row["name"], f"{row['status']}\n{row['quality']}\n"
                                     f"{row['size_note']}\nНа диске: {row['disk_note']}\n\n"
-                                    f"{row['license_note']}\n{terms}\n\n"
-                                    "Установка и выбор голоса пока недоступны.")
+                                    f"{row['license_note']}\n{terms}\n\n" +
+                                    ("Приватная проверка из локальных закреплённых пакетов. Публичный выпуск закрыт."
+                                     if private_adapter(self) is not None and row["engine"] in ("qwen_custom", "qwen_base")
+                                     else "Установка и выбор голоса пока недоступны."))
                 return
 
     def _selected_model_id(self) -> str:
@@ -551,6 +562,20 @@ class UIModelsMixin:
         selected = self._selected_model_id()
         read_only = is_local_candidate_id(selected)
         qwen = selected in ("local-tts-qwen_custom", "local-tts-qwen_base")
+        adapter = private_adapter(self)
+        if hasattr(self, "btn_qwen_select"):
+            for name in ("btn_qwen_select", "btn_qwen_preview", "btn_qwen_clear", "btn_qwen_cancel"):
+                button = getattr(self, name)
+                if adapter is None:
+                    button.pack_forget()
+                    continue
+                if not button.winfo_manager():
+                    button.pack(side="left", padx=(0, 5))
+                active = getattr(self, "_private_qwen_stop", None) is not None
+                allowed = active if name == "btn_qwen_cancel" else qwen and not model_disabled
+                if name in ("btn_qwen_preview", "btn_qwen_clear"):
+                    allowed = allowed and (adapter.selection or {}).get("engine") == selected.removeprefix("local-tts-")
+                button.config(state="normal" if allowed else "disabled")
         if hasattr(self, "btn_model_rights"):
             active = (selected == "local-tts-qwen_base" and not getattr(self, "_model_action_running", False)
                       and self._active_qwen_base_binding() is not None)
@@ -559,7 +584,8 @@ class UIModelsMixin:
         for name in ("btn_model_install", "btn_model_remove", "btn_model_verify", "btn_model_update", "btn_model_refresh"):
             try:
                 disabled = model_disabled or (read_only and name != "btn_model_refresh"
-                                              and not (qwen and name in ("btn_model_verify", "btn_model_remove")))
+                                              and not (qwen and (name in ("btn_model_verify", "btn_model_remove")
+                                                  or adapter is not None and name in ("btn_model_install", "btn_model_update"))))
                 getattr(self, name).config(state="disabled" if disabled else "normal")
             except Exception:
                 pass
@@ -630,6 +656,8 @@ class UIModelsMixin:
                 finish(f"Не удалось запустить операцию Qwen: {type(exc).__name__}", False)
 
         def verified(state):
+            if private_adapter(self) is not None:
+                self._private_qwen_status = {**getattr(self, "_private_qwen_status", {}), engine: dict(state)}
             labels = {"verified": "проверено", "missing": "отсутствует", "invalid": "повреждено", "unverified": "не подтверждено"}
             describe = lambda key: labels.get(state.get(key), "не подтверждено")
             finish(f"Qwen: модель — {describe('model_files')}; runtime — {describe('runtime')}; worker — {describe('source')}; "
@@ -664,12 +692,23 @@ class UIModelsMixin:
         elif action == "verify":
             launch(lambda: service.status(engine), verified)
         elif action == "remove":
-            launch(lambda: service.remove_model(engine, confirmed=True),
-                   lambda removed: finish("Файлы модели Qwen удалены." if removed else "Файлы модели Qwen отсутствуют."))
+            def removed_model(removed):
+                adapter = private_adapter(self)
+                if adapter is not None:
+                    getattr(self, "_private_qwen_status", {}).pop(engine, None)
+                    if (adapter.selection or {}).get("engine") == engine:
+                        adapter.clear()
+                finish("Файлы модели Qwen удалены." if removed else "Файлы модели Qwen отсутствуют.")
+            launch(lambda: service.remove_model(engine, confirmed=True), removed_model)
         else:
             launch(service.reference_grants, choose)
 
     def _model_action(self, action: str, *, approved=None):
+        if approved is None and action in ("install", "update", "select", "preview", "clear"):
+            selected = self._selected_model_id()
+            if private_adapter(self) is not None and selected in ("local-tts-qwen_custom", "local-tts-qwen_base"):
+                owner_model_action(self, selected, action)
+                return
         if getattr(self, "_model_action_running", False):
             return
         if getattr(self, "_processing", False):

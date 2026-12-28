@@ -146,6 +146,7 @@ class Desktop(Window, Samples):
                     blocked=a.btn_start.instate(["disabled"]),
                     busy=bool(getattr(a, "_model_action_running", False)),
                     qwenBaseActive=bool(a._active_qwen_base_binding()),
+                    qwenPrivateBusy=getattr(a, "_private_qwen_operation", ""),
                     model=str(a.lbl_model_action.cget("text")),
                     planned=[p[0] for p in getattr(a, "_requested_model_installs", [])],
                     message=str(a.lbl_tasks_status.cget("text")),

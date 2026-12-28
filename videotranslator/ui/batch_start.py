@@ -7,6 +7,7 @@ from videotranslator.core.compat_bridge import call_legacy_override
 from pathlib import Path
 from tkinter import filedialog
 from videotranslator.ui import dialogs as messagebox
+from videotranslator.ui.qwen_private import private_adapter
 import os
 import threading
 from videotranslator.config import (
@@ -152,6 +153,32 @@ class UIBatchStartMixin:
                 self.save_settings()
 
         batch_settings, runtime = self._snapshot_batch_settings()
+        # Private selection is owner-side memory only, never persisted as a global
+        # option or accepted from a WebView request. Recovered Qwen work must use
+        # its own queue identity rather than accidentally becoming a legacy job.
+        if recovery_state and 'private_qwen_selection' in recovery_state:
+            messagebox.showinfo("Qwen", "Для восстановления Qwen повторно привяжите задачу во вкладке задач.")
+            return
+        adapter = private_adapter(self)
+        if adapter is not None and adapter.selection is not None:
+            from videotranslator.tts.local_contract import LocalTTSError
+            if not queue_mode:
+                messagebox.showerror("Qwen", "Для Qwen требуется постоянная очередь задач.")
+                return
+            try:
+                batch_state = adapter.new_batch(files, out_folder, batch_settings)
+            except (LocalTTSError, ValueError, TypeError) as exc:
+                messagebox.showerror("Qwen", f"Не удалось привязать выбранный голос ({getattr(exc, 'code', type(exc).__name__)}).")
+                return
+            self._private_qwen_queue = adapter.controller
+            batch_state["status"] = "queued"
+            queued_task = None
+            try:
+                queued_task = self._enqueue_batch_task(batch_state)
+            finally:
+                if not queued_task:
+                    adapter.controller.discard(batch_state['batch_id'])
+            return
         if recovery_state and recovery_state.get("settings") != diagnostic_json_value(batch_settings):
             self._log("   ⚠️ Настройки изменены: будет создана новая задача; старые результаты сохранены.")
             recovery_state = None

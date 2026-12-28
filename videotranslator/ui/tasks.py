@@ -22,6 +22,7 @@ from videotranslator.recovery.tasks import (
 )
 from videotranslator.ui.notifications import show_topmost_notification
 from videotranslator.ui.task_details import TaskDetailsWindow
+from videotranslator.ui.qwen_private import private_adapter, owner_rebind_task
 
 
 _STATUS_LABELS = {
@@ -652,10 +653,23 @@ class UITasksMixin:
         if isinstance(windows, dict):
             windows.pop(str(task_id or ""), None)
 
-    def _retry_selected_task(self):
-        task_id = self._selected_task_id()
+    def _retry_selected_task(self, *, _private_task_id=None, _private_batch=None):
+        task_id = _private_task_id if _private_task_id is not None else self._selected_task_id()
         if not task_id:
-            return
+            return False
+        adapter = private_adapter(self)
+        if _private_task_id is None:
+            with self._task_queue_lock:
+                task = find_task(self._task_queue_state, task_id)
+                candidate = deepcopy(task.get('batch_state') or {}) if task and task.get('status') not in ('running', 'completed') else {}
+            if 'private_qwen_selection' in candidate:
+                if adapter is None:
+                    messagebox.showinfo("Qwen", "Для восстановления Qwen требуется доверенная приватная привязка.")
+                    return False
+                owner_rebind_task(self, adapter, task_id, candidate)
+                return False
+        elif adapter is None or _private_batch is None:
+            return False
         already_completed = False
         persisted = False
         with self._task_queue_lock:
@@ -663,7 +677,9 @@ class UITasksMixin:
             previous_dirty = bool(getattr(self, "_task_queue_dirty", False))
             task = find_task(self._task_queue_state, task_id)
             if not task or str(task.get("status") or "") == "running":
-                return
+                return False
+            if _private_task_id is not None and task.get('batch_state') != _private_batch:
+                return False
             if str(task.get("status") or "") == "completed":
                 already_completed = True
             else:
@@ -685,14 +701,19 @@ class UITasksMixin:
                     self._task_queue_state = previous_state
                     self._task_queue_dirty = previous_dirty
         if already_completed:
+            if _private_task_id is not None:
+                adapter.controller.discard(task_id)
             messagebox.showinfo("Задача завершена", "Готовая задача уже успешно выполнена.")
-            return
+            return False
         if not persisted:
+            if _private_task_id is not None:
+                adapter.controller.discard(task_id)
             self._refresh_tasks_view(select_task_id=task_id)
             self._show_queue_save_error("повтор задачи")
-            return
+            return False
         self._refresh_tasks_view(select_task_id=task_id)
         self._schedule_task_dispatch(10)
+        return True
 
     def _remove_selected_task(self):
         task_id = self._selected_task_id()

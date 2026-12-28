@@ -13,6 +13,7 @@ from videotranslator.translation.context import TOPIC_PROFILES
 from videotranslator.tts.pronunciation import parse_pronunciation, russian_speech
 from videotranslator.sync.pause import normalize_tts_text
 from videotranslator.ui.voice_preview import _play
+from videotranslator.ui.qwen_private import private_adapter, owner_model_action, cancel_private_operation
 from videotranslator.ui.mixer_settings import mixer_form, mark_custom, set_mixer_option
 
 SWITCHES = {"auto":"var_auto_ru","keep":"var_keep","review":"var_review","denoise":"var_denoise",
@@ -130,9 +131,15 @@ def read_catalog(a):
         items.append(dict(id=k,name=row["name"],kind=row["type"],engine=row["engine"],status=status,
             available=status=="Установлено",size=row.get("size_note") or f"{row.get('size_download_mb',0):g} МБ",
             disk=row.get("size_disk_mb",0),quality=row.get("quality",""),license=row.get("license_note","")))
+    adapter = private_adapter(a)
     for row in describe_local_candidates():
+        private = adapter is not None and row["engine"] in ("qwen_custom", "qwen_base")
+        state = getattr(a, "_private_qwen_status", {}).get(row["engine"], {}) if private else {}
+        status = ("Проверено (приватно)" if all(state.get(k) == "verified" for k in ("model_files", "runtime", "source")) and state.get("license_accepted") is True
+                  else "Требуется проверка (приватно)") if state else row["status"]
         items.append(dict(id=row["id"], name=row["name"], kind=row["type"], engine=row["engine"],
-                          status=row["status"], available=False, readOnly=True, size=row["size_note"],
+                          status=status, available=False, readOnly=True, privateQwen=private,
+                          privateSelected=private and (adapter.selection or {}).get("engine") == row["engine"], size=row["size_note"],
                           disk=row["size_disk_mb"], diskNote=row["disk_note"], quality=row["quality"],
                           license=row["license_note"], licenseTerms=row["license_terms"]))
     return {"items":items,"path":str(a.runtime_model_manager.root)}
@@ -142,9 +149,18 @@ def model_action(a, data):
     if not isinstance(data,list) or len(data)!=2:
         raise ValueError("model")
     op,k=data
+    if op == "cancel":
+        if not cancel_private_operation(a, k):
+            raise ValueError("private Qwen operation")
+        return
     rows={r["id"]:r for r in get_catalog()}
     if k in ("local-tts-qwen_custom", "local-tts-qwen_base"):
         allowed = ("verify", "remove", "rights") if k == "local-tts-qwen_base" else ("verify", "remove")
+        if private_adapter(a) is not None and op in ("install", "update", "select", "preview", "clear"):
+            if not a.ai_models_tree.exists(k):
+                raise ValueError("catalog")
+            owner_model_action(a, k, op)
+            return
         if op not in allowed or not a.ai_models_tree.exists(k):
             raise ValueError("catalog")
         a.ai_models_tree.selection_set(k)
