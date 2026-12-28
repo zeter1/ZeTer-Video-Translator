@@ -22,20 +22,25 @@ jobs:
         with:
           python-version: '3.13.17'
           architecture: x64
-      - name: Restore exact reviewed locks, source and synthetic reference
+      - name: Restore exact reviewed locks and synthetic reference
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python tools/smoke_commercial_qwen.py restore
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m tools.probe_qwen_bridge_e2e restore-source
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m tools.probe_qwen_corpus restore-reference
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Rehydrate exact CPU wheelhouse
         shell: pwsh
         run: python tools/smoke_commercial_qwen.py prepare
+      - name: Restore exact reviewed bridge source using locked environment
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & "$env:RUNNER_TEMP/zvt-qwen-smoke/venv/Scripts/python.exe" -m tools.probe_qwen_bridge_e2e restore-source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Require existing Windows media executables
         shell: pwsh
         run: |
