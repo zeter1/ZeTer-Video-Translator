@@ -1,0 +1,81 @@
+name: Local MT existing engine baseline
+on:
+  push:
+    branches: [feature/local-neural-text-translation]
+    paths:
+      - 'tools/local_mt_baselines.py'
+      - 'tests/test_local_mt_baselines.py'
+      - '.github/workflows/local-mt-baselines.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: local-mt-baselines-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  contracts:
+    if: github.ref == 'refs/heads/feature/local-neural-text-translation' && github.repository == 'zeter1/ZeTer-Video-Translator'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12.10'
+      - name: Baseline contracts
+        run: python -m unittest discover -s tests -p test_local_mt_baselines.py -v
+  baseline:
+    needs: contracts
+    if: github.ref == 'refs/heads/feature/local-neural-text-translation' && github.repository == 'zeter1/ZeTer-Video-Translator'
+    runs-on: windows-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        backend: [marian, argos]
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      CUDA_VISIBLE_DEVICES: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12.10'
+      - name: Marian isolated runtime
+        if: matrix.backend == 'marian'
+        run: |
+          python -m pip install --only-binary=:all: "torch==2.16.0" "transformers==5.17.0" "sentencepiece==0.2.3" "safetensors==0.8.0" "numpy==2.5.5" "psutil==7.0.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Argos isolated runtime
+        if: matrix.backend == 'argos'
+        run: |
+          python -m pip install --only-binary=:all: "argostranslate==1.11.0" "ctranslate2==4.9.5" "sentencepiece==0.2.3" "numpy==2.5.5" "setuptools==80.9.0" "psutil==7.0.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Real existing adapter inference
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'SHA mismatch' }
+          python -m tools.local_mt_baselines --backend "${{ matrix.backend }}" --output "$env:RUNNER_TEMP/mt-baseline.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve outputs and failures
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: LOCAL-MT-BASELINE-${{ matrix.backend }}-${{ github.sha }}
+          path: ${{ runner.temp }}/mt-baseline.json
+          if-no-files-found: warn
+          retention-days: 30
