@@ -17,6 +17,38 @@ from videotranslator.tts.local_contract import LocalTTSError
 from videotranslator.tts import qwen_bridge as bridge
 
 
+class QwenRuntimeProbeTests(unittest.TestCase):
+    def test_cancel_during_runtime_selftest_stops_direct_child(self):
+        import subprocess
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            stop = threading.Event()
+            child = Mock()
+            child.poll.return_value = None
+            def interrupted_wait(*, timeout):
+                if timeout <= .1:
+                    stop.set()
+                    raise subprocess.TimeoutExpired('fixture', timeout)
+                return -1
+            child.wait.side_effect = interrupted_wait
+            with patch.object(bridge.subprocess, 'Popen', return_value=child):
+                with self.assertRaises(InterruptedError):
+                    bridge._runtime_probe(Path(tmp), cancelled=stop.is_set)
+            child.kill.assert_called_once_with()
+            child.wait.assert_called_with(timeout=3)
+
+    def test_runtime_selftest_nonzero_exit_fails_closed(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            child = Mock()
+            child.poll.return_value = 1
+            child.returncode = 1
+            with patch.object(bridge.subprocess, 'Popen', return_value=child):
+                with self.assertRaises(ValueError):
+                    bridge._runtime_probe(Path(tmp))
+            child.kill.assert_not_called()
+
+
 class QwenBridgeTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)

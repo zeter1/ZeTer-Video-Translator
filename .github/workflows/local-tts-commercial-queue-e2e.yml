@@ -1,4 +1,4 @@
-name: Commercial Qwen private queued E2E
+name: Commercial Qwen private UI adapter and queued E2E
 on:
   push:
     branches: [feature/local-tts-engines]
@@ -48,7 +48,7 @@ jobs:
       - name: Rehydrate exact CPU wheelhouse
         shell: pwsh
         run: python tools/smoke_commercial_qwen.py prepare
-      - name: Real private Custom and Base queued MP4 and restart rebind
+      - name: Real private adapter install repair preview, queued MP4, restart and active Base revoke
         shell: pwsh
         run: |
           & "$env:RUNNER_TEMP/zvt-qwen-smoke/venv/Scripts/python.exe" -m tools.probe_qwen_queue_e2e
