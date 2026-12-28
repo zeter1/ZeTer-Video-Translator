@@ -15,8 +15,10 @@ class TTSPrepareMixin:
     """Focused behavior-preserving mixin extracted for AI-local navigation."""
 
     def _get_prepared_tts_audio(self, text: str, voice: str, index: int,
-                                rate_pct: int, tag: str) -> tuple[str | None, str]:
+                                rate_pct: int, tag: str, *, _qwen_candidate=None) -> tuple[str | None, str]:
         """Возвращает подготовленный WAV и фактического провайдера финального исходника."""
+        if _qwen_candidate is not None:
+            return self._get_private_qwen_audio(text, voice, index, rate_pct, tag, _qwen_candidate)
         require_local_pipeline_ready(getattr(self, "_voice_mode", "auto"))
         target_code = self.target_info.get("code") or "target"
         prepared_path = os.path.join(self.temp_dir, f"seg_{index:05d}_{tag}.wav")
@@ -148,8 +150,46 @@ class TTSPrepareMixin:
                 return prepared_path, source_provider
             return raw_path, source_provider
 
+    def _get_private_qwen_audio(self, text, voice, index, rate_pct, tag, context):
+        """Explicit development-only route, never derived from saved settings."""
+        import tempfile
+        import unicodedata
+        from pathlib import Path
+        from videotranslator.core.cancel import CancelledError
+        from videotranslator.tts.local_contract import LocalTTSError
+        from videotranslator.tts.qwen_runtime import synthesize_qwen_cached
+
+        request = context["request"]
+        if (request.engine not in ("qwen_custom", "qwen_base") or
+                request.engine != getattr(self, "_voice_mode", "auto") or
+                request.voice != voice or rate_pct != 0 or self.target_info.get("code") != "ru" or
+                request.normalized_text != unicodedata.normalize("NFC", text.strip())):
+            raise LocalTTSError("UNSUPPORTED", "Запрос не соответствует сегменту Qwen")
+        destination = Path(self.temp_dir) / f"seg_{index:05d}_{tag}.wav"
+        with tempfile.TemporaryDirectory(prefix=".qwen-prepare-", dir=self.temp_dir) as folder:
+            raw, prepared = Path(folder) / "raw.wav", Path(folder) / "prepared.wav"
+            try:
+                hit = synthesize_qwen_cached(self.tts_cache, raw, timeout=600,
+                                             cancelled=self.cancel.is_set, **context)
+            except LocalTTSError as exc:
+                if exc.code == "CANCELLED":
+                    raise CancelledError() from None
+                raise
+            if hit:
+                self._increment_tts_stat("cache_hits")
+            if self.cancel.is_set():
+                raise CancelledError()
+            if not polish_tts_audio(self.ffmpeg, str(raw), str(prepared),
+                                    lambda message: self._tts_segment_log(index, message),
+                                    cancel_event=self.cancel, audio_settings=self.audio_settings):
+                raise LocalTTSError("OUTPUT_FAILED", "Не удалось подготовить звук Qwen")
+            if self.cancel.is_set():
+                raise CancelledError()
+            os.replace(prepared, destination)
+        return str(destination), request.engine
+
     def _prepare_tts_segment(self, text: str, voice: str, index: int,
-                             target_slot: float, hard_slot: float) -> tuple[str, float, dict] | tuple[None, float, dict]:
+                             target_slot: float, hard_slot: float, *, _qwen_candidate=None) -> tuple[str, float, dict] | tuple[None, float, dict]:
         """
         Готовит один сегмент без обрезки слов:
           1) Edge TTS обычным темпом;
@@ -167,7 +207,11 @@ class TTSPrepareMixin:
             "source_provider": "",
         }
 
-        current_result = self._get_prepared_tts_audio(text, voice, index, 0, "edge_0")
+        if _qwen_candidate is None:
+            current_result = self._get_prepared_tts_audio(text, voice, index, 0, "edge_0")
+        else:
+            current_result = self._get_prepared_tts_audio(
+                text, voice, index, 0, "qwen_0", _qwen_candidate=_qwen_candidate)
         if isinstance(current_result, tuple):
             current_path, current_provider = current_result
         else:  # compatibility for tests/legacy monkeypatches returning only a path
@@ -246,7 +290,7 @@ class TTSPrepareMixin:
             identity = getattr(self, "_last_piper_provider_identity", None) or {}
             stats["actual_voice"] = identity.get("resolved_voice_id") or "piper"
         else:
-            stats["actual_voice"] = voice if current_provider == "edge_tts" else current_provider
+            stats["actual_voice"] = voice if current_provider in {"edge_tts", "qwen_custom", "qwen_base"} else current_provider
         self._set_final_tts_provider(index, current_provider)
         if current_dur > hard_slot + MIN_INSERTED_PAUSE:
             stats["video_pause_needed"] = True

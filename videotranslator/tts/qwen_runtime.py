@@ -226,3 +226,121 @@ def synthesize_qwen_external(request, manager, reference_path, output, *, runtim
         return run_external_staged_worker([runtime_root / 'python.exe', '-I', '-B', '-c',
                                            _QWEN_BOOTSTRAP, Path(source_root).absolute()], payload, output,
                                           timeout=timeout, cancelled=cancelled)
+
+
+def _verify_qwen_cache_trust(request, manager, reference_path, runtime_root, runtime_pin, scratch, cancelled):
+    """Called under the model store lock before reusing private cached speech."""
+    from videotranslator.models.local_packages import _item, _paths, _consent_valid, _guard, _record_path
+    from videotranslator.models.local_manifest import verify_model_file
+    from videotranslator.models.runtime_archive import runtime_tree_digest
+    from videotranslator.tts.local_clone import _copy_checked, _cancel
+    from videotranslator.tts.clone_runtime import _reference_duration
+    import stat
+
+    _cancel(cancelled)
+    item, records = _item(request.engine, request.model_version)
+    if request.model_sha256 != item['sha256']:
+        raise LocalTTSError('MODEL_INTEGRITY', 'Модель не соответствует доверенному каталогу')
+    target, _, _ = _paths(manager, item, records)
+    if not _consent_valid(target, item):
+        raise LocalTTSError('LICENSE_REQUIRED', 'Нет согласия для установленного пакета')
+    for record in records:
+        path = _record_path(target, record.name)
+        _guard(path, stat.S_ISREG)
+        valid = verify_model_file(path, record, cancelled=cancelled)
+        _cancel(cancelled)
+        if not valid:
+            raise LocalTTSError('MODEL_INTEGRITY', 'Контрольная сумма модели не совпадает')
+    root = Path(runtime_root).absolute()
+    try:
+        if runtime_tree_digest(root, cancelled) != runtime_pin.tree_sha256 or not (root / 'python.exe').is_file():
+            raise ValueError('runtime integrity mismatch')
+    except InterruptedError:
+        raise LocalTTSError('CANCELLED', 'Озвучивание отменено') from None
+    except (OSError, ValueError):
+        raise LocalTTSError('RUNTIME_MISSING', 'Runtime Qwen не прошёл проверку') from None
+    if reference_path is not None:
+        source = Path(reference_path)
+        _guard(source, stat.S_ISREG)
+        reference = scratch / 'reference.wav'
+        _copy_checked(source, reference, request.reference_sha256, 64 * 1024**2, False,
+                      'REFERENCE_REQUIRED', cancelled)
+        _reference_duration(reference)
+    _cancel(cancelled)
+
+
+def synthesize_qwen_cached(cache, output, *, request, manager, reference_path,
+                           runtime_root, runtime_pin, source_root, source_revision,
+                           timeout, cancelled=lambda: False):
+    """Private raw PCM cache; return True on verified recovery, False on synthesis.
+
+    Source revision and runtime pin are trusted development inputs, not public settings.
+    Raw WAV shares existing WAV retention policy. No runtime/model bytes in cache.
+    """
+    import hashlib
+    import json
+    import os
+    import re
+    import tempfile
+    from videotranslator.tts.local_clone import _cancel
+    from videotranslator.tts.local_worker import _validate_wav
+
+    _validate_qwen_request(request, reference_path)
+    _cancel(cancelled)
+    if not all(isinstance(value, str) and re.fullmatch(pattern, value) for value, pattern in (
+        (source_revision, r'[0-9a-f]{40}'), (runtime_pin.tree_sha256, r'[0-9a-f]{64}'),
+        (runtime_pin.archive_sha256, r'[0-9a-f]{64}'))):
+        raise LocalTTSError('RUNTIME_MISSING', 'Не задана доверенная идентичность runtime Qwen')
+    identity = {'schema': 1, 'request': request.fingerprint(), 'runtime_tree': runtime_pin.tree_sha256,
+                'runtime_archive': runtime_pin.archive_sha256, 'source_revision': source_revision}
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    output = Path(output)
+    guard = lambda: _cancel(cancelled)
+
+    def digest(path):
+        h = hashlib.sha256()
+        with path.open('rb') as stream:
+            while chunk := stream.read(1024 * 1024):
+                guard()
+                h.update(chunk)
+        return h.hexdigest()
+
+    with cache.key_lock(key), tempfile.TemporaryDirectory(prefix='.qwen-cache-', dir=output.parent) as tmp:
+        scratch = Path(tmp)
+        raw = scratch / 'speech.wav'
+        # Never copy unverified cache bytes directly to the caller's destination.
+        hit = False
+        try:
+            meta_path = cache.directory / f'{key}.json'
+            with meta_path.open('rb') as stream:
+                meta = json.loads(stream.read(16385))
+            if (isinstance(meta, dict) and meta.get('qwen_identity') == identity and
+                    cache.restore(key, str(raw), suffix='.wav')):
+                _validate_wav(raw, request.sample_rate, guard)
+                hit = digest(raw) == meta.get('audio_sha256')
+        except LocalTTSError as exc:
+            if exc.code != 'INVALID_AUDIO':
+                raise
+        except (OSError, ValueError):
+            pass
+        if hit:
+            # Keep trust verification outside cache-corruption handling: a failure
+            # cannot silently become a new synthesis or fall through to a cloud path.
+            with manager._exclusive_model_operation():
+                _verify_qwen_cache_trust(request, manager, reference_path, runtime_root,
+                                         runtime_pin, scratch, cancelled)
+                guard()
+                os.replace(raw, output)
+            return True
+        raw.unlink(missing_ok=True)
+        guard()
+        synthesize_qwen_external(request, manager, reference_path, raw, runtime_root=runtime_root,
+                                 runtime_pin=runtime_pin, source_root=source_root,
+                                 timeout=timeout, cancelled=cancelled)
+        _validate_wav(raw, request.sample_rate, guard)
+        guard()
+        cache.store(key, str(raw), {'provider': request.engine, 'qwen_identity': identity,
+                                    'audio_sha256': digest(raw)}, suffix='.wav')
+        guard()
+        os.replace(raw, output)
+        return False
