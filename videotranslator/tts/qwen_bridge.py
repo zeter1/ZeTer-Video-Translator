@@ -349,6 +349,15 @@ class PrivateQwenQueueController:
             active = self._active
             return active if active is not None and active.task_id == task_id and active.job is not None else None
 
+    def active_reference_binding(self, task_id, stop):
+        """Owner-side identity only; no model-store lock or reference data."""
+        with self._lock:
+            active = self._active
+            if (active is None or active.task_id != task_id or active.stop is not stop
+                    or active.job is None or active.selection['engine'] != 'qwen_base'):
+                return None
+            return active, dict(active.selection)
+
     def cancel_and_revoke(self, snapshot, *, confirmed, expected_dispatch, record_cancel):
         # Signal and record only the exact active generation under the controller
         # lock. Never signal that Event again after releasing the lock (it may

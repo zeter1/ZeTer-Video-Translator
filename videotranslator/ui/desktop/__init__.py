@@ -145,6 +145,7 @@ class Desktop(Window, Samples):
         return dict(running=a._processing, cancel=a._processing and a._cancel_event.is_set(),
                     blocked=a.btn_start.instate(["disabled"]),
                     busy=bool(getattr(a, "_model_action_running", False)),
+                    qwenBaseActive=bool(a._active_qwen_base_binding()),
                     model=str(a.lbl_model_action.cget("text")),
                     planned=[p[0] for p in getattr(a, "_requested_model_installs", [])],
                     message=str(a.lbl_tasks_status.cget("text")),

@@ -534,13 +534,28 @@ class UIModelsMixin:
         selected = self.ai_models_tree.selection()
         return selected[0] if selected else ""
 
+    def _active_qwen_base_binding(self):
+        """Read the exact live owner-side binding without acquiring the model store."""
+        if not getattr(self, "_processing", False):
+            return None
+        from videotranslator.tts.qwen_bridge import PrivateQwenQueueController
+        controller = getattr(self, "_private_qwen_queue", None)
+        if (type(controller) is not PrivateQwenQueueController
+                or controller.service.manager is not self.runtime_model_manager):
+            return None
+        return controller.active_reference_binding(
+            getattr(self, "_active_task_id", None), getattr(self, "_cancel_event", None))
+
     def _refresh_model_selection_buttons(self):
         model_disabled = bool(getattr(self, "_model_action_running", False) or getattr(self, "_processing", False))
         selected = self._selected_model_id()
         read_only = is_local_candidate_id(selected)
         qwen = selected in ("local-tts-qwen_custom", "local-tts-qwen_base")
         if hasattr(self, "btn_model_rights"):
-            self.btn_model_rights.config(state="normal" if selected == "local-tts-qwen_base" and not model_disabled else "disabled")
+            active = (selected == "local-tts-qwen_base" and not getattr(self, "_model_action_running", False)
+                      and self._active_qwen_base_binding() is not None)
+            self.btn_model_rights.config(state="normal" if selected == "local-tts-qwen_base" and (not model_disabled or active) else "disabled",
+                                         text="Остановить и отозвать" if active else "Права на голос")
         for name in ("btn_model_install", "btn_model_remove", "btn_model_verify", "btn_model_update", "btn_model_refresh"):
             try:
                 disabled = model_disabled or (read_only and name != "btn_model_refresh"
@@ -572,6 +587,20 @@ class UIModelsMixin:
             raise ValueError("qwen maintenance")
         if action == "rights" and engine != "qwen_base":
             raise ValueError("qwen rights")
+        active_binding = None
+        if getattr(self, "_processing", False):
+            # Never enumerate the receipt store while the active worker owns it.
+            if action != "rights" or engine != "qwen_base":
+                return
+            active_binding = self._active_qwen_base_binding()
+            if active_binding is None:
+                return
+            dispatch, selection = active_binding
+            if not messagebox.askyesno("Остановить и отозвать права",
+                    f"Остановить активное задание {dispatch.task_id[:12]}… и отозвать права на голос Qwen Base "
+                    f"(подтверждение {selection['generation'][:12]}…)?\n"
+                    "Уже опубликованные файлы не удаляются. Для будущих заданий потребуется новое подтверждение."):
+                return
         if action == "remove" and not messagebox.askyesno("Удаление", "Удалить файлы выбранной модели Qwen? Runtime и подтверждения прав останутся."):
             return
         service = PrivateQwenBridge(self.runtime_model_manager)
@@ -623,7 +652,16 @@ class UIModelsMixin:
             launch(lambda: service.revoke_reference(selection, confirmed=True),
                    lambda revoked: finish("Qwen Base: подтверждение отозвано." if revoked else "Qwen Base: подтверждение уже отсутствует или изменилось."))
 
-        if action == "verify":
+        if active_binding is not None:
+            # Revalidate the captured dispatch after confirmation, on the maintenance
+            # thread; the controller rejects a job that changed while the dialog was open.
+            def revoked_active(revoked):
+                self._refresh_tasks_view()
+                finish("Qwen Base: подтверждение отозвано; запрошена остановка задания." if revoked else
+                       "Qwen Base: подтверждение уже отсутствует или изменилось; запрошена остановка задания.")
+            launch(lambda: self._cancel_private_qwen_reference(selection, confirmed=True, expected_dispatch=dispatch),
+                   revoked_active)
+        elif action == "verify":
             launch(lambda: service.status(engine), verified)
         elif action == "remove":
             launch(lambda: service.remove_model(engine, confirmed=True),
@@ -635,6 +673,10 @@ class UIModelsMixin:
         if getattr(self, "_model_action_running", False):
             return
         if getattr(self, "_processing", False):
+            if (approved is None and action == "rights" and self._selected_model_id() == "local-tts-qwen_base"
+                    and self._active_qwen_base_binding() is not None):
+                self._qwen_model_action(action, "local-tts-qwen_base")
+                return
             messagebox.showinfo(
                 "Модели заняты",
                 "Дождитесь завершения обработки видео. Установка, обновление и удаление моделей во время работы отключены.",

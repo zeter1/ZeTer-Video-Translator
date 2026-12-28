@@ -211,6 +211,98 @@ class QwenBridgeTests(unittest.TestCase):
             with self.assertRaises(LocalTTSError): controller.resolve(dispatch, restored)
         finally: controller.release(dispatch)
 
+    def test_both_model_interfaces_revoke_exact_active_base_task(self):
+        from videotranslator.recovery.batch import create_batch_recovery_state
+        from videotranslator.recovery.tasks import create_task_queue_state, create_translation_task, save_task_queue_state
+        self.install('qwen_base')
+        transcript = 'Тестовый текст'
+        selection = self.service.grant_reference(self.ref, transcript, confirmed=True)
+        settings = {'voice': 'reference', 'target_language': 'ru', 'audio': {'voice_mode': 'qwen_base'}}
+        restored = create_batch_recovery_state([], str(self.root), settings, _private_qwen_selection=selection)
+        state = create_task_queue_state(); state['tasks'].append(create_translation_task(restored))
+        path = self.root / 'queue.json'
+        controller = bridge.PrivateQwenQueueController(self.service)
+        stop = threading.Event()
+        controller.bind(restored, reference=self.ref, transcript=transcript)
+        dispatch = controller.take(restored, stop)
+        job = controller.resolve(dispatch, restored)
+        from videotranslator.ui.models_tab import UIModelsMixin
+        from videotranslator.ui.tasks import UITasksMixin
+        from videotranslator.ui.desktop.options import model_action
+        from unittest.mock import Mock
+        from types import SimpleNamespace
+        class Owner(UIModelsMixin, UITasksMixin):
+            pass
+        app = Owner()
+        app.runtime_model_manager = self.manager
+        app._private_qwen_queue = controller
+        app._active_task_id = restored['batch_id']
+        app._cancel_event = stop
+        app._processing = True
+        app._task_queue_lock = threading.RLock()
+        app._task_queue_state = state
+        state['tasks'][0]['status'] = 'running'
+        app._resume_batch_state = restored
+        app._persist_task_queue_safely = lambda: (save_task_queue_state(state, path) or True)
+        app.ai_models_tree = Mock()
+        app.ai_models_tree.exists.return_value = True
+        app.ai_models_tree.selection.return_value = ('local-tts-qwen_base',)
+        app.btn_model_rights = Mock()
+        app.lbl_model_action = Mock()
+        app._set_model_buttons_busy = Mock()
+        app.refresh_ai_models = Mock()
+        app._refresh_tasks_view = Mock()
+        app._safe_after = lambda delay, fn, *args: fn(*args)
+        app._refresh_model_selection_buttons()
+        self.assertEqual(app.btn_model_rights.config.call_args.kwargs['state'], 'normal')
+        binding = app._active_qwen_base_binding()
+        self.assertIs(binding[0], dispatch)
+        self.assertEqual(binding[1], selection)
+        binding[1]['generation'] = '0'*32
+        self.assertEqual(app._active_qwen_base_binding()[1], selection)
+        app._active_task_id = 'stale'
+        self.assertIsNone(app._active_qwen_base_binding())
+        app._active_task_id = restored['batch_id']
+        app._cancel_event = threading.Event()
+        self.assertIsNone(app._active_qwen_base_binding())
+        app._cancel_event = stop
+        def synchronous_thread(*, target, **kw):
+            return SimpleNamespace(start=target)
+        with patch('videotranslator.ui.models_tab.threading.Thread', side_effect=synchronous_thread), \
+             patch('videotranslator.ui.models_tab.messagebox.askyesno', return_value=False) as confirm, \
+             patch('videotranslator.ui.models_tab.messagebox.showerror'), \
+             patch('videotranslator.ui.models_tab._QwenRightsDialog') as dialog:
+            app._model_action('rights')  # Tk button; denial does not stop or revoke.
+            self.assertTrue(confirm.called)
+            self.assertFalse(stop.is_set())
+            dialog.assert_not_called()
+            # A dialog can outlive its active job. Neither the old nor a new job
+            # may be stopped by the stale captured dispatch.
+            def switch_job(*args, **kwargs):
+                controller.release(dispatch)
+                controller.bind(restored, reference=self.ref, transcript=transcript)
+                next_dispatch = controller.take(restored, stop)
+                controller.resolve(next_dispatch, restored)
+                return True
+            confirm.side_effect = switch_job
+            model_action(app, ['rights', 'local-tts-qwen_base'])
+            self.assertFalse(stop.is_set())
+            self.assertTrue(job.reference_rights_current())
+            self.assertNotEqual(app._active_qwen_base_binding()[0], dispatch)
+            self.assertIn('не выполнена', app.lbl_model_action.config.call_args.kwargs['text'])
+            dispatch = app._active_qwen_base_binding()[0]
+            confirm.side_effect = None
+            confirm.return_value = True
+            model_action(app, ['rights', 'local-tts-qwen_base'])
+            self.assertTrue(stop.is_set())
+            self.assertFalse(job.reference_rights_current())
+            self.assertEqual(state['tasks'][0]['batch_state']['status'], 'cancellation_requested')
+            import json
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['tasks'][0]['batch_state']['status'], 'cancellation_requested')
+            self.assertIn('отозвано', app.lbl_model_action.config.call_args.kwargs['text'])
+        controller.release(dispatch)
+        self.assertIsNone(app._active_qwen_base_binding())
+
     def test_durable_queue_rejects_raw_reference_and_mismatched_voice(self):
         from videotranslator.recovery.batch import create_batch_recovery_state, save_batch_recovery_state
         from videotranslator.recovery.tasks import create_task_queue_state, create_translation_task, save_task_queue_state

@@ -2,7 +2,7 @@ function modelRow(m){
  const i=m.id,pending=state.planned.includes(i)
  if(m.readOnly)return `<div class="modelitem"><div class="boxicon">${ic('Cpu',21)}</div>
  <div class="stretch stack-sm gap4"><strong>${esc(m.name)}</strong><span class="dim small">${esc(m.quality)} · ${esc(m.size)}</span></div>
- ${tag(esc(m.status),'muted')}<div class="actions">${ib('modelInfo','Параметры '+m.name,'Ellipsis',i)}</div></div>`
+ ${tag(esc(m.status),'muted')}<div class="actions">${m.engine==='qwen_base'&&state.qwenBaseActive?btn('rightsModel','Остановить и отозвать','ShieldCheck',i,'smallbtn',state.busy):''}${ib('modelInfo','Параметры '+m.name,'Ellipsis',i)}</div></div>`
  return `<div class="modelitem"><div class="boxicon">${ic(m.kind==='translation'?'Languages':m.kind==='voice_engine'?'Cpu':'AudioLines',21)}</div>
  <div class="stretch stack-sm gap4"><strong>${esc(m.name)}</strong><span class="dim small">${esc(m.quality)} · ${esc(m.size)}</span></div>
  ${pending?tag('В очереди','warn','Clock3'):m.available?tag('Установлено','good','Check'):tag(esc(m.status),m.status.startsWith('Проблема')?'warn':'muted')}
@@ -23,7 +23,7 @@ function modelInfo(k){
  <dl class="infoGrid"><dt>Загрузка</dt><dd>${esc(m.size)}</dd><dt>На диске</dt><dd>${esc(m.diskNote)}</dd><dt>Лицензия</dt><dd>${esc(m.license)}</dd></dl>
  ${m.licenseTerms.map(([name,url])=>`<p class="dim small">${esc(name)}: ${esc(url)}</p>`).join('')}
  <p class="dim small">Установка и выбор голоса пока недоступны.</p></div>`,
- ['qwen_custom','qwen_base'].includes(m.engine)?btn('verifyModel','Проверить','ShieldCheck',k,'',blocked)+btn('removeModel','Удалить','Trash2',k,'flat',blocked)+(m.engine==='qwen_base'?btn('rightsModel','Права на голос','ShieldCheck',k,'',blocked):''):'');return}
+ ['qwen_custom','qwen_base'].includes(m.engine)?btn('verifyModel','Проверить','ShieldCheck',k,'',blocked)+btn('removeModel','Удалить','Trash2',k,'flat',blocked)+(m.engine==='qwen_base'?btn('rightsModel',state.qwenBaseActive?'Остановить и отозвать':'Права на голос','ShieldCheck',k,'',state.busy||state.running&&!state.qwenBaseActive):''):'');return}
  box('model',esc(m.name),`<div class="stack">${hint('Boxes',esc(m.status))}
  <dl class="infoGrid"><dt>Загрузка</dt><dd>${esc(m.size)}</dd><dt>На диске</dt><dd>${esc(m.disk)} МБ</dd><dt>Лицензия</dt><dd>${esc(m.license)}</dd></dl>
  ${m.kind==='voice'&&m.engine==='piper'&&!component('piper-engine')?.available?hint('Info','Для работы этого голоса также установите движок Piper TTS.'):''}

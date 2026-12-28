@@ -88,7 +88,7 @@ class LocalCandidateCatalogTests(unittest.TestCase):
         a.btn_model_update.config.assert_called_with(state='disabled')
         a.btn_model_verify.config.assert_called_with(state='normal')
         a.btn_model_remove.config.assert_called_with(state='normal')
-        a.btn_model_rights.config.assert_called_with(state='normal')
+        a.btn_model_rights.config.assert_called_with(state='normal', text='Права на голос')
         a._qwen_model_action = Mock()
         for op in ('verify', 'remove', 'rights'):
             a._model_action(op)

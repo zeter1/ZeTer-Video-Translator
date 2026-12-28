@@ -150,6 +150,8 @@ class UIBatchWorkerMixin:
                 if dispatch.stop is not self._cancel_event:
                     raise RuntimeError('Устаревший сигнал отмены Qwen')
                 qwen_job = controller.resolve(dispatch, batch_state)
+                if hasattr(self, '_refresh_model_selection_buttons'):
+                    self._safe_after(0, self._refresh_model_selection_buttons)
             problem_log_path = str(self.problem_logger.problem_path) if self.problem_logger else "не создан"
             problem_summary_path = str(self.problem_logger.summary_path) if self.problem_logger else "не создан"
             problem_report_path = str(self.problem_logger.report_path) if self.problem_logger else "не создан"
@@ -596,6 +598,8 @@ class UIBatchWorkerMixin:
                 from videotranslator.tts.qwen_bridge import PrivateQwenQueueController
                 if type(_qwen_dispatch[0]) is PrivateQwenQueueController:
                     _qwen_dispatch[0].release(_qwen_dispatch[1])
+                    if hasattr(self, '_refresh_model_selection_buttons'):
+                        self._safe_after(0, self._refresh_model_selection_buttons)
             try:
                 if owned_file_logger:
                     owned_file_logger.close()
