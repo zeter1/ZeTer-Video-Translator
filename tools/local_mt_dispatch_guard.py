@@ -3,7 +3,9 @@
 The start callback must synchronously initiate the request (not enqueue a
 future send), return promptly, and never reenter this guard. Waiting/decoding
 belongs outside the lock. This does not enforce that contract on real I/O.
-The optional trusted persistence callbacks execute under this fake-only lock.
+Trusted attempt reservation may block outside the guard lock; the ticket is
+revalidated before synchronous initiation. Result persistence still executes
+under this fake-only lock.
 No real network, timeout or provider implementation is supplied.
 """
 from dataclasses import dataclass, replace
@@ -43,6 +45,7 @@ class DispatchGuard:
         self._allowed = frozenset()
         self._revisions = {}
         self._active = {}
+        self._pending = {}  # reservation in progress, not an active send
         self._drafts = {}
         self._protected = set()
         self._identities = {}
@@ -72,7 +75,7 @@ class DispatchGuard:
         with self._lock:
             if segment not in self._identities:
                 raise ValueError('Unbound source for restore')
-            if segment in self._drafts or segment in self._active:
+            if segment in self._drafts or segment in self._active or segment in self._pending:
                 return
             draft = load()
             if draft is None:
@@ -92,6 +95,7 @@ class DispatchGuard:
         with self._lock:
             self._cancelled = True
             self._active.clear()
+            self._pending.clear()
 
     def is_cancelled(self):
         with self._lock:
@@ -101,6 +105,8 @@ class DispatchGuard:
         with self._lock:
             if self._active.get(ticket.stamp.segment) is ticket:
                 self._active.pop(ticket.stamp.segment)
+            if self._pending.get(ticket.stamp.segment) is ticket:
+                self._pending.pop(ticket.stamp.segment)
 
     def is_active(self, ticket):
         """Check a live ticket, not a permission to start another request."""
@@ -116,11 +122,13 @@ class DispatchGuard:
             return Stamp(self._owner, self._generation, segment,
                          self._revisions.get(segment, 0))
 
-    def start(self, stamp, provider, initiate, *, scope=(), with_ticket=False):
+    def start(self, stamp, provider, initiate, *, scope=(), with_ticket=False, reserve=None):
         """Linearize fake send against policy changes; return ticket and handle.
 
         Provider None is local. The caller must enforce route eligibility,
-        source identity, budget and adapter trust separately.
+        source identity, budget and adapter trust separately. A trusted reserve
+        callback may persist a charge outside the lock but must never initiate
+        a request or publish a result. The charge is not refunded on invalidation.
         """
         if provider is not None and (not isinstance(provider, str) or not provider.strip()):
             raise ValueError('Invalid provider')
@@ -135,10 +143,30 @@ class DispatchGuard:
             revision = stamp.revision + 1
             self._revisions[key] = revision
             self._active.pop(key, None)
+            self._pending.pop(key, None)
             ticket = Ticket(Stamp(self._owner, self._generation, key, revision), provider, scope)
-            handle = initiate(ticket) if with_ticket else initiate()  # trusted fake start
-            self._active[key] = ticket
-            return ticket, handle
+            if reserve is None:
+                return self._activate_locked(ticket, initiate, with_ticket)
+            self._pending[key] = ticket
+        try:
+            reserve(ticket)  # may block, never sends
+        except BaseException:
+            self.discard(ticket)
+            raise
+        with self._lock:
+            if self._pending.get(key) is not ticket:
+                return None
+            self._pending.pop(key)
+            if (self._cancelled or key in self._protected or revision != self._revisions.get(key)
+                    or (provider is not None and (ticket.stamp.generation != self._generation
+                                                  or provider not in self._allowed))):
+                return None
+            return self._activate_locked(ticket, initiate, with_ticket)
+
+    def _activate_locked(self, ticket, initiate, with_ticket):
+        handle = initiate(ticket) if with_ticket else initiate()  # trusted fake start
+        self._active[ticket.stamp.segment] = ticket
+        return ticket, handle
 
     def publish(self, ticket, text, *, payload=None):
         """Store a caller-checked draft, never a semantic acceptance."""
@@ -178,6 +206,7 @@ class DispatchGuard:
                 self._persist(segment, self._identities[segment], protected)
             self._revisions[segment] = self._revisions.get(segment, 0) + 1
             self._active.pop(segment, None)
+            self._pending.pop(segment, None)
             self._protected.add(segment)
             # Trusted explicit confirmation, not automatic promotion of a draft.
             self._drafts[segment] = protected

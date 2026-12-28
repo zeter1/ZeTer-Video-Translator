@@ -351,17 +351,23 @@ class AutoExecutor:
             scope = (identity + (self._session,) if self._attempt_ledger is not None else
                      identity + (self.calls + 1, self.online_chars + (len(s.source) if kind == 'online' else 0)))
             receipt = None
-            def initiate(start_ticket):
+            def reserve(start_ticket):
                 nonlocal receipt
+                # A pending ticket is not send authorization. SQLite may block
+                # here while cancellation and consent changes remain available.
+                receipt = self._attempt_ledger.reserve(s, p, kind, start_ticket.stamp.generation, self._session)
+                actual = (receipt.pair, receipt.provider, receipt.kind, receipt.segment,
+                          receipt.start_ms, receipt.end_ms, receipt.source_sha256, receipt.session)
+                if actual != start_ticket.scope or receipt.generation != start_ticket.stamp.generation:
+                    raise ValueError('Receipt does not match pending dispatch scope')
+                self.calls, self.online_chars = receipt.calls, receipt.online_chars
+                if self.cancelled():
+                    raise ProviderFailure('DISPATCH_INVALIDATED')
+
+            def initiate(start_ticket):
                 if self._attempt_ledger is not None:
-                    # Commit reservation while the same guard owns authorization.
-                    # SQLite can block: this is a fake-only boundary, not a real I/O guarantee.
-                    receipt = self._attempt_ledger.reserve(s, p, kind, start_ticket.stamp.generation, self._session)
-                    actual = (receipt.pair, receipt.provider, receipt.kind, receipt.segment,
-                              receipt.start_ms, receipt.end_ms, receipt.source_sha256, receipt.session)
-                    if actual != start_ticket.scope or receipt.generation != start_ticket.stamp.generation:
-                        raise ValueError('Receipt does not match active dispatch scope')
-                    self.calls, self.online_chars = receipt.calls, receipt.online_chars
+                    # The guard has revalidated the same ticket under lock.
+                    # No persistence or deferred send belongs in this callback.
                     if self._expired():
                         raise ProviderFailure('TIMEOUT')
                 else:
@@ -373,7 +379,8 @@ class AutoExecutor:
             ticket = None
             try:
                 started = self._guard.start(stamp, p if kind == 'online' else None, initiate,
-                                            scope=scope, with_ticket=True)
+                                            scope=scope, with_ticket=True,
+                                            reserve=reserve if self._attempt_ledger is not None else None)
                 if started is None:
                     old = self.read(s.id)
                     if old is not None:

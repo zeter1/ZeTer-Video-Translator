@@ -342,6 +342,139 @@ class DurableDispatchTests(unittest.TestCase):
         self.assertEqual(second.run((self.s,))[0].provider, 'local')
         self.assertEqual(self.ledger.counts(), (1, 0))
 
+    def _contended_reservation(self, action):
+        executor = self.build()
+        executor.set_allowed(frozenset({'online'}))
+        entered, proceed, trying, done = (threading.Event() for _ in range(4))
+        results, errors = [], []
+        original = self.ledger.reserve
+
+        def reserve(*args):
+            # All earlier source/restore transactions have finished.
+            if args[1] == 'online':
+                entered.set()
+                if not proceed.wait(5):
+                    raise AssertionError('reservation not released')
+                trying.set()
+            return original(*args)
+
+        def work():
+            try:
+                results.extend(executor.run((self.s,)))
+            except BaseException as exc:
+                errors.append(exc)
+
+        def control():
+            try:
+                action(executor)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                done.set()
+
+        self.ledger.reserve = reserve
+        worker = threading.Thread(target=work, daemon=True)
+        controller = threading.Thread(target=control, daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            with closing(sqlite3.connect(self.path, isolation_level=None)) as blocker:
+                blocker.execute('BEGIN IMMEDIATE')
+                try:
+                    proceed.set()
+                    self.assertTrue(trying.wait(2))
+                    controller.start()
+                    self.assertTrue(done.wait(2), 'consent/cancel blocked by SQLite reservation')
+                    self.assertEqual(self.adapters['online'].calls, [])
+                finally:
+                    blocker.rollback()
+        finally:
+            proceed.set()
+            worker.join(8)
+            if controller.ident is not None:
+                controller.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(controller.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(self.adapters['online'].calls, [])
+        return executor, results[0]
+
+    def test_cancel_during_contended_reservation_blocks_all_sends_and_keeps_charge(self):
+        executor, result = self._contended_reservation(lambda e: e.cancel())
+        self.assertEqual(result.status, 'CANCELLED')
+        self.assertEqual(self.adapters['local'].calls, [])
+        self.assertEqual((executor.calls, executor.online_chars), (1, len(self.s.source)))
+        self.assertEqual(self.ledger.counts(), (1, len(self.s.source)))
+        self.assertIsNone(self.ledger.read_checkpoint(self.s))
+        second = self.build()
+        second.set_allowed(frozenset({'online'}))
+        restored = second.run((self.s,))[0]
+        self.assertEqual((restored.status, restored.failures),
+                         ('UNRESOLVED', ('PREVIOUS_ATTEMPT_OUTCOME_UNKNOWN',)))
+        self.assertEqual(self.adapters['local'].calls + self.adapters['online'].calls, [])
+
+    def test_revoke_regrant_during_contended_reservation_allows_only_fresh_local_route(self):
+        def change(e):
+            e.set_allowed(frozenset())
+            e.set_allowed(frozenset({'online'}))
+        executor, result = self._contended_reservation(change)
+        self.assertEqual((result.status, result.provider), ('STRUCTURAL_PASS', 'local'))
+        self.assertIn('CONSENT_CHANGED', result.failures)
+        self.assertEqual(self.adapters['local'].calls, ['s'])
+        self.assertEqual((executor.calls, executor.online_chars), (2, len(self.s.source)))
+        self.assertEqual(self.ledger.counts(), (2, len(self.s.source)))
+        self.assertEqual(self.ledger.read_checkpoint(self.s).receipt, result.receipt)
+
+    def test_abrupt_exit_before_publish_keeps_unknown_outcome_across_boundaries(self):
+        root = str(Path(__file__).resolve().parents[1])
+        script = """import os, sys, runpy
+m = runpy.run_path("tests/test_local_mt_integrated_dispatch.py")
+t = m["DurableDispatchTests"]()
+t.setUp()
+t.path = m["Path"](sys.argv[1])
+e = t.build()
+e.set_allowed(frozenset({"online"}))
+stage = sys.argv[2]
+def exit_after(fn):
+    def wrapped(*args, **kwargs):
+        fn(*args, **kwargs)
+        os._exit(7)
+    return wrapped
+if stage == "reserve":
+    t.ledger.reserve = exit_after(t.ledger.reserve)
+elif stage == "initiate":
+    t.adapters["online"].initiate = exit_after(t.adapters["online"].initiate)
+elif stage == "response":
+    t.adapters["online"].wait = exit_after(t.adapters["online"].wait)
+elif stage == "publish":
+    t.ledger.save_checkpoint = exit_after(t.ledger.save_checkpoint)
+else:
+    raise AssertionError(stage)
+e.run((t.s,))
+raise AssertionError("crash boundary not reached")
+"""
+        env = dict(os.environ, TMP=self.tmp.name, TEMP=self.tmp.name, TMPDIR=self.tmp.name)
+        for stage in ('reserve', 'initiate', 'response', 'publish'):
+            with self.subTest(stage=stage):
+                self.path = Path(self.tmp.name) / (stage + '.sqlite')
+                run = subprocess.run([sys.executable, '-c', script, str(self.path), stage],
+                                     cwd=root, env=env, capture_output=True, timeout=20)
+                self.assertEqual(run.returncode, 7, run.stderr.decode(errors='replace'))
+                second = self.build()
+                second.set_allowed(frozenset({'online'}))
+                restored = second.run((self.s,))[0]
+                self.assertEqual(restored.status, 'UNRESOLVED')
+                if stage == 'publish':
+                    self.assertEqual(restored.provider, 'online')
+                    self.assertIsNotNone(restored.receipt)
+                    self.assertIn('CACHED_ONLINE_POLICY_CHANGED', restored.failures)
+                else:
+                    self.assertEqual(restored.failures, ('PREVIOUS_ATTEMPT_OUTCOME_UNKNOWN',))
+                    self.assertIsNone(restored.candidate)
+                self.assertEqual(self.adapters['local'].calls + self.adapters['online'].calls, [])
+                self.assertEqual(self.ledger.counts(), (1, len(self.s.source)))
+
     def test_committed_reservation_precedes_dispatch_and_freezes_limits(self):
         budget = Budget(5, 100, 10)
         executor = self.build(budget=budget)
