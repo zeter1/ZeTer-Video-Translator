@@ -100,6 +100,7 @@ def evaluate_context(cases, translate, report, out):
                         if all(v["status"] == "GENERATED"
                                for r in report["rows"] for v in r["variants"].values())
                         else "INFERENCE_ERRORS")
+    save(report, out)
 
 
 def main():
