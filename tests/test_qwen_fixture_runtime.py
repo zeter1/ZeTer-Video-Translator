@@ -1,4 +1,6 @@
 import struct
+import subprocess
+from unittest.mock import patch
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,3 +53,46 @@ class QwenFixtureRuntimeTests(unittest.TestCase):
             self.assertEqual(report['static_unresolved_candidates'], {'python.exe': ['missing.dll']})
             (system / 'missing.dll').touch()
             self.assertEqual(fixture_import_report(base, stage, system)['static_unresolved_candidates'], {})
+
+    def test_scoped_fixture_grant_rejects_broad_sids(self):
+        from tools.qwen_fixture_runtime import fixture_read_execute_args
+        root, system32 = Path('owned-temp'), Path('system32')
+        sid = 'S-1-15-2-1-2-3-4-5-6-7'
+        self.assertEqual(fixture_read_execute_args(root, sid, system32),
+                         [str(system32 / 'icacls.exe'), str(root), '/grant:r', f'*{sid}:(OI)(CI)RX'])
+        for broad in ('S-1-1-0', 'S-1-15-2-1', 'S-1-15-2-2', 'S-1-5-32-544', sid + '/T'):
+            with self.assertRaises(ValueError):
+                fixture_read_execute_args(root, broad, system32)
+
+    def test_grant_failure_never_stages_or_yields_runtime(self):
+        from tools.qwen_fixture_runtime import staged_fixture_runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('tools.qwen_fixture_runtime._require_hosted_windows'), \
+                 patch.dict('os.environ', {'LOCALAPPDATA': tmp}), \
+                 patch('tools.qwen_fixture_runtime._grant_fixture_read_execute',
+                       side_effect=subprocess.CalledProcessError(1, 'icacls')) as grant, \
+                 patch('tools.qwen_fixture_runtime.copy_fixture_runtime') as copy:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    with staged_fixture_runtime(root / 'host', 1):
+                        self.fail('unexpected runtime after failed grant')
+                grant.assert_called_once()
+                copy.assert_not_called()
+                self.assertEqual(list(root.iterdir()), [])
+
+    def test_runtime_is_scoped_outside_profile_and_cleaned(self):
+        from tools.qwen_fixture_runtime import staged_fixture_runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / 'host'; base.mkdir()
+            (base / 'DLLs').mkdir(); (base / 'Lib').mkdir()
+            (base / 'python.exe').write_bytes(b'fixture')
+            with patch('tools.qwen_fixture_runtime._require_hosted_windows'), \
+                 patch.dict('os.environ', {'LOCALAPPDATA': tmp}), \
+                 patch('tools.qwen_fixture_runtime._grant_fixture_read_execute') as grant:
+                with staged_fixture_runtime(base, 42) as runtime:
+                    self.assertEqual(runtime.parent.parent, root)
+                    self.assertEqual((runtime / 'python.exe').read_bytes(), b'fixture')
+                    grant.assert_called_once_with(runtime.parent, 42)
+                self.assertFalse(runtime.parent.exists())
+                self.assertTrue(base.exists())

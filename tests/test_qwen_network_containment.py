@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from tools.qwen_fixture_runtime import copy_fixture_runtime, fixture_import_report
+from tools.qwen_fixture_runtime import staged_fixture_runtime, fixture_import_report
 from videotranslator.tts import windows_appcontainer as ac, windows_job
 
 
@@ -18,6 +18,19 @@ from videotranslator.tts import windows_appcontainer as ac, windows_job
 _PROBE = '''import json, socket, subprocess, sys
 from pathlib import Path
 level, mode, root, addresses = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), json.loads(sys.argv[4])
+# Both controls use identical binaries. Prove the isolated token cannot modify
+# those binaries' directory, while the ordinary positive control can.
+marker = Path(sys.executable).parent / ('zvt-write-test-' + mode + str(level))
+try:
+    with marker.open('xb') as stream:
+        stream.write(b'fixture')
+except OSError as exc:
+    if mode != 'isolated' or getattr(exc, 'winerror', None) != 5:
+        raise
+else:
+    marker.unlink()
+    if mode == 'isolated':
+        raise RuntimeError('Isolated runtime directory is writable')
 result = []
 for host, port in addresses:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -53,13 +66,12 @@ class QwenNetworkContainmentTests(unittest.TestCase):
                          'requires hosted Windows real-media gate and working TCP control')
     def test_native_appcontainer_blocks_root_child_grandchild(self):
         from videotranslator.tts.local_worker import private_runtime_env
-        with ac.private_profile() as (sid, folder), socket.socket() as listener:
-            # Never grant permissions on the original interpreter/model store.
-            # Use only the freshly owned AppContainer's own storage.
+        base = Path(sys.base_prefix)
+        with ac.private_profile() as (sid, folder), staged_fixture_runtime(base, sid) as runtime, socket.socket() as listener:
+            # #165 and exact-byte diagnostics isolated the loader failure to the
+            # profile runtime/PATH. The neutral app-owned runtime grants RX only
+            # to this fresh SID; the profile remains the writable scratch.
             root = folder / 'zvt-network-fixture'; root.mkdir(parents=True)
-            runtime = root / 'python'; runtime.mkdir()
-            base = Path(sys.base_prefix)
-            copy_fixture_runtime(base, runtime)
             script = root / 'probe.py'; script.write_text(_PROBE, encoding='utf-8')
             listener.bind(('127.0.0.1', 0)); listener.listen(8)
             external = socket.getaddrinfo('github.com', 443, socket.AF_INET, socket.SOCK_STREAM)[0][4]
@@ -106,4 +118,4 @@ class QwenNetworkContainmentTests(unittest.TestCase):
                 self.assertTrue(process.tree_stopped)
             self.assertEqual(result('isolated'), [[10013, 10013]] * 3,
                              'require explicit WSAEACCES, not timeout or missing result')
-            print('Native AppContainer TCP: positive 6/6, WSAEACCES 6/6, job empty', flush=True)
+            print('Native AppContainer TCP: positive 6/6, WSAEACCES 6/6, job empty; runtime write control 3/3 denied 3/3', flush=True)

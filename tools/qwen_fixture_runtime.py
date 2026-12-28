@@ -1,6 +1,11 @@
 """Hosted-Windows synthetic CPython fixture; never a production runtime installer."""
+from contextlib import contextmanager
+import os
+import re
 import shutil
 import struct
+import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -16,6 +21,54 @@ def copy_fixture_runtime(base, runtime):
     shutil.copytree(base / 'DLLs', runtime / 'DLLs')
     shutil.copytree(base / 'Lib', runtime / 'Lib',
                     ignore=shutil.ignore_patterns('site-packages', '__pycache__', 'test', 'tests'))
+
+
+
+def _require_hosted_windows():
+    if os.name != 'nt' or os.environ.get('GITHUB_ACTIONS') != 'true':
+        raise RuntimeError('Synthetic fixture grants require disposable hosted Windows')
+
+
+def fixture_read_execute_args(root, sid_text, system32):
+    """Only a unique app SID; never Everyone, all packages, or recursive ACL edits."""
+    if not re.fullmatch(r'S-1-15-2-(?:[0-9]+-){6}[0-9]+', sid_text):
+        raise ValueError('Unique AppContainer SID required')
+    return [str(Path(system32) / 'icacls.exe'), str(root), '/grant:r', f'*{sid_text}:(OI)(CI)RX']
+
+
+def _grant_fixture_read_execute(root, sid):
+    import ctypes as C
+    from ctypes import wintypes as W
+    adv = C.WinDLL('advapi32', use_last_error=True)
+    kernel = C.WinDLL('kernel32', use_last_error=True)
+    convert = adv.ConvertSidToStringSidW
+    convert.argtypes = [C.c_void_p, C.POINTER(C.c_void_p)]
+    convert.restype = W.BOOL
+    free = kernel.LocalFree
+    free.argtypes = [C.c_void_p]
+    free.restype = C.c_void_p
+    value = C.c_void_p()
+    if not convert(sid, C.byref(value)):
+        raise C.WinError(C.get_last_error())
+    try:
+        text = C.wstring_at(value)
+        args = fixture_read_execute_args(root, text, Path(os.environ['SystemRoot']) / 'System32')
+        subprocess.run(args, check=True, timeout=30, capture_output=True)
+    finally:
+        free(value)
+
+
+@contextmanager
+def staged_fixture_runtime(base, sid):
+    """A normal app-owned path; grant RX before creating inheriting fixture files."""
+    _require_hosted_windows()
+    with tempfile.TemporaryDirectory(prefix='zvt-qwen-runtime-', dir=os.environ['LOCALAPPDATA']) as tmp:
+        root = Path(tmp)
+        _grant_fixture_read_execute(root, sid)
+        runtime = root / 'python'
+        runtime.mkdir()
+        copy_fixture_runtime(base, runtime)
+        yield runtime
 
 
 def pe_import_names(path):
