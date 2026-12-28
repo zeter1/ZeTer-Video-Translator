@@ -179,10 +179,78 @@ class QwenStartupTests(unittest.TestCase):
             if not matched:
                 self.fail(label)
 
+
+        def close_and_verify_profile(app, desktop):
+            # Production closes the controller but retains its persistent profile.
+            # Only this test owns a disposable profile and must await SDK release.
+            import ctypes
+            import shutil
+
+            env = getattr(desktop, 'env', None)
+            core = getattr(desktop, 'core', None)
+            if env is None or core is None or desktop.closed:
+                app._on_close()
+                return False
+            exited = []
+            subscribed = sta = False
+
+            def on_exit(_, args):
+                # Only copy event arguments; no Tk or reentrant SDK calls.
+                exited.append((int(args.BrowserProcessId), str(args.BrowserProcessExitKind)))
+
+            try:
+                try:
+                    profile = self.home / 'LocalAppData' / 'ZeTer Video Translator' / 'WebView2'
+                    self.assertEqual(Path(str(env.UserDataFolder)).resolve(), profile.resolve())
+                    self.assertTrue(profile.resolve().is_relative_to(self.profile))
+                    self.assertTrue(profile.is_dir())
+                    pid = int(core.BrowserProcessId)
+                    self.assertGreater(pid, 0)
+                    core = None
+                    # Keep this STA alive independently of Window.close's balanced
+                    # OleUninitialize until the environment event has been observed.
+                    status = ctypes.windll.ole32.OleInitialize(None)
+                    self.assertIn(status, (0, 1))
+                    sta = True
+                    env.BrowserProcessExited += on_exit
+                    subscribed = True
+                finally:
+                    app._on_close()
+                self.assertTrue(desktop.closed and not desktop.active)
+                self.assertIsNone(desktop.controller)
+                self.assertIsNone(desktop.core)
+                self.assertIsNone(desktop.env)
+                # The application's root is gone. Pump the same owner thread using
+                # a separate hidden Tk root, not a blocking sleep or a process kill.
+                pump = tk.Tk()
+                try:
+                    pump.withdraw()
+                    wait_until(pump, lambda: any(p == pid for p, _ in exited),
+                               'Owned WebView2 browser process did not exit', timeout=25)
+                finally:
+                    pump.destroy()
+                self.assertEqual([kind for p, kind in exited if p == pid], ['Normal'])
+                print('WebView2 BrowserProcessExited: matching PID, Normal', flush=True)
+                # SDK exit event signifies release of browser resources, including
+                # the profile. A real deletion remains mandatory; no ignored errors.
+                shutil.rmtree(profile)
+                self.assertFalse(profile.exists())
+                print('WebView2 isolated profile removed', flush=True)
+            finally:
+                try:
+                    if subscribed:
+                        env.BrowserProcessExited -= on_exit
+                finally:
+                    core = env = None
+                    if sta:
+                        ctypes.windll.ole32.OleUninitialize()
+            return True
+
         with patch.object(sys, 'argv', ['video_translator.py']), ApplicationInstanceLock(), \
                 patch.object(App, 'schedule_model_maintenance'):
             root = tk.Tk()
             app = None
+            cleanup_verified = False
             try:
                 app = App(root, _private_qwen_service=self.service)
                 desktop = app.desktop
@@ -217,11 +285,15 @@ class QwenStartupTests(unittest.TestCase):
                     desktop = app.desktop
                     if desktop is not None:
                         print('WebView2 before close: ' + json.dumps(desktop.startup_diagnostics(), sort_keys=True), flush=True)
-                    app._on_close()
+                    if desktop is None:
+                        app._on_close()
+                    else:
+                        cleanup_verified = close_and_verify_profile(app, desktop)
                     if desktop is not None:
                         print('WebView2 after close: ' + json.dumps(desktop.startup_diagnostics(), sort_keys=True), flush=True)
                 else:
                     root.destroy()
+            self.assertTrue(cleanup_verified, 'Native WebView2 profile release was not verified')
 
 
 if __name__ == '__main__':
