@@ -5,8 +5,8 @@ on:
     branches: [feature/local-tts-engines]
     paths:
       - '.github/workflows/local-tts-commercial-evidence.yml'
-      - 'tools/review_piper_baseline.py'
-      - 'tests/test_piper_baseline_evidence.py'
+      - 'tools/probe_piper_baseline.py'
+      - 'tests/test_piper_baseline_audio.py'
   workflow_dispatch:
     inputs:
       repeat_qwen_evidence:
@@ -185,23 +185,92 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-  piper-baseline-evidence:
+  piper-baseline-audio:
     if: ${{ github.repository == 'zeter1/ZeTer-Video-Translator' && github.ref == 'refs/heads/feature/local-tts-engines' && (github.event_name == 'push' || !inputs.repeat_qwen_evidence) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Test exact revision and fail-closed identity checks
-        run: python3 -m unittest discover -s tests -p test_piper_baseline_evidence.py
-      - name: Retrieve and compare two verified Piper raw JSON configs only
-        run: python3 -m tools.review_piper_baseline --verified-config-pair --output "$RUNNER_TEMP/piper-baseline/evidence.json"
-      - name: Preserve exact raw configs and comparison (no weights or runtime)
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Test reference-only benchmark and blind export
+        run: python -m unittest discover -s tests -p test_piper_baseline_audio.py -v
+      - name: Resolve verified isolated reference runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'piper-reference'
+          $wheels = Join-Path $root 'wheels'
+          $lock = Join-Path $root 'lock'
+          New-Item -ItemType Directory -Path $wheels,$lock | Out-Null
+          python -m venv (Join-Path $root 'tooling')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $p = Join-Path $root 'tooling/Scripts/python.exe'
+          'packaging==25.0 --hash=sha256:29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484' | Set-Content -Encoding ascii (Join-Path $root 'tooling.txt')
+          & $p -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes --index-url https://pypi.org/simple -r (Join-Path $root 'tooling.txt')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $p -m pip --isolated download --disable-pip-version-check --no-cache-dir --only-binary=:all: --index-url https://pypi.org/simple --dest $wheels 'piper-tts==1.8.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $p -m tools.probe_piper_baseline lock --wheelhouse $wheels --output $lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m venv (Join-Path $root 'runtime')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $r = Join-Path $root 'runtime/Scripts/python.exe'
+          & $r -m pip --isolated install --disable-pip-version-check --no-index --find-links $wheels --require-hashes -r (Join-Path $lock 'requirements-lock.txt')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $r -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Restore previously verified config and Qwen corpus, fetch pinned reference weight
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'piper-reference'
+          curl.exe --fail --silent --show-error --location --max-redirs 5 --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 3970 -H "Authorization: Bearer $env:GH_TOKEN" -o (Join-Path $root 'config.zip') https://api.github.com/repos/zeter1/ZeTer-Video-Translator/actions/artifacts/18048055824/zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          curl.exe --fail --silent --show-error --location --max-redirs 5 --proto '=https' --proto-redir '=https' --max-time 180 --max-filesize 20000000 -H "Authorization: Bearer $env:GH_TOKEN" -o (Join-Path $root 'qwen.zip') https://api.github.com/repos/zeter1/ZeTer-Video-Translator/actions/artifacts/18021952127/zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          curl.exe --fail --silent --show-error --location --max-redirs 5 --proto '=https' --proto-redir '=https' --max-time 180 --max-filesize 63221984 -o (Join-Path $root 'ru_RU-denis-medium.onnx') 'https://huggingface.co/rhasspy/piper-voices/resolve/6992629d6fdfcf57cbf19cae34e747a532a390f6/ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx?download=true'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Render seven real reference WAVs and assemble 49-case blind package
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'piper-reference'
+          $r = Join-Path $root 'runtime/Scripts/python.exe'
+          & $r -m tools.probe_piper_baseline render --model (Join-Path $root 'ru_RU-denis-medium.onnx') --config-archive (Join-Path $root 'config.zip') --output (Join-Path $root 'baseline')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $r -m tools.probe_piper_baseline blind --qwen-archive (Join-Path $root 'qwen.zip') --baseline (Join-Path $root 'baseline') --output (Join-Path $root 'blind.zip') --key (Join-Path $root 'blind-key.json')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve reference WAVs and runtime provenance only
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: commercial-piper-baseline-identity
-          path: ${{ runner.temp }}/piper-baseline/*.json
+          name: commercial-piper-reference-benchmark
+          path: |
+            ${{ runner.temp }}/piper-reference/baseline/*
+            ${{ runner.temp }}/piper-reference/lock/*
           if-no-files-found: warn
+          retention-days: 7
+      - name: Preserve blind listening package (synthetic audio only)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: commercial-qwen-blind-listening-49
+          path: ${{ runner.temp }}/piper-reference/blind.zip
+          if-no-files-found: error
+          retention-days: 7
+      - name: Preserve separate blind answer key
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: commercial-qwen-blind-key-49
+          path: ${{ runner.temp }}/piper-reference/blind-key.json
+          if-no-files-found: error
           retention-days: 7
