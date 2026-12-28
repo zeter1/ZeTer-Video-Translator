@@ -1,6 +1,8 @@
 import hashlib
 import json
 import unittest
+import tempfile
+from pathlib import Path
 
 from tools.review_piper_baseline import collect_revision, compare_revisions, REL, MODEL, CONFIG, CARD
 
@@ -67,3 +69,45 @@ class PiperBaselineEvidenceTests(unittest.TestCase):
         self.assertTrue(result['same_model_and_config'])
         self.assertFalse(result['quality_accepted'])
         self.assertFalse(result['distribution_approved'])
+
+
+    def test_exact_config_pair_exports_raw_and_semantic_diff(self):
+        from tools.review_piper_baseline import collect_verified_config_pair
+        first = b'{"audio":{"sample_rate":22050},"inference":{"noise_scale":0.5},"same":[1,2]}\n'
+        second = b'{ "same": [1,2], "audio": {"sample_rate":22050}, "inference":{"noise_scale":0.6}, "phoneme_counts":{"a":5}}'
+        pins = tuple((name, rev, hashlib.sha256(raw).hexdigest(), blob(raw), len(raw))
+                     for name, rev, raw in (('pinned', '1'*40, first), ('retrain', '2'*40, second)))
+        calls = []
+        def fetch(path):
+            calls.append(path)
+            return first if '/raw/' + '1'*40 + '/' in path else second
+        with tempfile.TemporaryDirectory() as tmp:
+            report = collect_verified_config_pair(Path(tmp), fetch=fetch, pins=pins)
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(all(path.endswith('/' + CONFIG) for path in calls))
+            self.assertEqual((Path(tmp) / 'pinned.json').read_bytes(), first)
+            self.assertEqual((Path(tmp) / 'retrain.json').read_bytes(), second)
+            self.assertEqual([x['path'] for x in report['changed_fields']],
+                             ['/inference/noise_scale', '/phoneme_counts'])
+            self.assertFalse(report['distribution_approved'])
+            self.assertFalse(report['quality_accepted'])
+
+    def test_exact_config_pair_refuses_changed_bytes_before_export(self):
+        from tools.review_piper_baseline import collect_verified_config_pair
+        raw = b'{"audio":{}}'
+        pins = tuple((name, rev, hashlib.sha256(raw).hexdigest(), blob(raw), len(raw))
+                     for name, rev in (('pinned', '1'*40), ('retrain', '2'*40)))
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, 'identity mismatch'):
+                collect_verified_config_pair(Path(tmp), fetch=lambda path: raw if '/raw/'+'1'*40+'/' in path else raw+b' ', pins=pins)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_exact_config_pair_refuses_duplicate_json_keys(self):
+        from tools.review_piper_baseline import collect_verified_config_pair
+        raw = b'{"audio":{},"audio":{}}'
+        pins = tuple((name, rev, hashlib.sha256(raw).hexdigest(), blob(raw), len(raw))
+                     for name, rev in (('pinned', '1'*40), ('retrain', '2'*40)))
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, 'duplicate JSON key'):
+                collect_verified_config_pair(Path(tmp), fetch=lambda _: raw, pins=pins)
+            self.assertEqual(list(Path(tmp).iterdir()), [])

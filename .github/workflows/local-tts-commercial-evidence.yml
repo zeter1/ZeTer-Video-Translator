@@ -195,13 +195,13 @@ jobs:
           persist-credentials: false
       - name: Test exact revision and fail-closed identity checks
         run: python3 -m unittest discover -s tests -p test_piper_baseline_evidence.py
-      - name: Collect exact pinned and retrained Piper metadata only
-        run: python3 -m tools.review_piper_baseline --output "$RUNNER_TEMP/piper-baseline/evidence.json"
-      - name: Preserve exact metadata only (no weights or runtime)
+      - name: Retrieve and compare two verified Piper raw JSON configs only
+        run: python3 -m tools.review_piper_baseline --verified-config-pair --output "$RUNNER_TEMP/piper-baseline/evidence.json"
+      - name: Preserve exact raw configs and comparison (no weights or runtime)
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: commercial-piper-baseline-identity
-          path: ${{ runner.temp }}/piper-baseline/evidence.json
+          path: ${{ runner.temp }}/piper-baseline/*.json
           if-no-files-found: warn
           retention-days: 7

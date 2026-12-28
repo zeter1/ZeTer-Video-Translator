@@ -151,12 +151,33 @@ class QwenStartupTests(unittest.TestCase):
 
         def wait_until(root, predicate, label, timeout=25):
             deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                root.update()
-                if predicate():
-                    return
-                time.sleep(.025)
-            self.fail(label)
+            pending = None
+            errors = []
+            matched = False
+
+            def poll():
+                nonlocal pending, matched
+                pending = None
+                try:
+                    matched = bool(predicate())
+                    if matched or time.monotonic() >= deadline:
+                        root.quit()
+                        return
+                    pending = root.after(25, poll)
+                except BaseException as exc:
+                    errors.append(exc)
+                    root.quit()
+
+            pending = root.after(0, poll)
+            try:
+                root.mainloop()
+            finally:
+                if pending is not None:
+                    root.after_cancel(pending)
+            if errors:
+                raise errors[0]
+            if not matched:
+                self.fail(label)
 
         with patch.object(sys, 'argv', ['video_translator.py']), ApplicationInstanceLock(), \
                 patch.object(App, 'schedule_model_maintenance'):
