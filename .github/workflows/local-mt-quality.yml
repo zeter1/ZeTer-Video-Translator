@@ -4,7 +4,7 @@ on:
     branches: [feature/local-neural-text-translation]
     paths:
       - 'tools/local_mt_quality/**'
-      - 'tests/test_local_mt_quality.py'
+      - 'tests/test_local_mt_quality*.py'
       - '.github/workflows/local-mt-quality.yml'
   workflow_dispatch:
 permissions:
@@ -28,7 +28,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Experimental runner contracts
-        run: python -m unittest discover -s tests -p test_local_mt_quality.py -v
+        run: python -m unittest discover -s tests -p 'test_local_mt_quality*.py' -v
   comparative:
     needs: contracts
     if: github.ref == 'refs/heads/feature/local-neural-text-translation' && github.repository == 'zeter1/ZeTer-Video-Translator'
@@ -38,7 +38,8 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        backend: [hy-mt3-1.8b, quickmt]
+        # Old frozen pilot remains explicitly runnable; push tests the new paired experiment.
+        backend: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["hy-mt3-1.8b","quickmt"]' || '["hy-context-dev"]') }}
     env:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
@@ -61,7 +62,11 @@ jobs:
       - name: Actual CPU inference on frozen corpus
         run: |
           if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'SHA mismatch' }
-          python -m tools.local_mt_quality.evaluate --backend "${{ matrix.backend }}" --output "$env:RUNNER_TEMP/mt-quality.json"
+          if ("${{ matrix.backend }}" -eq "hy-context-dev") {
+            python -m tools.local_mt_quality.context_dev --output "$env:RUNNER_TEMP/mt-quality.json"
+          } else {
+            python -m tools.local_mt_quality.evaluate --backend "${{ matrix.backend }}" --output "$env:RUNNER_TEMP/mt-quality.json"
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve outputs and failures
         if: always()
