@@ -269,6 +269,76 @@ def _verify_qwen_cache_trust(request, manager, reference_path, runtime_root, run
     _cancel(cancelled)
 
 
+def _private_runtime_target(manager, pin, *, create=False):
+    """Versioned shared private store; never select a path from GUI/settings."""
+    import re
+    import stat
+    from videotranslator.models.local_runtime import _guard
+
+    if not all(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value)
+               for value in (pin.archive_sha256, pin.tree_sha256)):
+        raise LocalTTSError('RUNTIME_MISSING', 'Некорректная идентичность runtime Qwen')
+    path = manager.root.absolute()
+    _guard(path, stat.S_ISDIR)
+    for component in ('local_tts', 'qwen_runtime'):
+        path = path / component
+        if create:
+            path.mkdir(exist_ok=True)
+        _guard(path, stat.S_ISDIR)
+    return path / ('runtime-' + pin.tree_sha256)
+
+
+def _install_private_qwen_runtime(manager, archive, pin, self_test, *, cancelled=lambda: False):
+    """Explicit private archive installation; pins and self-test are trusted code inputs."""
+    from videotranslator.models.runtime_archive import _install_verified_archive
+    from videotranslator.tts.local_clone import _cancel
+
+    with manager._exclusive_model_operation():
+        _cancel(cancelled)
+        try:
+            target = _private_runtime_target(manager, pin, create=True)
+            def probe(stage):
+                if not (stage / 'python.exe').is_file():
+                    raise ValueError('Missing Python interpreter')
+                self_test(stage)
+            installed = _install_verified_archive(archive, target, pin, probe, cancelled=cancelled)
+            if not (installed / 'python.exe').is_file():
+                raise ValueError('Missing Python interpreter')
+            return installed
+        except InterruptedError:
+            raise LocalTTSError('CANCELLED', 'Установка runtime отменена') from None
+        except (OSError, ValueError):
+            raise LocalTTSError('RUNTIME_MISSING', 'Установка runtime Qwen не прошла проверку') from None
+
+
+def _resolve_private_qwen_context(manager, request, reference_path, *, runtime_pin,
+                                  source_root, source_revision, cancelled=lambda: False):
+    """Resolve existing managed runtime and current model/reference rights, no downloads.
+
+    This is an internal development route; returned context is not a readiness
+    claim. Worker/cache must revalidate at use, not trust this snapshot.
+    """
+    import re
+    import tempfile
+    from videotranslator.tts.local_clone import _cancel
+
+    _validate_qwen_request(request, reference_path)
+    _cancel(cancelled)
+    if not isinstance(source_revision, str) or not re.fullmatch(r'[0-9a-f]{40}', source_revision):
+        raise LocalTTSError('RUNTIME_MISSING', 'Не задана исходная ревизия Qwen')
+    with manager._exclusive_model_operation():
+        try:
+            target = _private_runtime_target(manager, runtime_pin)
+        except (OSError, ValueError):
+            raise LocalTTSError('RUNTIME_MISSING', 'Runtime Qwen не установлен') from None
+        with tempfile.TemporaryDirectory(prefix='.qwen-context-') as tmp:
+            _verify_qwen_cache_trust(request, manager, reference_path, target, runtime_pin,
+                                     Path(tmp), cancelled)
+    return dict(request=request, manager=manager, reference_path=reference_path,
+                runtime_root=target, runtime_pin=runtime_pin, source_root=Path(source_root).absolute(),
+                source_revision=source_revision)
+
+
 def synthesize_qwen_cached(cache, output, *, request, manager, reference_path,
                            runtime_root, runtime_pin, source_root, source_revision,
                            timeout, cancelled=lambda: False):
@@ -338,9 +408,14 @@ def synthesize_qwen_cached(cache, output, *, request, manager, reference_path,
                                  runtime_pin=runtime_pin, source_root=source_root,
                                  timeout=timeout, cancelled=cancelled)
         _validate_wav(raw, request.sample_rate, guard)
-        guard()
-        cache.store(key, str(raw), {'provider': request.engine, 'qwen_identity': identity,
-                                    'audio_sha256': digest(raw)}, suffix='.wav')
-        guard()
-        os.replace(raw, output)
+        # Synthesis has released its store lock. A removal/revocation may have
+        # occurred meanwhile; revalidate before publishing new audio as well.
+        with manager._exclusive_model_operation():
+            _verify_qwen_cache_trust(request, manager, reference_path, runtime_root,
+                                     runtime_pin, scratch, cancelled)
+            guard()
+            cache.store(key, str(raw), {'provider': request.engine, 'qwen_identity': identity,
+                                        'audio_sha256': digest(raw)}, suffix='.wav')
+            guard()
+            os.replace(raw, output)
         return False

@@ -90,6 +90,18 @@ class QwenCacheTests(unittest.TestCase):
             self.run_cache(request=replace(self.request, license_accepted=False))
         self.synth.assert_called_once()
 
+    def test_new_output_rechecks_consent_before_publication(self):
+        self.output.write_bytes(b'previous output')
+        def revoke(*args, **kwargs):
+            self.worker(*args, **kwargs)
+            self.receipt.unlink()
+        self.synth.side_effect = revoke
+        with self.assertRaises(LocalTTSError) as exc:
+            self.run_cache()
+        self.assertEqual(exc.exception.code, 'LICENSE_REQUIRED')
+        self.assertEqual(self.output.read_bytes(), b'previous output')
+        self.assertFalse(list(self.cache.directory.glob('*.wav')))
+
     def test_corrupt_cache_regenerates_and_cancel_preserves_output(self):
         self.run_cache()
         wav = next(self.cache.directory.glob('*.wav'))
