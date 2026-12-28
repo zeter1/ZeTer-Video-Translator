@@ -91,14 +91,15 @@ def queued_media(root, adapter, *, reference=None, transcript='', resume=False, 
                 # Observe the real child process without replacing synthesis or
                 # granting permission. Only the exact Qwen bootstrap is observed.
                 from videotranslator.tts.qwen_runtime import _QWEN_BOOTSTRAP
-                real_popen = subprocess.Popen
+                from videotranslator.tts import windows_job
+                real_start = windows_job.start_job_process
                 ready, children = threading.Event(), []
                 def observe(command, *args, **kwargs):
-                    child = real_popen(command, *args, **kwargs)
+                    child = real_start(command, *args, **kwargs)
                     if isinstance(command, (list, tuple)) and len(command) == 6 and command[4] == _QWEN_BOOTSTRAP:
                         children.append(child); ready.set()
                     return child
-                with patch.object(subprocess, 'Popen', side_effect=observe):
+                with patch.object(windows_job, 'start_job_process', side_effect=observe):
                     started = self._launch_queued_task(self.task)
                     try:
                         if not started or not ready.wait(900):
@@ -115,6 +116,8 @@ def queued_media(root, adapter, *, reference=None, transcript='', resume=False, 
                             self._worker_thread.join(30)
                     if len(children) != 1 or children[0].poll() is None:
                         raise RuntimeError('direct native child not stopped')
+                    if not children[0].tree_stopped:
+                        raise RuntimeError('native job tree not stopped')
             else:
                 started = self._launch_queued_task(self.task)
             if started:
@@ -145,7 +148,7 @@ def queued_media(root, adapter, *, reference=None, transcript='', resume=False, 
             if any(row['generation'] == selection['generation'] for row in service.reference_grants()):
                 raise RuntimeError('revoked generation remains active')
             return None, {'active_worker_cancel_revoke': 'pass', 'direct_child_stopped': 'pass',
-                          'native_process_tree_containment': 'not_run'}
+                          'native_active_revoke_job_empty': 'pass'}
         if resume:
             if h.task['batch_state']['status'] != 'cancelled' or list(out.glob('*.mp4')):
                 raise RuntimeError('cancelled queue published output')
@@ -286,10 +289,20 @@ def probe():
     if previous.archive_pin(archive) != pin or previous.archive_pin(source) != source_pin:
         raise RuntimeError('test archive recheck failed')
     manager = RuntimeModelManager(root / 'store')
-    with patch.object(bridge, '_RUNTIME_PIN', pin), patch.object(bridge, '_SOURCE_PIN', source_pin), patch.object(bridge, '_SOURCE_REVISION', revision):
+    from videotranslator.tts import windows_job
+    from videotranslator.tts.qwen_runtime import _QWEN_BOOTSTRAP
+    real_start = windows_job.start_job_process
+    observed = []
+    def observe_job(command, *args, **kwargs):
+        child = real_start(command, *args, **kwargs)
+        if len(command) == 6 and command[4] == _QWEN_BOOTSTRAP:
+            observed.append(child)
+        return child
+    with patch.object(windows_job, 'start_job_process', side_effect=observe_job), patch.object(bridge, '_RUNTIME_PIN', pin), patch.object(bridge, '_SOURCE_PIN', source_pin), patch.object(bridge, '_SOURCE_REVISION', revision):
         service = bridge.PrivateQwenBridge(manager)
         results = []
         for engine in ('qwen_custom', 'qwen_base'):
+            observed.clear()
             smoke.model(engine)
             adapter = PrivateQwenUIAdapter(service)
             reference = smoke.EVIDENCE / 'synthetic-reference.wav' if engine == 'qwen_base' else None
@@ -311,6 +324,9 @@ def probe():
                 if previous.digest(output) != before:
                     raise RuntimeError('active revoke changed earlier completed MP4')
                 result.update(cancel_result, previous_output_preserved='pass')
+            if not observed or not all(child.tree_stopped and child.poll() is not None for child in observed):
+                raise RuntimeError('real Qwen job completion not verified')
+            result.update(native_job_completion='pass', native_jobs_verified=len(observed))
             service.remove_model(engine, confirmed=True)
             if service.status(engine)['model_files'] != 'missing':
                 raise RuntimeError('model removal failed')

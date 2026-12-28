@@ -126,3 +126,26 @@ class QwenWorkerTests(unittest.TestCase):
                     runtime_pin=RuntimeArchivePin('b'*64, 'c'*64), source_root=self.root, timeout=1)
             self.assertEqual(exc.exception.code, 'RUNTIME_MISSING')
             runner.assert_not_called()
+
+    def test_both_qwen_engines_require_native_tree_transport(self):
+        from videotranslator.models.runtime_archive import RuntimeArchivePin
+        from videotranslator.models.manager_v8 import RuntimeModelManager
+        manager = RuntimeModelManager(self.root / 'store')
+        (self.root / 'python.exe').write_bytes(b'fixture only')
+        reference = self.root / 'ref.wav'
+        reference.write_bytes(b'fixture only')
+        for engine in ('qwen_custom', 'qwen_base'):
+            with self.subTest(engine=engine):
+                is_base = engine == 'qwen_base'
+                options = dict(voice='reference', reference_authorized=True,
+                    reference_text='Текст образца.', reference_sha256='a'*64) if is_base else {}
+                request = self.request(engine, **options)
+                with patch('videotranslator.models.runtime_archive.runtime_tree_digest', return_value='c'*64), \
+                        patch('videotranslator.models.local_packages._paths', return_value=(self.model, None, None)), \
+                        patch.object(q, '_check_reference_grant'), \
+                        patch('videotranslator.tts.local_worker.run_external_staged_worker') as runner:
+                    q.synthesize_qwen_external(request, manager, reference if is_base else None,
+                        self.output, runtime_root=self.root, runtime_pin=RuntimeArchivePin('b'*64, 'c'*64),
+                        source_root=self.root, timeout=1)
+                    runner.assert_called_once()
+                    self.assertIs(runner.call_args.kwargs['contain_tree'], True)

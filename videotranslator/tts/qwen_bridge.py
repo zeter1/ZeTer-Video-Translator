@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import stat
 import re
-import subprocess
 import tempfile
 import threading
 import time
@@ -71,35 +70,27 @@ def _model(engine):
 def _runtime_probe(root, *, cancelled=lambda: False):
     from videotranslator.models.local_runtime import _cancel
     from videotranslator.tts.local_worker import private_runtime_env
+    from videotranslator.tts.windows_job import start_job_process
     deadline = time.monotonic() + 300
     _cancel(cancelled)
-    with tempfile.TemporaryDirectory(prefix='.qwen-probe-') as home:
-        child = subprocess.Popen([root / 'python.exe', '-I', '-B', '-c',
+    with tempfile.TemporaryDirectory(prefix='.qwen-probe-') as home, open(os.devnull, 'rb') as empty:
+        child = start_job_process([str(root / 'python.exe'), '-I', '-B', '-c',
             'import sys, torch, qwen_tts, importlib.metadata as m; '
             'assert sys.version_info[:3] == (3,13,17) and torch.version.cuda is None; '
             'assert m.version("qwen-tts") == "0.1.1"; assert torch.ones(3).sum().item() == 3'],
-            cwd=home, env=private_runtime_env(root, Path(home), os.environ),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False)
+            cwd=home, stdin=empty, env=private_runtime_env(root, Path(home), os.environ))
         try:
             while child.poll() is None:
                 _cancel(cancelled)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ValueError('Qwen runtime self-test timed out')
-                try:
-                    child.wait(timeout=min(.1, remaining))
-                except subprocess.TimeoutExpired:
-                    pass
+                time.sleep(min(.1, remaining))
             _cancel(cancelled)
             if child.returncode != 0:
                 raise ValueError('Qwen runtime self-test failed')
         finally:
-            if child.poll() is None:
-                child.kill()
-                try:
-                    child.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    raise ValueError('Qwen runtime self-test child did not stop') from None
+            child.finish()
 
 
 def _reference_digest(path, cancelled):

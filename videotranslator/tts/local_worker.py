@@ -169,12 +169,12 @@ _EXTERNAL_REQUEST_LIMIT = 128 * 1024
 
 
 def run_external_staged_worker(command, payload, output, *, timeout, cancelled=lambda: False,
-                               expected_rate=24000):
+                               expected_rate=24000, contain_tree=False):
     """Internal subprocess transport for a separately verified runtime, not a trust check.
 
     The command must come from trusted application code, never request JSON or UI.
     No command-line speech, inherited credentials, unbounded log pipes, or shell.
-    Stops the direct child only; native process-tree and network containment are pending.
+    Qwen opts into atomic native Windows job containment; network denial is separate.
     """
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('timeout must be positive and finite')
@@ -207,10 +207,14 @@ def run_external_staged_worker(command, payload, output, *, timeout, cancelled=l
                 request_stream.write(payload)
                 request_stream.seek(0)
                 guard()
-                process = subprocess.Popen(command, cwd=root, stdin=request_stream,
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                           env=private_runtime_env(Path(command[0]).parent, home, os.environ),
-                                           shell=False)
+                env = private_runtime_env(Path(command[0]).parent, home, os.environ)
+                if contain_tree:
+                    from videotranslator.tts.windows_job import start_job_process
+                    process = start_job_process(command, cwd=root, stdin=request_stream, env=env)
+                else:
+                    process = subprocess.Popen(command, cwd=root, stdin=request_stream,
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                               env=env, shell=False)
                 while process.poll() is None:
                     guard()
                     time.sleep(0.05)
@@ -218,16 +222,27 @@ def run_external_staged_worker(command, payload, output, *, timeout, cancelled=l
                 if process.returncode != 0:
                     code = _EXTERNAL_ERRORS.get(process.returncode, 'WORKER_FAILED')
                     raise LocalTTSError(code, 'Внешний процесс озвучивания завершился с ошибкой')
+                if contain_tree:
+                    _finish_external_tree(process)
             _validate_wav(staged, expected_rate, guard)
             guard()
             os.replace(staged, output)
         except OSError:
             raise LocalTTSError('WORKER_FAILED', 'Не удалось запустить процесс или сохранить звук') from None
         finally:
-            if process is not None and process.poll() is None:
+            if process is not None and contain_tree:
+                _finish_external_tree(process)
+            elif process is not None and process.poll() is None:
                 process.kill()
                 try:
                     process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     raise LocalTTSError('WORKER_STOP_FAILED', 'Не удалось остановить процесс озвучивания') from None
     return output
+
+
+def _finish_external_tree(process):
+    try:
+        process.finish()
+    except OSError:
+        raise LocalTTSError('WORKER_STOP_FAILED', 'Не удалось подтвердить остановку дерева озвучивания') from None

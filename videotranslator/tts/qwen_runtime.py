@@ -242,7 +242,7 @@ def synthesize_qwen_external(request, manager, reference_path, output, *, runtim
                              ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         return run_external_staged_worker([runtime_root / 'python.exe', '-I', '-B', '-c',
                                            _QWEN_BOOTSTRAP, Path(source_root).absolute()], payload, output,
-                                          timeout=timeout, cancelled=cancelled)
+                                          timeout=timeout, cancelled=cancelled, contain_tree=True)
 
 
 def _verify_qwen_cache_trust(request, manager, reference_path, runtime_root, runtime_pin, scratch, cancelled):

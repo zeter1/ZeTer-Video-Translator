@@ -18,24 +18,17 @@ from videotranslator.tts import qwen_bridge as bridge
 
 
 class QwenRuntimeProbeTests(unittest.TestCase):
-    def test_cancel_during_runtime_selftest_stops_direct_child(self):
-        import subprocess
+    def test_cancel_during_runtime_selftest_stops_job_tree(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as tmp:
             stop = threading.Event()
             child = Mock()
             child.poll.return_value = None
-            def interrupted_wait(*, timeout):
-                if timeout <= .1:
-                    stop.set()
-                    raise subprocess.TimeoutExpired('fixture', timeout)
-                return -1
-            child.wait.side_effect = interrupted_wait
-            with patch.object(bridge.subprocess, 'Popen', return_value=child):
+            with patch('videotranslator.tts.windows_job.start_job_process', return_value=child), \
+                    patch.object(bridge.time, 'sleep', side_effect=lambda delay: stop.set()):
                 with self.assertRaises(InterruptedError):
                     bridge._runtime_probe(Path(tmp), cancelled=stop.is_set)
-            child.kill.assert_called_once_with()
-            child.wait.assert_called_with(timeout=3)
+            child.finish.assert_called_once_with()
 
     def test_runtime_selftest_nonzero_exit_fails_closed(self):
         from unittest.mock import Mock
@@ -43,10 +36,20 @@ class QwenRuntimeProbeTests(unittest.TestCase):
             child = Mock()
             child.poll.return_value = 1
             child.returncode = 1
-            with patch.object(bridge.subprocess, 'Popen', return_value=child):
+            with patch('videotranslator.tts.windows_job.start_job_process', return_value=child):
                 with self.assertRaises(ValueError):
                     bridge._runtime_probe(Path(tmp))
-            child.kill.assert_not_called()
+            child.finish.assert_called_once_with()
+
+    def test_runtime_selftest_cannot_accept_unverified_job_stop(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            child = Mock(returncode=0)
+            child.poll.return_value = 0
+            child.finish.side_effect = OSError('job still active')
+            with patch('videotranslator.tts.windows_job.start_job_process', return_value=child):
+                with self.assertRaises(OSError):
+                    bridge._runtime_probe(Path(tmp))
 
 
 class QwenBridgeTests(unittest.TestCase):
