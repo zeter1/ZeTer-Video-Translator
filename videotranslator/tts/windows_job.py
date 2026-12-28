@@ -1,6 +1,7 @@
 """Atomic Win32 Job Object launch for the private Qwen worker.
 
-No network or filesystem sandbox is claimed here. The kernel assigns the job
+Default launch is process-tree only. Optional AppContainer support requires native
+validation; no filesystem sandbox is claimed. The kernel assigns the job
 at CreateProcessW, before child code can execute. No uncontained fallback.
 """
 from __future__ import annotations
@@ -75,6 +76,7 @@ def _api():
                                C.POINTER(_StartupEx), C.POINTER(_ProcessInfo)]),
         'WaitForSingleObject': (D, [H, D]),
         'GetExitCodeProcess': (B, [H, C.POINTER(D)]),
+        'ResumeThread': (D, [H]),
     }
     for name, (restype, argtypes) in signatures.items():
         fn = getattr(k, name)
@@ -144,10 +146,17 @@ class _JobProcess:
             self._job = self._process = None
 
 
-def start_job_process(command, *, cwd, stdin, env):
+def start_job_process(command, *, cwd, stdin, env, appcontainer_sid=None):
     """Start with explicit stdio handles and an atomic no-breakaway job list."""
     if not command or not os.path.isabs(command[0]):
         raise ValueError('absolute trusted runtime command required')
+    if appcontainer_sid is not None:
+        from videotranslator.tts.windows_appcontainer import (
+            SecurityCapabilities, require_no_loopback_exemption, verify_process_token)
+        if not appcontainer_sid:
+            raise ValueError('AppContainer SID required')
+        require_no_loopback_exemption(appcontainer_sid)
+        capabilities = SecurityCapabilities(appcontainer_sid, None, 0, 0)
     k = _api()
     import msvcrt
     job = k.CreateJobObjectW(None, None)  # unnamed, non-inheritable
@@ -167,16 +176,20 @@ def start_job_process(command, *, cwd, stdin, env):
                 _check(k.DuplicateHandle(own, msvcrt.get_osfhandle(fd), own, C.byref(handle), 0, True, 2))
                 duplicates.append(handle.value)
             size = C.c_size_t()
-            k.InitializeProcThreadAttributeList(None, 2, 0, C.byref(size))
+            count = 3 if appcontainer_sid is not None else 2
+            k.InitializeProcThreadAttributeList(None, count, 0, C.byref(size))
             if not size.value:
                 raise C.WinError(C.get_last_error())
             buffer = C.create_string_buffer(size.value)
-            _check(k.InitializeProcThreadAttributeList(buffer, 2, 0, C.byref(size)))
+            _check(k.InitializeProcThreadAttributeList(buffer, count, 0, C.byref(size)))
             attributes = buffer
             handles = (W.HANDLE * 2)(*duplicates)
             jobs = (W.HANDLE * 1)(job)
             _check(k.UpdateProcThreadAttribute(attributes, 0, 0x20002, handles, C.sizeof(handles), None, None))
             _check(k.UpdateProcThreadAttribute(attributes, 0, 0x2000D, jobs, C.sizeof(jobs), None, None))
+            if appcontainer_sid is not None:
+                _check(k.UpdateProcThreadAttribute(attributes, 0, 0x20009, C.byref(capabilities),
+                                                   C.sizeof(capabilities), None, None))
             startup = _StartupEx()
             startup.StartupInfo.cb = C.sizeof(startup)
             startup.StartupInfo.dwFlags = 0x100  # STARTF_USESTDHANDLES
@@ -187,8 +200,13 @@ def start_job_process(command, *, cwd, stdin, env):
             environment = C.create_unicode_buffer('\0'.join(f'{key}={value}' for key, value in
                 sorted(env.items(), key=lambda pair: pair[0].upper())) + '\0\0')
             # EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW
-            _check(k.CreateProcessW(command[0], cmdline, None, None, True, 0x08080400,
+            flags = 0x08080400 | (4 if appcontainer_sid is not None else 0)
+            _check(k.CreateProcessW(command[0], cmdline, None, None, True, flags,
                                     environment, str(cwd), C.byref(startup), C.byref(info)))
+            if appcontainer_sid is not None:
+                verify_process_token(info.hProcess, appcontainer_sid)
+                if k.ResumeThread(info.hThread) != 1:
+                    raise OSError('AppContainer worker did not resume from one suspension')
             result = _JobProcess(k, job, info.hProcess, info.dwProcessId)
             success = True
             return result

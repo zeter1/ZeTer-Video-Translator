@@ -2,6 +2,8 @@
 
 ## Unreleased — Local TTS (внутренняя разработка)
 
+- 2026-12-28T16:34:00+03:00 — 2026.12.28.53: добавлен opt-in Win32 запуск Job Object + AppContainer без capabilities с проверкой токена до ResumeThread и отказом при loopback exemption или ошибке чтения policy; добавлена проверка TCP positive/negative control root/child/grandchild на hosted Windows. Пока Qwen использует прежний Job Object: доступ реального runtime/models к AppContainer и native network denial ещё не подтверждены. Независимо проверен ZIP Qwen E2E #4, media SHA и full decode обоих MP4/WAV; SRT не сохранены в артефакте. Legacy TTS, публичные права и EXE не изменены.
+
 - 2026-12-28T15:53:38+03:00 — 2026.12.28.52: приватные Qwen CustomVoice/Base запускают синтез и self-test runtime через нативный Windows Job Object с атомарным назначением при CreateProcessW, KILL_ON_JOB_CLOSE, явным списком наследуемых stdio handles, без breakaway и без fallback на неограниченный процесс. Перед публикацией WAV подтверждается остановка дерева, отмена/ошибка сохраняют прежний результат. Добавлены нативные тесты потомков/отказа breakaway и проверки реальных Qwen job completion в существующем queued E2E. Native Windows CI и network denial ещё не подтверждены, коммерческие права/качество и EXE открыты. Legacy TTS не менялся.
 
 - 2026-12-28T15:13:00+03:00 — 2026.12.28.51: Windows #161 успешно прошёл нативные Tk/WebView2, освобождение изолированного профиля и полную регрессию. Сравнительный CI использует только существующий закреплённый Piper Denis 1.8.0 в отдельном проверяемом окружении, семь WAV неизменного корпуса и отдельный слепой пакет 49 случаев без повторного синтеза Qwen. Legacy каталог и production логика не менялись; качество/права не приняты, EXE не создан.
