@@ -135,6 +135,46 @@ class QwenCacheTests(unittest.TestCase):
                 p._get_prepared_tts_audio('Привет', 'vivian', 1, 0, 'qwen', _qwen_candidate=self.context)
         p.generate_tts.assert_not_called()
 
+    def test_managed_context_prepared_publication_rechecks_consent(self):
+        import zipfile
+        archive = self.root / 'runtime.zip'
+        with zipfile.ZipFile(archive, 'w') as bundle:
+            bundle.write(self.runtime / 'python.exe', 'python.exe')
+        pin = RuntimeArchivePin(hashlib.sha256(archive.read_bytes()).hexdigest(), self.pin.tree_sha256)
+        q._install_private_qwen_runtime(self.manager, archive, pin, Mock())
+        context = q._resolve_private_qwen_context(
+            self.manager, self.request, None, runtime_pin=pin,
+            source_root=self.root, source_revision='b'*40)
+        p = TTSPrepareMixin()
+        p._voice_mode = 'qwen_custom'; p.target_info = {'code': 'ru'}
+        p.temp_dir = str(self.root); p.tts_cache = self.cache; p.cancel = self.stop
+        p.ffmpeg = 'ffmpeg'; p.audio_settings = {}; p.generate_tts = Mock()
+        p._increment_tts_stat = Mock(); p._tts_segment_log = Mock()
+        destination = self.root / 'seg_00001_qwen.wav'
+        destination.write_bytes(b'previous output')
+        receipt = self.receipt.read_bytes()
+        def polish(ffmpeg, raw, output, *args, **kwargs):
+            Path(output).write_bytes(Path(raw).read_bytes())
+            self.receipt.unlink()
+            return True
+        for _ in range(2):  # both new synthesis and recovered raw PCM
+            self.receipt.write_bytes(receipt)
+            with patch('videotranslator.pipeline.tts_prepare.polish_tts_audio', side_effect=polish):
+                with self.assertRaises(LocalTTSError) as exc:
+                    p._get_prepared_tts_audio('Привет', 'vivian', 1, 0, 'qwen', _qwen_candidate=context)
+            self.assertEqual(exc.exception.code, 'LICENSE_REQUIRED')
+            self.assertEqual(destination.read_bytes(), b'previous output')
+            self.assertFalse(list(self.root.glob('.qwen-prepare-*')))
+        self.receipt.write_bytes(receipt)
+        def valid_polish(ffmpeg, raw, output, *args, **kwargs):
+            Path(output).write_bytes(Path(raw).read_bytes()); return True
+        with patch('videotranslator.pipeline.tts_prepare.polish_tts_audio', side_effect=valid_polish):
+            result, provider = p._get_prepared_tts_audio('Привет', 'vivian', 1, 0, 'qwen', _qwen_candidate=context)
+        self.assertEqual((result, provider), (str(destination), 'qwen_custom'))
+        self.assertNotEqual(destination.read_bytes(), b'previous output')
+        self.synth.assert_called_once()
+        p.generate_tts.assert_not_called()
+
     def test_base_cache_requires_current_reference_bytes_and_rights(self):
         ref = self.root / 'reference.wav'
         self.worker(None, None, None, ref)

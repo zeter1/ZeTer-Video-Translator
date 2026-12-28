@@ -54,7 +54,7 @@ class QwenASRReviewTests(unittest.TestCase):
                 return 'одно'
             with self.assertRaisesRegex(RuntimeError, 'ASR failed'):
                 asr.evaluate([('first', 'одно слово', b'', 'hash'), ('second', 'два', b'', 'hash')], recognize, output)
-            row = json.loads((output / 'first.json').read_text())
+            row = json.loads((output / 'first.json').read_text(encoding='utf-8'))
             self.assertEqual(row['raw']['wer'], .5)
             self.assertIsNone(row['adjudicated'])
             self.assertEqual(row['quality'], 'not_reviewed')

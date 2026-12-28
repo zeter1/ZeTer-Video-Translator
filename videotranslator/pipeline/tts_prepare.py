@@ -157,7 +157,7 @@ class TTSPrepareMixin:
         from pathlib import Path
         from videotranslator.core.cancel import CancelledError
         from videotranslator.tts.local_contract import LocalTTSError
-        from videotranslator.tts.qwen_runtime import synthesize_qwen_cached
+        from videotranslator.tts.qwen_runtime import synthesize_qwen_cached, _verify_qwen_cache_trust
 
         request = context["request"]
         if (request.engine not in ("qwen_custom", "qwen_base") or
@@ -183,9 +183,21 @@ class TTSPrepareMixin:
                                     lambda message: self._tts_segment_log(index, message),
                                     cancel_event=self.cancel, audio_settings=self.audio_settings):
                 raise LocalTTSError("OUTPUT_FAILED", "Не удалось подготовить звук Qwen")
-            if self.cancel.is_set():
-                raise CancelledError()
-            os.replace(prepared, destination)
+            # Mastering runs outside the model-store lock. Do not publish a
+            # prepared file after removal, revocation or integrity loss.
+            manager = context["manager"]
+            try:
+                with manager._exclusive_model_operation():
+                    _verify_qwen_cache_trust(request, manager, context["reference_path"],
+                                             context["runtime_root"], context["runtime_pin"],
+                                             Path(folder), self.cancel.is_set)
+                    if self.cancel.is_set():
+                        raise CancelledError()
+                    os.replace(prepared, destination)
+            except LocalTTSError as exc:
+                if exc.code == "CANCELLED":
+                    raise CancelledError() from None
+                raise
         return str(destination), request.engine
 
     def _prepare_tts_segment(self, text: str, voice: str, index: int,
