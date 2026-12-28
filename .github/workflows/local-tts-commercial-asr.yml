@@ -1,0 +1,61 @@
+name: Commercial Qwen artifact ASR
+on:
+  push:
+    branches: [feature/local-tts-engines]
+    paths:
+      - '.github/workflows/local-tts-commercial-asr.yml'
+      - 'tools/review_qwen_asr.py'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qwen-asr:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test artifact identity and transcript reporting
+        run: python3 -m unittest discover -s tests -p test_qwen_asr_review.py
+      - name: Restore exact existing corpus
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 180 --max-filesize 20000000 -H "Authorization: Bearer $GH_TOKEN" -o "$RUNNER_TEMP/corpus.zip" https://api.github.com/repos/zeter1/ZeTer-Video-Translator/actions/artifacts/18021952127/zip
+          echo "b9aebf281e224ce2a08450f39a10141c64773077c99186b58a4045d274950333  $RUNNER_TEMP/corpus.zip" | sha256sum -c -
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: 4979e04f5dcaccb36057e059bbaed8a2f5288315
+          path: whisper-asr-source
+          persist-credentials: false
+      - name: Build exact CPU ASR source without download support
+        run: |
+          test "$(git -C whisper-asr-source rev-parse HEAD)" = 4979e04f5dcaccb36057e059bbaed8a2f5288315
+          grep -q '^MIT License' whisper-asr-source/LICENSE
+          cmake -S whisper-asr-source -B "$RUNNER_TEMP/whisper-build" -DCMAKE_BUILD_TYPE=Release -DWHISPER_CURL=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF -DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DBUILD_SHARED_LIBS=OFF
+          cmake --build "$RUNNER_TEMP/whisper-build" --target whisper-cli -j 4
+          mkdir "$RUNNER_TEMP/asr-provenance"
+          cp whisper-asr-source/LICENSE "$RUNNER_TEMP/asr-provenance/whisper-cpp-LICENSE.txt"
+          sha256sum "$RUNNER_TEMP/whisper-build/bin/whisper-cli" > "$RUNNER_TEMP/asr-provenance/executable-sha256.txt"
+          cmake --version > "$RUNNER_TEMP/asr-provenance/compiler.txt"
+          c++ --version >> "$RUNNER_TEMP/asr-provenance/compiler.txt"
+      - name: Download exact MIT multilingual Whisper Small weights
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 900 --max-filesize 500000000 -o "$RUNNER_TEMP/ggml-small.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/0b364b566045a405be7225ee1e415a073e04da77/ggml-small.bin
+          echo "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b  $RUNNER_TEMP/ggml-small.bin" | sha256sum -c -
+      - name: Recognize existing reference and 42 WAVs locally
+        run: python3 -m tools.review_qwen_asr --archive "$RUNNER_TEMP/corpus.zip" --model "$RUNNER_TEMP/ggml-small.bin" --cli "$RUNNER_TEMP/whisper-build/bin/whisper-cli" --output "$RUNNER_TEMP/asr-results"
+      - name: Preserve raw transcripts and provenance only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: commercial-qwen-asr-review
+          path: |
+            ${{ runner.temp }}/asr-results/*.json
+            ${{ runner.temp }}/asr-provenance/*.txt
+          if-no-files-found: warn
+          retention-days: 7
