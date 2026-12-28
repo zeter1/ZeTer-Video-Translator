@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import socket
 import subprocess
 import sys
@@ -10,6 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from tools.qwen_fixture_runtime import copy_fixture_runtime, fixture_import_report
 from videotranslator.tts import windows_appcontainer as ac, windows_job
 
 
@@ -59,11 +59,7 @@ class QwenNetworkContainmentTests(unittest.TestCase):
             root = folder / 'zvt-network-fixture'; root.mkdir(parents=True)
             runtime = root / 'python'; runtime.mkdir()
             base = Path(sys.base_prefix)
-            for path in [base / 'python.exe', *base.glob('python*.dll'), *base.glob('vcruntime*.dll')]:
-                shutil.copyfile(path, runtime / path.name)
-            shutil.copytree(base / 'DLLs', runtime / 'DLLs')
-            shutil.copytree(base / 'Lib', runtime / 'Lib',
-                            ignore=shutil.ignore_patterns('site-packages', '__pycache__', 'test', 'tests'))
+            copy_fixture_runtime(base, runtime)
             script = root / 'probe.py'; script.write_text(_PROBE, encoding='utf-8')
             listener.bind(('127.0.0.1', 0)); listener.listen(8)
             external = socket.getaddrinfo('github.com', 443, socket.AF_INET, socket.SOCK_STREAM)[0][4]
@@ -74,7 +70,22 @@ class QwenNetworkContainmentTests(unittest.TestCase):
                 return command + [mode, str(root), endpoints]
             def result(mode):
                 return [json.loads((root / (mode + str(i) + '.json')).read_text(encoding='utf-8')) for i in range(3)]
-            subprocess.run(run_args('control'), cwd=root, env=env, check=True, timeout=120)
+            control = subprocess.run(run_args('control'), cwd=root, env=env, timeout=120,
+                                     capture_output=True, encoding='utf-8', errors='replace')
+            if control.returncode:
+                # The original interpreter is a diagnostic comparison, never a
+                # substitute for the identical staged positive/negative controls.
+                original = subprocess.run([str(base / 'python.exe'), '-I', '-S', '-B',
+                                           '-c', 'import socket, subprocess; print("bootstrap OK")'],
+                                          cwd=root, env=private_runtime_env(base, root, os.environ),
+                                          timeout=30, capture_output=True, encoding='utf-8', errors='replace')
+                system32 = Path(os.environ['SystemRoot']) / 'System32'
+                report = fixture_import_report(base, runtime, system32)
+                report.update(control_exit=f'0x{control.returncode & 0xffffffff:08x}',
+                              original_bootstrap_exit=f'0x{original.returncode & 0xffffffff:08x}',
+                              control_stderr=control.stderr[-4000:], original_stderr=original.stderr[-4000:])
+                print('CPython fixture diagnostic: ' + json.dumps(report, sort_keys=True), flush=True)
+                self.fail('Staged positive control failed: ' + report['control_exit'])
             self.assertEqual(result('control'), [[0, 0]] * 3, 'positive TCP control must work')
             with open(os.devnull, 'rb') as empty:
                 process = windows_job.start_job_process(run_args('isolated'), cwd=root, stdin=empty,
@@ -83,7 +94,13 @@ class QwenNetworkContainmentTests(unittest.TestCase):
                     deadline = time.monotonic() + 120
                     while process.poll() is None and time.monotonic() < deadline:
                         time.sleep(.05)
-                    self.assertEqual(process.poll(), 0, 'isolated root must actually complete')
+                    code = process.poll()
+                    if code not in (0, None):
+                        print(f'Isolated fixture exit 0x{code & 0xffffffff:08x}', flush=True)
+                        if code & 0xffffffff == 0xc0000135:
+                            print('CPython fixture diagnostic: ' + json.dumps(fixture_import_report(
+                                base, runtime, Path(os.environ['SystemRoot']) / 'System32'), sort_keys=True), flush=True)
+                    self.assertEqual(code, 0, 'isolated root must actually complete')
                 finally:
                     process.finish()
                 self.assertTrue(process.tree_stopped)
