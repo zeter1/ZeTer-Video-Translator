@@ -5,6 +5,8 @@ import time
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import queue
 import unittest
 from unittest.mock import Mock, patch
 
@@ -66,6 +68,31 @@ class QwenStartupTests(unittest.TestCase):
                 App(root, _private_qwen_service=self.service)
         self.assertEqual(root.mock_calls, [])
 
+    def test_owned_tk_callbacks_are_removed_on_run_and_cancel(self):
+        import tkinter as tk
+        root = tk.Tcl()
+        app = App.__new__(App)
+        app.root, app._closing, app._safe_after_ids = root, False, set()
+        app._ui_events = queue.SimpleQueue()
+        calls = []
+        self.assertTrue(app._safe_after(0, calls.append, 'ran'))
+        root.update()
+        self.assertEqual(calls, ['ran'])
+        self.assertFalse(app._safe_after_ids)
+        self.assertTrue(app._safe_after(60000, calls.append, 'late'))
+        pending = set(root.tk.splitlist(root.tk.call('after', 'info')))
+        self.assertTrue(pending)
+        self.assertEqual(app._safe_after_ids, pending)
+        worker = threading.Thread(target=lambda: app._safe_after(1, calls.append, 'worker'))
+        worker.start(); worker.join()
+        self.assertEqual(app._ui_events.get_nowait()[0], 1)
+        app._closing = True
+        app._cancel_safe_after_callbacks()
+        self.assertFalse(app._safe_after_ids)
+        self.assertFalse(root.tk.splitlist(root.tk.call('after', 'info')))
+        self.assertEqual(calls, ['ran'])
+        self.assertFalse(app._safe_after(0, calls.append, 'closed'))
+
     @unittest.skipUnless(os.environ.get('VT_RUN_PRIVATE_TK_TEST') == '1', 'opt-in actual Tk display')
     def test_real_tk_widget_startup_and_reopen(self):
         import tkinter as tk
@@ -108,7 +135,10 @@ class QwenStartupTests(unittest.TestCase):
                         self.assertEqual(self.service.status('qwen_custom')['model_files'], 'missing')
                 finally:
                     if app is not None:
+                        pending = set(app._safe_after_ids)
                         app._on_close()
+                        self.assertFalse(app._safe_after_ids)
+                        self.assertFalse(pending.intersection(root.tk.splitlist(root.tk.call('after', 'info'))))
                     else:
                         root.destroy()
         self.assertTrue((self.state / 'private-qwen-settings.json').is_file())
@@ -138,7 +168,8 @@ class QwenStartupTests(unittest.TestCase):
                 self.assertIsNotNone(desktop)
                 wait_until(root, lambda: desktop.painted or desktop.closed, 'WebView2 paint timed out')
                 self.assertTrue(desktop.painted and desktop.active and not desktop.closed,
-                                'Native WebView2 unavailable or fell back to Tk')
+                                'Native WebView2 unavailable or fell back to Tk: ' +
+                                json.dumps(desktop.startup_diagnostics(), sort_keys=True))
                 self.assertTrue(desktop.controller.IsVisible)
 
                 def script(source):
@@ -162,7 +193,12 @@ class QwenStartupTests(unittest.TestCase):
                 self.assertEqual(self.service.status('qwen_custom')['model_files'], 'missing')
             finally:
                 if app is not None:
+                    desktop = app.desktop
+                    if desktop is not None:
+                        print('WebView2 before close: ' + json.dumps(desktop.startup_diagnostics(), sort_keys=True), flush=True)
                     app._on_close()
+                    if desktop is not None:
+                        print('WebView2 after close: ' + json.dumps(desktop.startup_diagnostics(), sort_keys=True), flush=True)
                 else:
                     root.destroy()
 

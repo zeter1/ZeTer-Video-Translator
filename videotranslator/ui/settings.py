@@ -220,6 +220,9 @@ class UISettingsMixin:
     def _finalize_close(self):
         """Close owned resources only after the worker had a chance to observe cancel."""
         self._cancel_scheduled_settings_save()
+        cancel_callbacks = getattr(self, "_cancel_safe_after_callbacks", None)
+        if cancel_callbacks:
+            cancel_callbacks()
         callback_id = getattr(self, "_task_dispatch_after_id", None)
         self._task_dispatch_after_id = None
         if callback_id:

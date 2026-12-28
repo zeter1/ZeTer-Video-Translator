@@ -52,7 +52,13 @@ jobs:
         env:
           VT_RUN_PRIVATE_TK_TEST: "1"
           VT_RUN_PRIVATE_WEBVIEW2_TEST: "1"
-        run: python -m unittest discover -s tests -p test_qwen_startup.py -v
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -m unittest discover -s tests -p test_qwen_startup.py -v -k test_real_tk_widget_startup_and_reopen
+          $tkExit = $LASTEXITCODE
+          python -m unittest discover -s tests -p test_qwen_startup.py -v -k test_real_webview2_model_catalog_and_install_decline
+          $webExit = $LASTEXITCODE
+          if ($tkExit -ne 0 -or $webExit -ne 0) { throw "Native UI gates failed: Tk=$tkExit WebView2=$webExit" }
 
       - name: Install FFmpeg for mixer PR
         if: success() && ((github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'feature/local-tts-engines') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]')))))

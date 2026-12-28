@@ -75,6 +75,13 @@ class Window:
         self.pending = None
         self.rect = None
         self.failure = ""
+        self.startup_failure = ""
+        self.startup_phase = "scheduled"
+        self.startup_hresult = None
+        self.startup_task_status = "none"
+        self.runtime_version = "unknown"
+        self.navigation_rejected = 0
+        self.message_source_rejected = 0
         self.seq = 0
 
     def _begin(self):
@@ -83,30 +90,73 @@ class Window:
             return
         try:
             self.deadline = time.monotonic() + 18
-            if ctypes.windll.ole32.OleInitialize(None) not in (0, 1):
+            self.startup_phase = "ole_initialize"
+            ole_status = ctypes.windll.ole32.OleInitialize(None)
+            if ole_status not in (0, 1):
+                self.startup_hresult = f"0x{ole_status & 0xffffffff:08x}"
                 raise RuntimeError("STA")
             self.sta = True
+            self.startup_phase = "load_runtime"
             self.handle, runtime = load_runtime()
+            try:
+                version = str(runtime.GetAvailableBrowserVersionString(None))
+                if len(version) <= 80 and all(c.isascii() and (c.isalnum() or c in ". -") for c in version):
+                    self.runtime_version = version
+            except Exception as exc:
+                self.runtime_version = "unavailable:" + type(exc).__name__
+            self.startup_phase = "environment_pending"
             profile = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
             self.profile = profile / "ZeTer Video Translator" / "WebView2"
             self.pending = runtime.CreateAsync(None, str(self.profile), None)
             self._tick()
         except Exception as exc:
+            self._capture_hresult(exc)
             self.fallback(type(exc).__name__)
+
+    def _capture_hresult(self, exc):
+        try:
+            self.startup_hresult = f"0x{int(exc.HResult) & 0xffffffff:08x}"
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            pass
+
+    def _capture_task_status(self):
+        if self.pending is not None:
+            try:
+                self.startup_task_status = str(self.pending.Status)
+            except Exception as exc:
+                self.startup_task_status = type(exc).__name__
+
+    def startup_diagnostics(self):
+        self._capture_task_status()
+        # Only bounded structural data: no profile paths, script content, key or payloads.
+        return dict(phase=self.startup_phase, reason=self.startup_failure or self.failure,
+                    hresult=self.startup_hresult, runtime=self.runtime_version,
+                    task_status=self.startup_task_status,
+                    navigation_accepted=self.loaded, navigation_rejected=self.navigation_rejected,
+                    message_source_rejected=self.message_source_rejected,
+                    active=self.active, painted=self.painted, closed=self.closed)
 
     def _complete(self):
         from System import IntPtr
         from System.Drawing import Color
         from Microsoft.Web.WebView2.Core import CoreWebView2WebResourceContext
         task = self.pending
+        self._capture_task_status()
         if task.IsFaulted or task.IsCanceled:
-            raise RuntimeError("WebView2 initialization")
+            if task.IsFaulted:
+                self._capture_hresult(task.Exception.GetBaseException())
+                self.failure = "WebView2 task faulted"
+            else:
+                self.failure = "WebView2 task canceled"
+            raise RuntimeError(self.failure)
         if not hasattr(self, "env"):
             self.env = task.Result
+            self.startup_phase = "controller_pending"
             self.pending = self.env.CreateCoreWebView2ControllerAsync(IntPtr(self.view.winfo_id()))
             return
         self.pending = None
         c = self.controller = task.Result
+        self.startup_phase = "controller_setup"
         c.DefaultBackgroundColor = Color.FromArgb(16, 17, 21)
         c.IsVisible = False
         if hasattr(c, "AllowExternalDrop"):
@@ -129,6 +179,7 @@ class Window:
         w.ProcessFailed += self._failed
         w.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All)
         w.WebResourceRequested += self._resource
+        self.startup_phase = "awaiting_ready"
         w.NavigateToString(document(self.key, self.scripts))
 
     def _size(self, event=None):
@@ -143,6 +194,7 @@ class Window:
         # NavigateToString starts with a data: URI and commits about:blank.
         uri = str(e.Uri)
         if self.loaded or self.closed or not (uri == "about:blank" or uri.startswith("data:text/html;")):
+            self.navigation_rejected += 1
             e.Cancel = True
         else:
             self.loaded = True
@@ -177,6 +229,7 @@ class Window:
 
     def _receive(self, _, e):
         if self.closed or str(e.Source) != "about:blank":
+            self.message_source_rejected += 1
             return
         text = str(e.WebMessageAsJson)
         if len(text) > 16_000_000:
@@ -203,12 +256,14 @@ class Window:
         self.seq = seq
         if command == "ready" and not self.active:
             self.active = True
+            self.startup_phase = "awaiting_paint"
             self.sync()
         elif command == "paint" and self.active:
             self.painted = True
             self.splash.pack_forget()
             self.controller.IsVisible = True
             self.app.notebook.pack_forget()
+            self.startup_phase = "painted"
         elif command == "uiError":
             self.failure = "Interface script"
         elif self.active:
@@ -241,12 +296,15 @@ class Window:
             if not self.closed and not self.app._closing:
                 self.after_id = self.root.after(32, self._tick)
         except Exception as exc:
+            self._capture_hresult(exc)
             LOG.exception("Desktop view failure: %s", type(exc).__name__)
-            self.fallback(type(exc).__name__)
+            self.fallback(self.failure or type(exc).__name__)
 
     def fallback(self, reason):
         if self.closed:
             return
+        self.startup_failure = reason
+        LOG.warning("WebView2 startup: %s", self.startup_diagnostics())
         self.close(reopen=True)
         self.view.destroy()
         self.app.notebook.pack(fill="both", expand=True)
@@ -271,6 +329,7 @@ class Window:
                 self.controller.Close()
             except Exception as exc:
                 LOG.warning("WebView2 close (%s)", type(exc).__name__)
+        self._capture_task_status()
         self.core = self.controller = self.pending = self.env = None
         if self.sta:
             ctypes.windll.ole32.OleUninitialize()

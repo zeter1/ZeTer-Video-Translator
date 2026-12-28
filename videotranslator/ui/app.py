@@ -56,6 +56,7 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
         self._suspend_save = True
         self._settings_save_after_id = None
         self._ui_events = queue.SimpleQueue()
+        self._safe_after_ids = set()
         self._ui_pump = self.root.after(25, self._drain_ui_events)
         self._worker_thread = None
         self._task_queue_lock = threading.RLock()
@@ -121,7 +122,15 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
             self._ui_events.put((delay_ms, func, args))
             return True
         try:
-            self.root.after(delay_ms, func, *args)
+            # A destroyed Tk widget removes its Tcl commands, not pending timers.
+            # Keep ownership of timers submitted through this application boundary.
+            def invoke():
+                self._safe_after_ids.discard(callback_id)
+                if not self._closing:
+                    func(*args)
+
+            callback_id = self.root.after(delay_ms, invoke)
+            self._safe_after_ids.add(callback_id)
             return True
         except Exception as exc:
             self._problem(
@@ -137,6 +146,15 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
             )
             return False
 
+
+    def _cancel_safe_after_callbacks(self):
+        for callback_id in tuple(self._safe_after_ids):
+            try:
+                self.root.after_cancel(callback_id)
+            except tk.TclError:
+                pass
+            finally:
+                self._safe_after_ids.discard(callback_id)
 
     def _problem(self, event: str, level: str = "info", message: str = "", **details):
         if event == "local_model_suggested" and not self._closing:
