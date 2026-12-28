@@ -14,10 +14,10 @@ from math import isfinite
 from pathlib import Path
 import re
 import sqlite3
-import time
 from uuid import uuid4
 
 from tools.local_mt_job_lease import JobLease
+from tools.local_mt_durable_clock import DurableDeadline
 
 
 class ReservationDenied(Exception):
@@ -88,6 +88,7 @@ class AttemptLedger:
         self._config = _json(dict(schema=1, job=job, pair=pair, policy_version=policy_version,
                                   max_calls=max_calls, max_online_chars=max_online_chars,
                                   expires_at=expires_at, models=models))
+        self._deadline = DurableDeadline(expires_at, self._config)
         with self._transaction() as db:
             db.execute('CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS segments (id TEXT PRIMARY KEY, identity TEXT NOT NULL)')
@@ -109,6 +110,7 @@ class AttemptLedger:
                     raise ValueError('Unbound persisted data')
                 db.execute('INSERT INTO config VALUES (1, ?)', (self._config,))
             self._verify(db)
+            self._deadline.initialize(db, new=row is None)
 
     @contextmanager
     def _transaction(self):
@@ -136,9 +138,16 @@ class AttemptLedger:
             c = self._verify(db)
             if (list(pair), max_calls, max_online_chars) != (c['pair'], c['max_calls'], c['max_online_chars']):
                 raise ValueError('Executor scope or budget mismatch')
+            self._deadline.observe(db)
+
+    def checkpoint_clock(self):
+        """Persist clock observations at a job boundary, never under the guard lock."""
+        with self._transaction() as db:
+            self._verify(db)
+            return self._deadline.observe(db)
 
     def expired(self):
-        return time.time() >= json.loads(self._config)['expires_at']
+        return self._deadline.expired()
 
     @staticmethod
     def _identity(s):
@@ -177,30 +186,40 @@ class AttemptLedger:
         if not _string(provider) or not _string(session) or not _count(generation):
             raise ValueError('Invalid attempt identity')
         identity = self._identity(s)
+        denial = None
         with self._transaction() as db:
             c = self._verify(db)
-            self._check_bound(db, s.id, identity)
-            if db.execute('SELECT 1 FROM result_checkpoints WHERE segment=?', (s.id,)).fetchone():
-                raise ReservationDenied('RESULT_CHECKPOINT')
-            model = c['models'].get(provider)
-            if model is None or model[0] != kind:
-                raise ReservationDenied('UNPINNED_MODEL')
-            if time.time() >= c['expires_at']:
-                raise ReservationDenied('DEADLINE')
-            if db.execute('SELECT 1 FROM attempts WHERE segment=? AND provider=?', (s.id, provider)).fetchone():
-                raise ReservationDenied('DUPLICATE_ATTEMPT')
-            calls, chars = self._counts(db)
-            charge = len(s.source) if kind == 'online' else 0
-            if calls >= c['max_calls']:
-                raise ReservationDenied('CALL_BUDGET')
-            if chars + charge > c['max_online_chars']:
-                raise ReservationDenied('ONLINE_CHAR_BUDGET')
-            attempt = uuid4().hex
-            db.execute('INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                       (s.id, provider, attempt, session, generation, charge, calls + 1, chars + charge))
-            receipt = Receipt(attempt, c['job'], tuple(c['pair']), c['policy_version'], session,
-                              generation, s.id, s.start_ms, s.end_ms, _hash(s.source), provider,
-                              kind, model[1], model[2], calls + 1, chars + charge)
+            clock_status = self._deadline.observe(db)
+            if clock_status:
+                denial = ReservationDenied(clock_status)
+            else:
+                try:
+                    self._check_bound(db, s.id, identity)
+                    if db.execute('SELECT 1 FROM result_checkpoints WHERE segment=?', (s.id,)).fetchone():
+                        raise ReservationDenied('RESULT_CHECKPOINT')
+                    model = c['models'].get(provider)
+                    if model is None or model[0] != kind:
+                        raise ReservationDenied('UNPINNED_MODEL')
+                    if db.execute('SELECT 1 FROM attempts WHERE segment=? AND provider=?', (s.id, provider)).fetchone():
+                        raise ReservationDenied('DUPLICATE_ATTEMPT')
+                    calls, chars = self._counts(db)
+                    charge = len(s.source) if kind == 'online' else 0
+                    if calls >= c['max_calls']:
+                        raise ReservationDenied('CALL_BUDGET')
+                    if chars + charge > c['max_online_chars']:
+                        raise ReservationDenied('ONLINE_CHAR_BUDGET')
+                    attempt = uuid4().hex
+                    db.execute('INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                               (s.id, provider, attempt, session, generation, charge, calls + 1, chars + charge))
+                    receipt = Receipt(attempt, c['job'], tuple(c['pair']), c['policy_version'], session,
+                                      generation, s.id, s.start_ms, s.end_ms, _hash(s.source), provider,
+                                      kind, model[1], model[2], calls + 1, chars + charge)
+                except ReservationDenied as exc:
+                    # All reservation denials precede INSERT. Preserve the clock
+                    # observation even when a reservation is not granted.
+                    denial = exc
+        if denial is not None:
+            raise denial
         return receipt  # returned only after commit, before any adapter call
 
     def read_receipt(self, attempt_id):

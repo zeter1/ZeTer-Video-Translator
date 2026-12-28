@@ -248,7 +248,11 @@ class AutoExecutor:
         try:
             return self._run(rows)
         finally:
-            self._run_lock.release()
+            try:
+                if self._attempt_ledger is not None:
+                    self._attempt_ledger.checkpoint_clock()
+            finally:
+                self._run_lock.release()
 
     def _run(self, rows):
         if not isinstance(rows, (tuple, list)):

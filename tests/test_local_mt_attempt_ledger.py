@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from tools.local_mt_attempt_ledger import AttemptLedger, ReservationDenied
 
@@ -82,6 +83,40 @@ class AttemptLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(ReservationDenied, 'DEADLINE'):
             other.reserve(self.s, 'local', 'local', 0, 's')
         self.assertEqual(other.counts(), (0, 0))
+
+    def test_clock_rollback_reopen_is_sticky_and_cannot_charge(self):
+        path = Path(self.tmp.name) / 'rollback.sqlite'
+        with patch('tools.local_mt_durable_clock.time.time', return_value=100) as wall:
+            first = open_ledger(path, expires_at=120)
+            first.bind(self.s)
+            wall.return_value = 110
+            first.reserve(self.s, 'local', 'local', 0, 'old')
+            row = replace(self.s, id='other')
+            first.bind(row)
+            wall.return_value = 109
+            second = open_ledger(path, expires_at=120)
+            self.assertTrue(second.expired())
+            with self.assertRaisesRegex(ReservationDenied, 'CLOCK_ROLLBACK'):
+                second.reserve(row, 'local', 'local', 0, 'new')
+            wall.return_value = 111
+            third = open_ledger(path, expires_at=120)
+            self.assertTrue(third.expired())
+            self.assertEqual(third.counts(), (1, 0))
+
+    def test_poll_clock_expiry_commits_at_checkpoint_boundary(self):
+        path = Path(self.tmp.name) / 'poll-expiry.sqlite'
+        with patch('tools.local_mt_durable_clock.time.time', return_value=100) as wall:
+            ledger = open_ledger(path, expires_at=120)
+            ledger.bind(self.s)
+            wall.return_value = 120
+            self.assertTrue(ledger.expired())
+            wall.return_value = 105
+            self.assertEqual(ledger.checkpoint_clock(), 'DEADLINE')
+            restored = open_ledger(path, expires_at=120)
+            self.assertTrue(restored.expired())
+            with self.assertRaisesRegex(ReservationDenied, 'DEADLINE'):
+                restored.reserve(self.s, 'local', 'local', 0, 'new')
+            self.assertEqual(restored.counts(), (0, 0))
 
     def test_abrupt_exit_after_reservation_does_not_refund(self):
         root = str(Path(__file__).resolve().parents[1])
