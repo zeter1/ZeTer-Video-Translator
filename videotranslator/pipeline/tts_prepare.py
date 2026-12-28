@@ -158,6 +158,7 @@ class TTSPrepareMixin:
         from videotranslator.core.cancel import CancelledError
         from videotranslator.tts.local_contract import LocalTTSError
         from videotranslator.tts.qwen_runtime import synthesize_qwen_cached, _verify_qwen_cache_trust
+        from videotranslator.tts.reference_rights import _check_reference_grant
 
         request = context["request"]
         if (request.engine not in ("qwen_custom", "qwen_base") or
@@ -191,6 +192,7 @@ class TTSPrepareMixin:
                     _verify_qwen_cache_trust(request, manager, context["reference_path"],
                                              context["runtime_root"], context["runtime_pin"],
                                              Path(folder), self.cancel.is_set)
+                    _check_reference_grant(context.get("reference_grant"), manager, request)
                     if self.cancel.is_set():
                         raise CancelledError()
                     os.replace(prepared, destination)
@@ -310,6 +312,7 @@ class TTSPrepareMixin:
                 from videotranslator.core.cancel import CancelledError
                 from videotranslator.tts.local_contract import LocalTTSError
                 from videotranslator.tts.qwen_runtime import _verify_qwen_cache_trust
+                from videotranslator.tts.reference_rights import _check_reference_grant
                 context = _qwen_candidate
                 manager = context["manager"]
                 try:
@@ -317,6 +320,7 @@ class TTSPrepareMixin:
                         _verify_qwen_cache_trust(context["request"], manager, context["reference_path"],
                                                  context["runtime_root"], context["runtime_pin"],
                                                  private_scratch, self.cancel.is_set)
+                        _check_reference_grant(context.get("reference_grant"), manager, context["request"])
                         if self.cancel.is_set():
                             raise CancelledError()
                         if current_path == str(private_scratch / "tempo.wav"):

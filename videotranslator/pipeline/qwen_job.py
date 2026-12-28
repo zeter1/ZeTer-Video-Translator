@@ -7,6 +7,7 @@ import tempfile
 
 from videotranslator.core.cancel import CancelledError
 from videotranslator.tts.local_contract import LocalTTSError, LocalTTSRequest
+from videotranslator.tts.reference_rights import ReferenceRightsStore, _ReferenceGrant, _check_reference_grant
 from videotranslator.tts.qwen_runtime import (
     _private_runtime_target, _validate_qwen_request, _verify_qwen_cache_trust,
 )
@@ -28,11 +29,23 @@ class _PrivateQwenJob:
             raise LocalTTSError('RUNTIME_MISSING', 'Не задана исходная ревизия Qwen')
         if self.request.engine == 'qwen_base' and not callable(self.reference_rights_current):
             raise LocalTTSError('REFERENCE_REQUIRED', 'Нет источника актуального подтверждения прав на голос')
+        if type(self.reference_rights_current) is _ReferenceGrant:
+            _check_reference_grant(self.reference_rights_current, self.manager, self.request)
         object.__setattr__(self, 'source_root', Path(self.source_root).absolute())
         if self.reference_path is not None:
             object.__setattr__(self, 'reference_path', Path(self.reference_path).absolute())
 
+    @classmethod
+    def from_reference_grant(cls, manager, request, reference_path, runtime_pin,
+                             source_root, source_revision, *, expected_generation):
+        grant = ReferenceRightsStore(manager).resolve(request, expected_generation)
+        return cls(manager, request, reference_path, runtime_pin, source_root,
+                   source_revision, reference_rights_current=grant)
+
     def _check_rights(self):
+        if type(self.reference_rights_current) is _ReferenceGrant:
+            _check_reference_grant(self.reference_rights_current, self.manager, self.request)
+            return
         if self.request.engine == 'qwen_base' and self.reference_rights_current() is not True:
             raise LocalTTSError('REFERENCE_REQUIRED', 'Подтверждение прав на голос отозвано')
 
@@ -43,21 +56,30 @@ class _PrivateQwenJob:
             request = replace(self.request, text=text)
             _validate_qwen_request(request, self.reference_path)
             segments.append([index, request.fingerprint()])
-        return {'schema': 1, 'source_revision': self.source_revision,
+        identity = {'schema': 1, 'source_revision': self.source_revision,
                 'runtime_archive': self.runtime_pin.archive_sha256,
                 'runtime_tree': self.runtime_pin.tree_sha256,
                 'segments': segments}
+        if type(self.reference_rights_current) is _ReferenceGrant:
+            identity['reference_grant_generation'] = self.reference_rights_current.generation
+        return identity
 
     def segment_context(self, index, text, identity):
         self._check_rights()
         request = replace(self.request, text=text)
         _validate_qwen_request(request, self.reference_path)
+        if (type(self.reference_rights_current) is _ReferenceGrant and
+                identity.get('reference_grant_generation') != self.reference_rights_current.generation):
+            raise LocalTTSError('REFERENCE_REQUIRED', 'Задание использует прежнее согласие на голос')
         if [index, request.fingerprint()] not in identity['segments']:
             raise LocalTTSError('MODEL_INTEGRITY', 'Сегмент Qwen не соответствует заданию')
-        return dict(request=request, manager=self.manager, reference_path=self.reference_path,
+        context = dict(request=request, manager=self.manager, reference_path=self.reference_path,
                     runtime_root=_private_runtime_target(self.manager, self.runtime_pin),
                     runtime_pin=self.runtime_pin, source_root=self.source_root,
                     source_revision=self.source_revision)
+        if type(self.reference_rights_current) is _ReferenceGrant:
+            context["reference_grant"] = self.reference_rights_current
+        return context
 
     @contextmanager
     def authorize(self, cancel):

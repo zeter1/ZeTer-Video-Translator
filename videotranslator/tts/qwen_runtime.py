@@ -7,6 +7,7 @@ import importlib
 from pathlib import Path
 
 from videotranslator.tts.local_contract import LocalTTSError
+from videotranslator.tts.reference_rights import _check_reference_grant
 
 
 def _load_qwen_candidate(root, request, reference=None):
@@ -188,7 +189,7 @@ def _external_qwen_entry():
 
 
 def synthesize_qwen_external(request, manager, reference_path, output, *, runtime_root,
-                             runtime_pin, source_root, timeout, cancelled=lambda: False):
+                             runtime_pin, source_root, timeout, cancelled=lambda: False, reference_grant=None):
     """Internal candidate route only. Pin/source must come from trusted development code.
 
     No public runtime approved; not a UI API. Hold model manager lock until child exits.
@@ -206,6 +207,7 @@ def synthesize_qwen_external(request, manager, reference_path, output, *, runtim
         raise LocalTTSError('MODEL_INTEGRITY', 'Модель не соответствует доверенному каталогу')
     runtime_root = Path(runtime_root).absolute()
     with manager._exclusive_model_operation():
+        _check_reference_grant(reference_grant, manager, request)
         if cancelled():
             raise LocalTTSError('CANCELLED', 'Озвучивание отменено')
         try:
@@ -341,7 +343,7 @@ def _resolve_private_qwen_context(manager, request, reference_path, *, runtime_p
 
 def synthesize_qwen_cached(cache, output, *, request, manager, reference_path,
                            runtime_root, runtime_pin, source_root, source_revision,
-                           timeout, cancelled=lambda: False):
+                           timeout, cancelled=lambda: False, reference_grant=None):
     """Private raw PCM cache; return True on verified recovery, False on synthesis.
 
     Source revision and runtime pin are trusted development inputs, not public settings.
@@ -363,6 +365,9 @@ def synthesize_qwen_cached(cache, output, *, request, manager, reference_path,
         raise LocalTTSError('RUNTIME_MISSING', 'Не задана доверенная идентичность runtime Qwen')
     identity = {'schema': 1, 'request': request.fingerprint(), 'runtime_tree': runtime_pin.tree_sha256,
                 'runtime_archive': runtime_pin.archive_sha256, 'source_revision': source_revision}
+    _check_reference_grant(reference_grant, manager, request)
+    if reference_grant is not None:
+        identity['reference_grant_generation'] = reference_grant.generation
     key = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     output = Path(output)
     guard = lambda: _cancel(cancelled)
@@ -399,6 +404,7 @@ def synthesize_qwen_cached(cache, output, *, request, manager, reference_path,
             with manager._exclusive_model_operation():
                 _verify_qwen_cache_trust(request, manager, reference_path, runtime_root,
                                          runtime_pin, scratch, cancelled)
+                _check_reference_grant(reference_grant, manager, request)
                 guard()
                 os.replace(raw, output)
             return True
@@ -406,13 +412,15 @@ def synthesize_qwen_cached(cache, output, *, request, manager, reference_path,
         guard()
         synthesize_qwen_external(request, manager, reference_path, raw, runtime_root=runtime_root,
                                  runtime_pin=runtime_pin, source_root=source_root,
-                                 timeout=timeout, cancelled=cancelled)
+                                 timeout=timeout, cancelled=cancelled,
+                                 **({"reference_grant": reference_grant} if reference_grant is not None else {}))
         _validate_wav(raw, request.sample_rate, guard)
         # Synthesis has released its store lock. A removal/revocation may have
         # occurred meanwhile; revalidate before publishing new audio as well.
         with manager._exclusive_model_operation():
             _verify_qwen_cache_trust(request, manager, reference_path, runtime_root,
                                      runtime_pin, scratch, cancelled)
+            _check_reference_grant(reference_grant, manager, request)
             guard()
             cache.store(key, str(raw), {'provider': request.engine, 'qwen_identity': identity,
                                         'audio_sha256': digest(raw)}, suffix='.wav')

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 import queue
 import tempfile
@@ -25,6 +26,38 @@ _playing = threading.Lock()
 
 
 def render_sample(directory, text, engine, voice, settings, speed, stop, *, _qwen_candidate=None):
+    """Publish a persisted-reference preview only while its current grant is valid."""
+    grant = _qwen_candidate.get("reference_grant") if _qwen_candidate is not None else None
+    if grant is None:
+        return _render_sample(directory, text, engine, voice, settings, speed, stop,
+                              _qwen_candidate=_qwen_candidate)
+    from videotranslator.tts.local_contract import LocalTTSError
+    from videotranslator.tts.reference_rights import _check_reference_grant
+    from videotranslator.tts.qwen_runtime import _verify_qwen_cache_trust
+    context = _qwen_candidate
+    manager, request = context["manager"], context["request"]
+    try:
+        _check_reference_grant(grant, manager, request)
+        with tempfile.TemporaryDirectory(prefix=".qwen-preview-", dir=directory) as folder:
+            candidate = _render_sample(folder, text, engine, voice, settings, speed, stop,
+                                       _qwen_candidate=context)
+            with manager._exclusive_model_operation():
+                _verify_qwen_cache_trust(request, manager, context["reference_path"],
+                                         context["runtime_root"], context["runtime_pin"],
+                                         Path(folder), stop.is_set)
+                _check_reference_grant(grant, manager, request)
+                if stop.is_set():
+                    raise CancelledError()
+                output = Path(directory) / "sample.wav"
+                os.replace(candidate, output)
+                return str(output)
+    except LocalTTSError as exc:
+        if exc.code == "CANCELLED":
+            raise CancelledError() from None
+        raise
+
+
+def _render_sample(directory, text, engine, voice, settings, speed, stop, *, _qwen_candidate=None):
     """No fallback or model download. Private Qwen context is trusted test code only.
 
     Never derive the context from settings, GUI messages or user-supplied runtime pins.
@@ -80,7 +113,9 @@ def render_sample(directory, text, engine, voice, settings, speed, stop, *, _qwe
                                      runtime_root=_qwen_candidate["runtime_root"],
                                      runtime_pin=_qwen_candidate["runtime_pin"],
                                      source_root=_qwen_candidate["source_root"],
-                                     timeout=600, cancelled=stop.is_set)
+                                     timeout=600, cancelled=stop.is_set,
+                                     **({"reference_grant": _qwen_candidate["reference_grant"]}
+                                        if _qwen_candidate.get("reference_grant") is not None else {}))
         except LocalTTSError as exc:
             if exc.code == "CANCELLED":
                 raise CancelledError() from None
