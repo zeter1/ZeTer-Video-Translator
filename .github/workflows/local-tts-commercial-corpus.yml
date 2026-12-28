@@ -1,0 +1,73 @@
+name: Commercial Qwen fixed Russian corpus
+on:
+  push:
+    branches: [feature/local-tts-engines]
+    paths:
+      - '.github/workflows/local-tts-commercial-corpus.yml'
+      - 'tools/probe_qwen_corpus.py'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qwen-fixed-corpus:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13.17'
+          architecture: x64
+      - name: Compile private smoke and restore exact reviewed evidence
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -m py_compile tools/smoke_commercial_qwen.py tools/probe_qwen_corpus.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/smoke_commercial_qwen.py restore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m tools.probe_qwen_corpus restore-reference
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install exact candidate CPU lock in disposable venv
+        shell: pwsh
+        run: python tools/smoke_commercial_qwen.py prepare
+      - name: Download and independently verify CustomVoice files
+        shell: pwsh
+        run: python tools/smoke_commercial_qwen.py model qwen_custom
+      - name: Real fixed corpus for five CustomVoice voices
+        shell: pwsh
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: |
+          & "$env:RUNNER_TEMP/zvt-qwen-smoke/venv/Scripts/python.exe" -m tools.probe_qwen_corpus qwen_custom
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Download and independently verify Base files
+        shell: pwsh
+        run: python tools/smoke_commercial_qwen.py model qwen_base
+      - name: Real fixed corpus for Base with previous synthetic reference
+        shell: pwsh
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: |
+          & "$env:RUNNER_TEMP/zvt-qwen-smoke/venv/Scripts/python.exe" -m tools.probe_qwen_corpus qwen_base
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve corpus metrics and synthetic WAVs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: commercial-qwen-fixed-corpus
+          path: |
+            ${{ runner.temp }}/zvt-qwen-smoke/evidence/*.json
+            ${{ runner.temp }}/zvt-qwen-smoke/evidence/*.wav
+            ${{ runner.temp }}/zvt-qwen-smoke/evidence/smoke-lock.txt
+          if-no-files-found: warn
+          retention-days: 7
