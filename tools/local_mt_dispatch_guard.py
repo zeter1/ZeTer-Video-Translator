@@ -79,6 +79,13 @@ class DispatchGuard:
             if self._active.get(ticket.stamp.segment) is ticket:
                 self._active.pop(ticket.stamp.segment)
 
+    def is_active(self, ticket):
+        """Check a live ticket, not a permission to start another request."""
+        with self._lock:
+            return (not self._cancelled and self._active.get(ticket.stamp.segment) is ticket
+                    and (ticket.provider is None or (ticket.stamp.generation == self._generation
+                                                     and ticket.provider in self._allowed)))
+
     def prepare(self, segment):
         if not isinstance(segment, str) or not segment.strip():
             raise ValueError('Invalid segment ID')
@@ -134,7 +141,7 @@ class DispatchGuard:
         with self._lock:
             if status == 'ACCEPTED':
                 draft = self._drafts.get(segment)
-                if (draft is None or draft is not expected or draft.status != 'DRAFT'
+                if (self._cancelled or draft is None or draft is not expected or draft.status != 'DRAFT'
                         or draft.text != text or (draft.provider is not None
                                                   and draft.generation != self._generation)):
                     raise ValueError('Draft changed or no longer eligible for acceptance')

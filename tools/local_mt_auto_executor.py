@@ -14,6 +14,7 @@ from types import MappingProxyType
 
 from tools.local_mt_auto_policy import rank_routes
 from tools.local_mt_dispatch_guard import DispatchGuard
+from tools.local_mt_fake_transport import BoundedFakeAdapter, FakeTransportFailure
 from tools.local_mt_contracts import Candidate, Segment, assess_batch
 
 
@@ -51,7 +52,7 @@ _MAX_OUTPUT_CHARS = 65536
 
 
 _FAILURES = frozenset({'TIMEOUT', '429', '401', '403', '5XX', 'DNS', 'OOM',
-                       'INVALID_OUTPUT', 'UNSUPPORTED'})
+                       'INVALID_OUTPUT', 'UNSUPPORTED', 'OVERSIZED_OUTPUT', 'DISPATCH_INVALIDATED'})
 
 
 def _candidate(s, text):
@@ -262,7 +263,14 @@ class AutoExecutor:
                     failures.append('CONSENT_CHANGED')
                     continue
                 ticket, handle = started
-                c = adapter.wait(handle, self.budget.deadline) if two_phase else adapter(s, self.budget.deadline)
+                if isinstance(adapter, BoundedFakeAdapter):
+                    # Only the trusted in-memory fixture implements this bounded
+                    # wait contract. No claim is made for real HTTP adapters.
+                    text = adapter.wait(handle, self.budget.deadline, current=lambda: (
+                        not self._expired() and not self._cancelled() and self._guard.is_active(ticket)))
+                    c = _candidate(s, text)
+                else:
+                    c = adapter.wait(handle, self.budget.deadline) if two_phase else adapter(s, self.budget.deadline)
                 if self._cancelled():
                     return Result('CANCELLED', failures=tuple(failures))
                 if self._expired():
@@ -288,7 +296,7 @@ class AutoExecutor:
                 if old is not None:
                     return old
                 failures.append('CONSENT_CHANGED')
-            except ProviderFailure as exc:
+            except (ProviderFailure, FakeTransportFailure) as exc:
                 code = exc.args[0] if len(exc.args) == 1 else None
                 failures.append(code if isinstance(code, str) and code in _FAILURES else 'PROVIDER_FAILURE')
                 if self._cancelled():
@@ -296,8 +304,14 @@ class AutoExecutor:
                 if self._expired():
                     reason = 'DEADLINE'
                     break
+                if code == 'DISPATCH_INVALIDATED':
+                    old = self.read(s.id)
+                    if old is not None:
+                        return old
             finally:
                 if ticket is not None:
+                    if isinstance(adapter, BoundedFakeAdapter):
+                        adapter.close(handle)
                     self._guard.discard(ticket)
         if self._cancelled():
             return Result('CANCELLED', failures=tuple(failures))

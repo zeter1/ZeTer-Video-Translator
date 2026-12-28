@@ -5,6 +5,7 @@ from dataclasses import replace
 from tools.local_mt_auto_executor import AutoExecutor, Budget, Snapshot
 from tools.local_mt_auto_policy import InventoryEntry, RoutePolicy
 from tools.local_mt_contracts import Candidate, Segment
+from tools.local_mt_fake_transport import BoundedFakeAdapter
 
 PAIR = ('en', 'ru')
 
@@ -151,3 +152,90 @@ class IntegratedDispatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.executor.manual_edit(replace(self.s, source='different X', manual_text='manual X'))
         self.assertEqual(finish().provider, 'online')
+
+    def start_bounded(self, *, max_bytes=64):
+        adapter = BoundedFakeAdapter(max_bytes=max_bytes, timeout_s=5)
+        self.executor.providers['online'] = adapter
+        self.executor.set_allowed(frozenset({'online'}))
+        results, errors = [], []
+        def work():
+            try:
+                results.extend(self.executor.run((self.s,)))
+            except BaseException as exc:
+                errors.append(exc)
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        self.assertTrue(adapter.started.wait(2))
+        handle = adapter.active
+        self.assertIsNotNone(handle)
+        self.addCleanup(adapter.close, handle)
+        def finish():
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            if errors:
+                raise errors[0]
+            self.assertIsNone(adapter.active)
+            self.assertFalse(handle.feed(b'late'))
+            return results[0]
+        return handle, finish
+
+    def test_bounded_success_uses_original_source_and_budget(self):
+        handle, finish = self.start_bounded()
+        self.assertTrue(handle.feed(b'online X'))
+        self.assertTrue(handle.finish())
+        result = finish()
+        self.assertEqual((result.status, result.provider), ('STRUCTURAL_PASS', 'online'))
+        self.assertEqual((result.candidate.id, result.candidate.source,
+                          result.candidate.start_ms, result.candidate.end_ms),
+                         (self.s.id, self.s.source, self.s.start_ms, self.s.end_ms))
+        self.assertEqual((self.executor.calls, self.executor.online_chars), (1, len(self.s.source)))
+
+    def test_bounded_timeout_falls_back_with_frozen_job_clock(self):
+        adapter = BoundedFakeAdapter(timeout_s=0.03)
+        self.executor.providers['online'] = adapter
+        self.executor.set_allowed(frozenset({'online'}))
+        result = self.executor.run((self.s,))[0]
+        self.assertEqual(result.provider, 'local')
+        self.assertIn('TIMEOUT', result.failures)
+        self.assertEqual((self.executor.calls, self.executor.online_chars), (2, len(self.s.source)))
+        self.assertIsNone(adapter.active)
+
+    def test_bounded_overflow_falls_back_without_accepting_partial(self):
+        handle, finish = self.start_bounded(max_bytes=8)
+        self.assertTrue(handle.feed(b'X'))
+        self.assertFalse(handle.feed(b'12345678'))
+        result = finish()
+        self.assertEqual(result.provider, 'local')
+        self.assertIn('OVERSIZED_OUTPUT', result.failures)
+
+    def test_bounded_cancel_stops_wait_without_response(self):
+        handle, finish = self.start_bounded()
+        self.executor.cancel()
+        self.assertEqual(finish().status, 'CANCELLED')
+        self.assertIsNone(self.executor.read('s'))
+        self.assertEqual(self.adapters['local'].calls, [])
+
+    def test_bounded_revoke_regrant_falls_back_without_response(self):
+        handle, finish = self.start_bounded()
+        self.executor.set_allowed(frozenset())
+        self.executor.set_allowed(frozenset({'online'}))
+        result = finish()
+        self.assertEqual(result.provider, 'local')
+        self.assertIn('DISPATCH_INVALIDATED', result.failures)
+
+    def test_bounded_manual_edit_interrupts_wait_without_fallback(self):
+        handle, finish = self.start_bounded()
+        self.executor.manual_edit(replace(self.s, manual_text='manual X'))
+        result = finish()
+        self.assertEqual((result.status, result.candidate.text), ('MANUAL', 'manual X'))
+        self.assertEqual(self.adapters['local'].calls, [])
+
+    def test_bounded_job_deadline_interrupts_wait(self):
+        now = [0]
+        self.executor.clock = lambda: now[0]
+        handle, finish = self.start_bounded()
+        now[0] = 10
+        result = finish()
+        self.assertEqual(result.status, 'BLOCKED')
+        self.assertIn('DEADLINE', result.failures)
+        self.assertEqual(self.adapters['local'].calls, [])
