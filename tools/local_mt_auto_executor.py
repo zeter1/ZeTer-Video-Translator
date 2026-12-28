@@ -1,15 +1,19 @@
 """Experimental sequential executor for injected providers; no network or disk I/O.
 
-One instance belongs to one job/pair. Callers must serialize access and supply
-trusted snapshots. Deadline is cooperative, not a way to interrupt native I/O.
-Production dispatch needs atomic consent, cancellation and durable recovery.
+One instance belongs to one job/pair; one run at a time. Explicit consent
+uses the dispatch guard as authority and requires trusted two-phase fake adapters.
+Legacy synchronous fake adapters remain for regression only; they do not prove
+atomic send. Deadline and adapter wait are cooperative, not native I/O bounds.
 """
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from math import isfinite
+from hashlib import sha256
+from threading import Lock
 from types import MappingProxyType
 
 from tools.local_mt_auto_policy import rank_routes
+from tools.local_mt_dispatch_guard import DispatchGuard
 from tools.local_mt_contracts import Candidate, Segment, assess_batch
 
 
@@ -63,13 +67,14 @@ def _allowed(snapshot, provider):
 
 
 class AutoExecutor:
-    def __init__(self, pair, snapshot, providers, budget, clock, cancelled):
+    def __init__(self, pair, snapshot, providers, budget, clock, cancelled, *, explicit_consent=False):
         self.pair, self.snapshot = pair, snapshot
         self.providers = dict(providers)
         self.budget, self.clock, self.cancelled = budget, clock, cancelled
         self.calls = self.online_chars = 0
-        self._results = {}
-        self._running = False
+        self._guard = DispatchGuard()
+        self._explicit_consent = explicit_consent
+        self._run_lock = Lock()
         self._consent_signature = None
 
     def _routes(self):
@@ -81,26 +86,78 @@ class AutoExecutor:
             raise ValueError('Expected ordered inventory and rank mapping')
         snap = Snapshot(tuple(supplied.inventory), supplied.policy,
                         MappingProxyType(dict(supplied.ranks)), supplied.consent_epoch)
-        routes = rank_routes(snap.inventory, self.pair, snap.policy, snap.ranks)
-        signature = (snap.consent_epoch, snap.policy.allow_online, snap.policy.allowed_online)
-        previous = self._consent_signature
-        if previous is not None and signature[0] < previous[0]:
-            raise ValueError('Consent epoch rolled back')
-        if previous is not None and signature != previous:
-            # Never revive automatic online results after an observed consent change.
-            for key, (identity, old) in self._results.items():
-                if old.kind == 'online' and old.status != 'UNRESOLVED':
-                    self._results[key] = (identity, replace(old, status='UNRESOLVED',
-                        failures=old.failures + ('CACHED_ONLINE_POLICY_CHANGED',)))
-        self._consent_signature = signature
-        return snap, routes
+        # Validate supplied inventory/policy even when its consent fields are ignored.
+        rank_routes(snap.inventory, self.pair, snap.policy, snap.ranks)
+        if not self._explicit_consent:
+            signature = (snap.consent_epoch, snap.policy.allow_online, snap.policy.allowed_online)
+            previous = self._consent_signature
+            if previous is not None and signature[0] < previous[0]:
+                raise ValueError('Consent epoch rolled back')
+            self._guard.set_allowed(snap.policy.allowed_online if snap.policy.allow_online else frozenset(),
+                                    advance=previous is not None and signature != previous)
+            self._consent_signature = signature
+        epoch, allowed = self._guard.consent()
+        snap = replace(snap, consent_epoch=epoch, policy=replace(snap.policy,
+                       allow_online=bool(allowed), allowed_online=allowed))
+        return snap, rank_routes(snap.inventory, self.pair, snap.policy, snap.ranks)
+
+    def set_allowed(self, providers):
+        if not self._explicit_consent:
+            raise RuntimeError('Explicit consent authority required')
+        return self._guard.set_allowed(providers)
+
+    def cancel(self):
+        self._guard.cancel()
+
+    def _cancelled(self):
+        return self.cancelled() or self._guard.is_cancelled()
+
+    def read(self, segment):
+        return self._result(self._guard.read(segment))
+
+    @staticmethod
+    def _result(draft):
+        if draft is None:
+            return None
+        result = draft.payload
+        if draft.status == 'UNRESOLVED':
+            return replace(result, status='UNRESOLVED',
+                           failures=result.failures + ('CACHED_ONLINE_POLICY_CHANGED',))
+        if draft.status == 'ACCEPTED':
+            return replace(result, status='ACCEPTED')
+        return result
+
+    def manual_edit(self, s):
+        if not isinstance(s, Segment) or s.manual_text is None:
+            raise ValueError('Expected manual segment')
+        c = _candidate(s, s.manual_text)
+        findings = assess_batch((s,), (c,))
+        if any(f.code == 'INVALID_SOURCE' for f in findings):
+            raise ValueError('Invalid source')
+        self._guard.bind(s.id, _identity(s))
+        result = Result('UNRESOLVED' if findings else 'MANUAL', 'manual', c,
+                        tuple(f.code for f in findings))
+        self._guard.protect(s.id, c.text, 'MANUAL', payload=result)
+        return result
+
+    def accept(self, segment, expected):
+        draft = self._guard.read(segment)
+        if draft is None or draft.payload is not expected or expected.status != 'STRUCTURAL_PASS':
+            raise ValueError('Draft changed or cannot be accepted')
+        self._guard.protect(segment, draft.text, 'ACCEPTED', expected=draft)
 
     def _expired(self):
         return self.clock() >= self.budget.deadline
 
     def run(self, rows):
-        if self._running:
+        if not self._run_lock.acquire(blocking=False):
             raise RuntimeError('Executor is already running')
+        try:
+            return self._run(rows)
+        finally:
+            self._run_lock.release()
+
+    def _run(self, rows):
         if not isinstance(rows, (tuple, list)):
             raise ValueError('Expected ordered segment batch')
         rows = tuple(rows)
@@ -109,48 +166,35 @@ class AutoExecutor:
         if any(f.code == 'INVALID_SOURCE' for f in assess_batch(rows, tuple(_candidate(s, s.source) for s in rows))):
             raise ValueError('Invalid source or duplicate ID')
         for s in rows:
-            if s.id in self._results and self._results[s.id][0] != _identity(s):
-                raise ValueError('Source identity changed')
+            self._guard.bind(s.id, _identity(s))
         if (any(type(n) is not int or n < 0 for n in (self.budget.max_calls, self.budget.max_online_chars))
                 or not isfinite(self.budget.deadline)):
             raise ValueError('Invalid budget')
-        self._running = True
-        try:
-            results = tuple(self._one(s) for s in rows)
-            # Later segments may observe revocation affecting earlier results.
-            return tuple(self._results[s.id][1] if r.kind == 'online' else r
-                         for s, r in zip(rows, results))
-        finally:
-            self._running = False
-
-    def _save(self, s, result):
-        self._results[s.id] = (_identity(s), result)
-        return result
+        results = tuple(self._one(s) for s in rows)
+        # Read current authoritative drafts rather than stale automatic returns.
+        return tuple(r if r.status == 'CANCELLED' else (self._result(draft) or r)
+                     for draft, r in zip(self._guard.read_many(tuple(s.id for s in rows)), results))
 
     def _one(self, s):
-        if self.cancelled():
+        if self._cancelled():
             return Result('CANCELLED')
         if s.manual_text is not None:
-            c = _candidate(s, s.manual_text)
-            findings = assess_batch((s,), (c,))
-            return self._save(s, Result('UNRESOLVED' if findings else 'MANUAL', 'manual', c,
-                                        tuple(f.code for f in findings)))
-        if s.id in self._results:
-            old = self._results[s.id][1]
+            return self.manual_edit(s)
+        old = self.read(s.id)
+        if old is not None:
             if old.kind == 'online':
-                snap, _ = self._routes()
-                old = self._results[s.id][1]
-                if old.status != 'UNRESOLVED' and (not _allowed(snap, old.provider)
-                        or snap.consent_epoch != old.consent_epoch):
-                    return self._save(s, replace(old, status='UNRESOLVED',
-                        failures=old.failures + ('CACHED_ONLINE_POLICY_CHANGED',)))
-            return old
+                self._routes()
+            return self.read(s.id)
         if not s.source.strip():
-            return self._save(s, Result('STRUCTURAL_PASS', 'empty', _candidate(s, '')))
+            result = Result('STRUCTURAL_PASS', 'empty', _candidate(s, ''))
+            started = self._guard.start(self._guard.prepare(s.id), None, lambda: None)
+            if started is not None:
+                self._guard.publish(started[0], '', payload=result)
+            return self.read(s.id) or Result('CANCELLED')
         failures, tried = [], set()
         reason = 'ATTEMPT_LIMIT'
         while len(tried) < 3:
-            if self.cancelled():
+            if self._cancelled():
                 return Result('CANCELLED', failures=tuple(failures))
             if self._expired():
                 reason = 'DEADLINE'
@@ -179,7 +223,7 @@ class AutoExecutor:
                 failures.append('CONSENT_CHANGED')
                 continue
             snap = current
-            if self.cancelled():
+            if self._cancelled():
                 return Result('CANCELLED', failures=tuple(failures))
             if self._expired():
                 reason = 'DEADLINE'
@@ -190,39 +234,71 @@ class AutoExecutor:
             if kind == 'online' and self.online_chars + len(s.source) > self.budget.max_online_chars:
                 failures.append('ONLINE_CHAR_BUDGET')
                 continue
-            self.calls += 1
-            if kind == 'online':
-                self.online_chars += len(s.source)
+            adapter = self.providers[p]
+            two_phase = callable(getattr(adapter, 'initiate', None)) and callable(getattr(adapter, 'wait', None))
+            if self._explicit_consent and not two_phase:
+                failures.append('UNSUPPORTED')
+                continue
+            stamp = self._guard.prepare(s.id)
+            if kind == 'online' and stamp.generation != snap.consent_epoch:
+                failures.append('CONSENT_CHANGED')
+                continue
+            scope = (self.pair, p, kind, s.id, s.start_ms, s.end_ms,
+                     sha256(s.source.encode('utf-8')).hexdigest(),
+                     self.calls + 1, self.online_chars + (len(s.source) if kind == 'online' else 0))
+            def initiate():
+                self.calls += 1
+                if kind == 'online':
+                    self.online_chars += len(s.source)
+                # Legacy callables are fake-only; no atomic send claim for them.
+                return adapter.initiate(s, self.budget.deadline) if two_phase else None
+            ticket = None
             try:
-                c = self.providers[p](s, self.budget.deadline)
-            except ProviderFailure as exc:
-                code = exc.args[0] if len(exc.args) == 1 else None
-                failures.append(code if isinstance(code, str) and code in _FAILURES else 'PROVIDER_FAILURE')
-                if self.cancelled():
+                started = self._guard.start(stamp, p if kind == 'online' else None, initiate, scope=scope)
+                if started is None:
+                    old = self.read(s.id)
+                    if old is not None:
+                        return old
+                    failures.append('CONSENT_CHANGED')
+                    continue
+                ticket, handle = started
+                c = adapter.wait(handle, self.budget.deadline) if two_phase else adapter(s, self.budget.deadline)
+                if self._cancelled():
                     return Result('CANCELLED', failures=tuple(failures))
                 if self._expired():
                     reason = 'DEADLINE'
                     break
-                continue
-            if self.cancelled():
-                return Result('CANCELLED', failures=tuple(failures))
-            if self._expired():
-                reason = 'DEADLINE'
-                break
-            if kind == 'online':
-                current, _ = self._routes()
-                if (not _allowed(current, p) or current.consent_epoch != snap.consent_epoch
-                        or current.policy.allowed_online != snap.policy.allowed_online):
-                    failures.append('CONSENT_CHANGED')
+                if kind == 'online':
+                    current, _ = self._routes()
+                    if (not _allowed(current, p) or current.consent_epoch != snap.consent_epoch
+                            or current.policy.allowed_online != snap.policy.allowed_online):
+                        failures.append('CONSENT_CHANGED')
+                        continue
+                if isinstance(c, Candidate) and isinstance(c.text, str) and len(c.text) > _MAX_OUTPUT_CHARS:
+                    failures.append('OVERSIZED_OUTPUT')
                     continue
-            if isinstance(c, Candidate) and isinstance(c.text, str) and len(c.text) > _MAX_OUTPUT_CHARS:
-                failures.append('OVERSIZED_OUTPUT')
-                continue
-            if assess_batch((s,), (c,)):
-                failures.append('INVALID_OUTPUT')
-                continue
-            return self._save(s, Result('STRUCTURAL_PASS', p, c, tuple(failures), kind,
-                                        snap.consent_epoch if kind == 'online' else None))
-        if self.cancelled():
+                if assess_batch((s,), (c,)):
+                    failures.append('INVALID_OUTPUT')
+                    continue
+                result = Result('STRUCTURAL_PASS', p, c, tuple(failures), kind,
+                                ticket.stamp.generation if kind == 'online' else None)
+                if self._guard.publish(ticket, c.text, payload=result):
+                    return self.read(s.id)
+                old = self.read(s.id)
+                if old is not None:
+                    return old
+                failures.append('CONSENT_CHANGED')
+            except ProviderFailure as exc:
+                code = exc.args[0] if len(exc.args) == 1 else None
+                failures.append(code if isinstance(code, str) and code in _FAILURES else 'PROVIDER_FAILURE')
+                if self._cancelled():
+                    return Result('CANCELLED', failures=tuple(failures))
+                if self._expired():
+                    reason = 'DEADLINE'
+                    break
+            finally:
+                if ticket is not None:
+                    self._guard.discard(ticket)
+        if self._cancelled():
             return Result('CANCELLED', failures=tuple(failures))
         return Result('BLOCKED', failures=tuple(failures) + (reason,))

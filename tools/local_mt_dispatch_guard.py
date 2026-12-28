@@ -21,6 +21,7 @@ class Stamp:
 class Ticket:
     stamp: Stamp
     provider: str | None  # None denotes a local attempt
+    scope: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class Draft:
     provider: str | None
     generation: int
     status: str
+    payload: object = None
 
 
 class DispatchGuard:
@@ -41,16 +43,41 @@ class DispatchGuard:
         self._active = {}
         self._drafts = {}
         self._protected = set()
+        self._identities = {}
+        self._cancelled = False
 
-    def set_allowed(self, providers):
+    def set_allowed(self, providers, *, advance=False):
         if (not isinstance(providers, frozenset)
                 or not all(isinstance(p, str) and p.strip() for p in providers)):
             raise ValueError('Expected immutable provider allowlist')
         with self._lock:
-            if providers != self._allowed:
+            if advance or providers != self._allowed:
                 self._generation += 1
                 self._allowed = providers
             return self._generation
+
+    def consent(self):
+        with self._lock:
+            return self._generation, self._allowed
+
+    def bind(self, segment, identity):
+        with self._lock:
+            if self._identities.setdefault(segment, identity) != identity:
+                raise ValueError('Source identity changed')
+
+    def cancel(self):
+        with self._lock:
+            self._cancelled = True
+            self._active.clear()
+
+    def is_cancelled(self):
+        with self._lock:
+            return self._cancelled
+
+    def discard(self, ticket):
+        with self._lock:
+            if self._active.get(ticket.stamp.segment) is ticket:
+                self._active.pop(ticket.stamp.segment)
 
     def prepare(self, segment):
         if not isinstance(segment, str) or not segment.strip():
@@ -59,7 +86,7 @@ class DispatchGuard:
             return Stamp(self._owner, self._generation, segment,
                          self._revisions.get(segment, 0))
 
-    def start(self, stamp, provider, initiate):
+    def start(self, stamp, provider, initiate, *, scope=()):
         """Linearize fake send against policy changes; return ticket and handle.
 
         Provider None is local. The caller must enforce route eligibility,
@@ -71,19 +98,19 @@ class DispatchGuard:
             raise ValueError('Foreign or invalid stamp')
         with self._lock:
             key = stamp.segment
-            if (key in self._protected or stamp.revision != self._revisions.get(key, 0)
+            if (self._cancelled or key in self._protected or stamp.revision != self._revisions.get(key, 0)
                     or (provider is not None and (stamp.generation != self._generation
                                                   or provider not in self._allowed))):
                 return None
             revision = stamp.revision + 1
             self._revisions[key] = revision
             self._active.pop(key, None)
-            ticket = Ticket(Stamp(self._owner, self._generation, key, revision), provider)
+            ticket = Ticket(Stamp(self._owner, self._generation, key, revision), provider, scope)
             handle = initiate()  # trusted immediate fake transport start; no waiting
             self._active[key] = ticket
             return ticket, handle
 
-    def publish(self, ticket, text):
+    def publish(self, ticket, text, *, payload=None):
         """Store a caller-checked draft, never a semantic acceptance."""
         if not isinstance(ticket, Ticket) or ticket.stamp.owner is not self._owner:
             raise ValueError('Foreign or invalid ticket')
@@ -91,16 +118,16 @@ class DispatchGuard:
             raise ValueError('Invalid draft text')
         with self._lock:
             key = ticket.stamp.segment
-            if self._active.get(key) is not ticket or key in self._protected:
+            if self._cancelled or self._active.get(key) is not ticket or key in self._protected:
                 return False
             self._active.pop(key)
             if ticket.provider is not None and (ticket.stamp.generation != self._generation
                                                 or ticket.provider not in self._allowed):
                 return False
-            self._drafts[key] = Draft(text, ticket.provider, ticket.stamp.generation, 'DRAFT')
+            self._drafts[key] = Draft(text, ticket.provider, ticket.stamp.generation, 'DRAFT', payload)
             return True
 
-    def protect(self, segment, text, status, expected=None):
+    def protect(self, segment, text, status, expected=None, *, payload=None):
         if (not isinstance(segment, str) or not segment.strip() or not isinstance(text, str)
                 or status not in ('MANUAL', 'ACCEPTED')):
             raise ValueError('Invalid protected result')
@@ -113,17 +140,24 @@ class DispatchGuard:
                     raise ValueError('Draft changed or no longer eligible for acceptance')
                 protected = replace(draft, status='ACCEPTED')
             else:
-                protected = Draft(text, None, self._generation, 'MANUAL')
+                protected = Draft(text, None, self._generation, 'MANUAL', payload)
             self._revisions[segment] = self._revisions.get(segment, 0) + 1
             self._active.pop(segment, None)
             self._protected.add(segment)
             # Trusted explicit confirmation, not automatic promotion of a draft.
             self._drafts[segment] = protected
 
+    def _read_locked(self, segment):
+        draft = self._drafts.get(segment)
+        if (draft is not None and draft.status == 'DRAFT' and draft.provider is not None
+                and draft.generation != self._generation):
+            return replace(draft, status='UNRESOLVED')
+        return draft
+
     def read(self, segment):
         with self._lock:
-            draft = self._drafts.get(segment)
-            if (draft is not None and draft.status == 'DRAFT' and draft.provider is not None
-                    and draft.generation != self._generation):
-                return Draft(draft.text, draft.provider, draft.generation, 'UNRESOLVED')
-            return draft
+            return self._read_locked(segment)
+
+    def read_many(self, segments):
+        with self._lock:
+            return tuple(self._read_locked(segment) for segment in segments)
