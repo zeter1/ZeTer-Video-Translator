@@ -8,7 +8,7 @@ Legacy synchronous fake adapters remain for regression only; they do not prove
 atomic send. Deadline and adapter wait are cooperative, not native I/O bounds.
 """
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from hashlib import sha256
 from threading import Lock
@@ -16,12 +16,12 @@ from types import MappingProxyType
 from uuid import uuid4
 
 from tools.local_mt_auto_policy import rank_routes
-from tools.local_mt_attempt_ledger import AttemptLedger, Receipt, ReservationDenied
+from tools.local_mt_attempt_ledger import AttemptLedger, CheckpointResult, Receipt, ReservationDenied
 from tools.local_mt_dispatch_guard import DispatchGuard, Draft
 from tools.local_mt_job_lease import JobLifecycle, job_operation
 from tools.local_mt_fake_transport import BoundedFakeAdapter, FakeTransportFailure
 from tools.local_mt_contracts import Candidate, Segment, assess_batch
-from tools.local_mt_candidate_comparison import blocking_codes
+from tools.local_mt_candidate_comparison import blocking_codes, compare_candidates
 
 
 @dataclass
@@ -292,21 +292,43 @@ class AutoExecutor:
         if (any(type(n) is not int or n < 0 for n in (self.budget.max_calls, self.budget.max_online_chars))
                 or not isfinite(self.budget.deadline)):
             raise ValueError('Invalid budget')
-        results = tuple(self._one(s) for s in rows)
+        results = tuple(self._translate_and_compare(s) for s in rows)
         # Read current authoritative drafts rather than stale automatic returns.
         return tuple(r if r.status == 'CANCELLED' else (self._result(draft) or r)
                      for draft, r in zip(self._guard.read_many(tuple(s.id for s in rows)), results))
 
-    def _one(self, s):
+    def _translate_and_compare(self, s):
+        previous = self._guard.read(s.id)
+        result = self._one(s)
+        # Compare only a newly published, current-session, fact-flagged draft.
+        # No retry of restored or previously unresolved work. No clean-draft
+        # voting, no semantic acceptance, and no new provider authority.
+        if (previous is None and self._attempt_ledger is not None
+                and result.status == 'UNRESOLVED' and result.receipt is not None
+                and result.receipt.session == self._session
+                and any(f.startswith('QUALITY_') for f in result.failures)
+                and max(len(s.source), len(result.candidate.text)) <= 8192
+                and not self._cancelled() and not self._expired()):
+            expected = self._guard.read(s.id)
+            if expected is not None and expected.status == 'DRAFT' and expected.payload is result:
+                self._one(s, comparison=expected)
+        return result
+
+    def _one(self, s, *, comparison=None):
         if self._cancelled():
             return Result('CANCELLED')
         if s.manual_text is not None:
             return self.manual_edit(s)
         old = self.read(s.id)
-        if old is not None:
-            if old.kind == 'online' and (not self._explicit_consent or old.status == 'STRUCTURAL_PASS'):
-                self._routes()
-            return self.read(s.id)
+        baseline = None
+        if comparison is None:
+            if old is not None:
+                if old.kind == 'online' and (not self._explicit_consent or old.status == 'STRUCTURAL_PASS'):
+                    self._routes()
+                return self.read(s.id)
+        else:
+            original = comparison.payload
+            baseline = CheckpointResult('DRAFT', comparison.text, original.receipt, original.failures)
         if (self._attempt_ledger is not None
                 and self._attempt_ledger.has_previous_attempt(s, self._session)):
             # We cannot know whether an earlier external request was sent.
@@ -319,8 +341,13 @@ class AutoExecutor:
                 self._guard.publish(started[0], '', payload=result)
             return self.read(s.id) or Result('CANCELLED')
         failures, tried = [], set()
+        if comparison is not None:
+            tried.update(self._attempt_ledger.attempted_providers(s))
+        # One distinct alternate, even if a technical error occurs. A retry
+        # requires a separately justified policy; never replenish the budget.
+        limit = len(tried) + 1 if comparison is not None else 3
         reason = 'ATTEMPT_LIMIT'
-        while len(tried) < 3:
+        while len(tried) < limit:
             if self._cancelled():
                 return Result('CANCELLED', failures=tuple(failures))
             if self._expired():
@@ -379,7 +406,11 @@ class AutoExecutor:
                 nonlocal receipt
                 # A pending ticket is not send authorization. SQLite may block
                 # here while cancellation and consent changes remain available.
-                receipt = self._attempt_ledger.reserve(s, p, kind, start_ticket.stamp.generation, self._session)
+                if baseline is None:
+                    receipt = self._attempt_ledger.reserve(s, p, kind, start_ticket.stamp.generation, self._session)
+                else:
+                    receipt = self._attempt_ledger.reserve_comparison(
+                        s, p, kind, start_ticket.stamp.generation, self._session, baseline)
                 actual = (receipt.pair, receipt.provider, receipt.kind, receipt.segment,
                           receipt.start_ms, receipt.end_ms, receipt.source_sha256, receipt.session)
                 if actual != start_ticket.scope or receipt.generation != start_ticket.stamp.generation:
@@ -402,9 +433,14 @@ class AutoExecutor:
                 return adapter.initiate(s, self.budget.deadline) if two_phase else None
             ticket = None
             try:
-                started = self._guard.start(stamp, p if kind == 'online' else None, initiate,
-                                            scope=scope, with_ticket=True,
-                                            reserve=reserve if self._attempt_ledger is not None else None)
+                if comparison is None:
+                    started = self._guard.start(stamp, p if kind == 'online' else None, initiate,
+                                                scope=scope, with_ticket=True,
+                                                reserve=reserve if self._attempt_ledger is not None else None)
+                else:
+                    started = self._guard.start_comparison(
+                        stamp, comparison, p if kind == 'online' else None, initiate,
+                        scope=scope, reserve=reserve)
                 if started is None:
                     old = self.read(s.id)
                     if old is not None:
@@ -437,6 +473,25 @@ class AutoExecutor:
                 if assess_batch((s,), (c,)):
                     failures.append('INVALID_OUTPUT')
                     continue
+                if comparison is not None:
+                    if len(c.text) > 8192:
+                        break
+                    outcome = compare_candidates(s, comparison.payload.candidate, c, self.pair)
+                    payload = dict(decision=outcome.decision, semantic_verified=False,
+                                   draft_text=baseline.text, draft_failures=list(baseline.failures),
+                                   alternate_text=c.text, draft_assessment=asdict(outcome.draft),
+                                   alternate_assessment=asdict(outcome.alternate))
+
+                    def persist(segment, identity, draft, authorize):
+                        if segment != s.id or identity != _identity(s) or draft is not comparison:
+                            raise ValueError('Comparison source or draft changed')
+                        def decision():
+                            return authorize(not self.cancelled() and not self._expired())
+                        return self._attempt_ledger.save_comparison(
+                            s, baseline, receipt, payload, authorize=decision)
+
+                    self._guard.publish_comparison(ticket, comparison, persist)
+                    return self.read(s.id) or Result('CANCELLED')
                 quality = blocking_codes(s, c, self.pair) if self._attempt_ledger is not None else ()
                 result = Result('UNRESOLVED' if quality else 'STRUCTURAL_PASS', p, c,
                                 tuple(failures) + quality, kind,

@@ -107,10 +107,16 @@ class AttemptLedger:
                        "status TEXT NOT NULL CHECK(status IN ('DRAFT', 'MANUAL', 'ACCEPTED')), "
                        'text TEXT NOT NULL, attempt_id TEXT REFERENCES attempts(attempt_id), '
                        'failures TEXT NOT NULL, digest TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS candidate_comparisons ('
+                       'segment TEXT PRIMARY KEY REFERENCES segments(id), '
+                       'version INTEGER NOT NULL CHECK(version=1), '
+                       'baseline_attempt TEXT NOT NULL REFERENCES attempts(attempt_id), '
+                       'alternate_attempt TEXT UNIQUE NOT NULL REFERENCES attempts(attempt_id), '
+                       'baseline_digest TEXT NOT NULL, evidence TEXT, digest TEXT NOT NULL)')
             row = db.execute('SELECT value FROM config WHERE id=1').fetchone()
             if row is None:
                 if any(db.execute('SELECT 1 FROM ' + table + ' LIMIT 1').fetchone()
-                       for table in ('segments', 'attempts', 'result_checkpoints')):
+                       for table in ('segments', 'attempts', 'result_checkpoints', 'candidate_comparisons')):
                     raise ValueError('Unbound persisted data')
                 db.execute('INSERT INTO config VALUES (1, ?)', (self._config,))
             self._verify(db)
@@ -187,6 +193,21 @@ class AttemptLedger:
             return self._counts(db)
 
     def reserve(self, s, provider, kind, generation, session):
+        return self._reserve(s, provider, kind, generation, session)
+
+    def reserve_comparison(self, s, provider, kind, generation, session, baseline):
+        # Distinct controlled transition. Ordinary reservation remains closed.
+        if (not isinstance(baseline, CheckpointResult) or baseline.status != 'DRAFT'
+                or not isinstance(baseline.receipt, Receipt) or baseline.receipt.session != session
+                or baseline.receipt.segment != s.id or baseline.receipt.provider == provider
+                or not isinstance(baseline.text, str) or max(len(s.source), len(baseline.text)) > 8192
+                or not isinstance(baseline.failures, tuple)
+                or not any(isinstance(code, str) and code.startswith('QUALITY_') for code in baseline.failures)
+                or (baseline.receipt.kind == 'online' and baseline.receipt.generation != generation)):
+            raise ReservationDenied('COMPARISON_BASELINE')
+        return self._reserve(s, provider, kind, generation, session, baseline=baseline)
+
+    def _reserve(self, s, provider, kind, generation, session, *, baseline=None):
         if not _string(provider) or not _string(session) or not _count(generation):
             raise ValueError('Invalid attempt identity')
         identity = self._identity(s)
@@ -199,8 +220,18 @@ class AttemptLedger:
             else:
                 try:
                     self._check_bound(db, s.id, identity)
-                    if db.execute('SELECT 1 FROM result_checkpoints WHERE segment=?', (s.id,)).fetchone():
-                        raise ReservationDenied('RESULT_CHECKPOINT')
+                    checkpoint = self._checkpoint_row(db, s.id)
+                    if baseline is None:
+                        if checkpoint is not None:
+                            raise ReservationDenied('RESULT_CHECKPOINT')
+                    else:
+                        if self._decode_checkpoint(db, c, s, checkpoint) != baseline:
+                            raise ReservationDenied('COMPARISON_BASELINE')
+                        if self._comparison_row(db, s.id) is not None:
+                            raise ReservationDenied('COMPARISON_ALREADY_RESERVED')
+                        if db.execute('SELECT 1 FROM attempts WHERE segment=? AND session<>? LIMIT 1',
+                                      (s.id, session)).fetchone():
+                            raise ReservationDenied('PREVIOUS_ATTEMPT_OUTCOME_UNKNOWN')
                     model = c['models'].get(provider)
                     if model is None or model[0] != kind:
                         raise ReservationDenied('UNPINNED_MODEL')
@@ -218,6 +249,12 @@ class AttemptLedger:
                     receipt = Receipt(attempt, c['job'], tuple(c['pair']), c['policy_version'], session,
                                       generation, s.id, s.start_ms, s.end_ms, _hash(s.source), provider,
                                       kind, model[1], model[2], calls + 1, chars + charge)
+                    if baseline is not None:
+                        base_digest = checkpoint[-1]
+                        digest = self._comparison_digest(s, base_digest, baseline.receipt, receipt, None)
+                        db.execute('INSERT INTO candidate_comparisons VALUES (?,1,?,?,?,NULL,?)',
+                                   (s.id, baseline.receipt.attempt_id, receipt.attempt_id,
+                                    base_digest, digest))
                 except ReservationDenied as exc:
                     # All reservation denials precede INSERT. Preserve the clock
                     # observation even when a reservation is not granted.
@@ -330,6 +367,118 @@ class AttemptLedger:
                                'failures=excluded.failures, digest=excluded.digest',
                                (s.id, status, text, attempt_id, failures_json, digest))
                 if authorize is not None and not authorize():
+                    raise _CheckpointVeto()
+        except _CheckpointVeto:
+            return False
+        return True
+
+    def attempted_providers(self, s):
+        with self._transaction() as db:
+            self._verify(db)
+            self._check_bound(db, s.id, self._identity(s))
+            return frozenset(row[0] for row in db.execute(
+                'SELECT provider FROM attempts WHERE segment=?', (s.id,)))
+
+    @staticmethod
+    def _comparison_row(db, segment):
+        return db.execute('SELECT version,baseline_attempt,alternate_attempt,baseline_digest,evidence,digest '
+                          'FROM candidate_comparisons WHERE segment=?', (segment,)).fetchone()
+
+    @classmethod
+    def _comparison_digest(cls, s, baseline_digest, baseline, alternate, evidence):
+        return _hash(_json([1, s.id, cls._identity(s), baseline_digest,
+                            asdict(baseline), asdict(alternate), evidence]))
+
+    @staticmethod
+    def _validate_comparison_payload(payload):
+        if (not isinstance(payload, dict) or set(payload) != {
+                'decision', 'semantic_verified', 'draft_text', 'draft_failures', 'alternate_text',
+                'draft_assessment', 'alternate_assessment'}
+                or payload['decision'] not in ('KEEP_DRAFT', 'UNRESOLVED')
+                or payload['semantic_verified'] is not False):
+            raise ValueError('Invalid comparison decision')
+        for key in ('draft_text', 'alternate_text'):
+            if not isinstance(payload[key], str) or len(payload[key]) > 8192:
+                raise ValueError('Invalid comparison text')
+        def codes(items):
+            return (isinstance(items, (list, tuple)) and len(items) <= 128
+                    and all(_string(item) and len(item) <= 128 for item in items))
+        if not codes(payload['draft_failures']):
+            raise ValueError('Invalid comparison failures')
+        for key in ('draft_assessment', 'alternate_assessment'):
+            assessment = payload[key]
+            if (not isinstance(assessment, dict) or set(assessment) != {'structural', 'factual', 'advisory'}
+                    or not all(codes(items) for items in assessment.values())):
+                raise ValueError('Invalid comparison assessment')
+        blocked = bool(payload['draft_assessment']['structural'] or payload['draft_assessment']['factual'])
+        if payload['decision'] != ('UNRESOLVED' if blocked else 'KEEP_DRAFT'):
+            raise ValueError('Comparison decision contradicts findings')
+
+    def _decode_comparison(self, db, c, s, row):
+        if row is None:
+            return None
+        version, base_id, other_id, base_digest, payload_json, digest = row
+        if version != 1 or not isinstance(base_digest, str) or not re.fullmatch(r'[0-9a-f]{64}', base_digest):
+            raise ValueError('Invalid comparison version or baseline digest')
+        if payload_json is not None and (not isinstance(payload_json, str) or len(payload_json) > 131072):
+            raise ValueError('Comparison evidence limit')
+        baseline, alternate = (self._read_receipt(db, c, attempt) for attempt in (base_id, other_id))
+        if (baseline is None or alternate is None or baseline.segment != s.id or alternate.segment != s.id
+                or baseline.session != alternate.session or baseline.provider == alternate.provider
+                or baseline.calls >= alternate.calls
+                or (baseline.kind == 'online' and baseline.generation != alternate.generation)
+                or digest != self._comparison_digest(s, base_digest, baseline, alternate, payload_json)):
+            raise ValueError('Comparison integrity mismatch')
+        if payload_json is None:
+            return {'decision': 'PENDING_UNKNOWN', 'semantic_verified': False,
+                    'baseline_attempt': base_id, 'alternate_attempt': other_id}
+        payload = json.loads(payload_json)
+        self._validate_comparison_payload(payload)
+        original = CheckpointResult('DRAFT', payload['draft_text'], baseline,
+                                    tuple(payload['draft_failures']))
+        if base_digest != self._result_digest(s, 1, original, _json(original.failures)):
+            raise ValueError('Comparison baseline integrity mismatch')
+        return dict(payload, baseline_attempt=base_id, alternate_attempt=other_id)
+
+    def read_comparison(self, s):
+        # Trusted local audit evidence, never authority or a new result.
+        with self._transaction() as db:
+            c = self._verify(db)
+            self._check_bound(db, s.id, self._identity(s))
+            return self._decode_comparison(db, c, s, self._comparison_row(db, s.id))
+
+    def save_comparison(self, s, baseline, alternate, payload, *, authorize):
+        # Commit only evidence; never replace the result checkpoint.
+        if not callable(authorize):
+            raise ValueError('Comparison requires transactional authorization')
+        self._validate_comparison_payload(payload)
+        payload_json = _json(payload)
+        if len(payload_json) > 131072:
+            raise ValueError('Comparison evidence limit')
+        payload = json.loads(payload_json)
+        self._validate_comparison_payload(payload)
+        if (not isinstance(baseline, CheckpointResult) or baseline.status != 'DRAFT'
+                or baseline.receipt is None or not isinstance(alternate, Receipt)
+                or (payload['draft_text'], tuple(payload['draft_failures'])) != (baseline.text, baseline.failures)):
+            raise ValueError('Comparison baseline mismatch')
+        try:
+            with self._transaction() as db:
+                c = self._verify(db)
+                self._check_bound(db, s.id, self._identity(s))
+                checkpoint = self._checkpoint_row(db, s.id)
+                row = self._comparison_row(db, s.id)
+                existing = self._decode_comparison(db, c, s, row)
+                if (self._decode_checkpoint(db, c, s, checkpoint) != baseline
+                        or existing is None or existing['decision'] != 'PENDING_UNKNOWN'
+                        or (existing['baseline_attempt'], existing['alternate_attempt']) !=
+                           (baseline.receipt.attempt_id, alternate.attempt_id)
+                        or alternate != self._read_receipt(db, c, alternate.attempt_id)
+                        or row[3] != checkpoint[-1]):
+                    raise ValueError('Comparison transition no longer eligible')
+                digest = self._comparison_digest(s, row[3], baseline.receipt, alternate, payload_json)
+                db.execute('UPDATE candidate_comparisons SET evidence=?, digest=? WHERE segment=?',
+                           (payload_json, digest, s.id))
+                if not authorize():
                     raise _CheckpointVeto()
         except _CheckpointVeto:
             return False

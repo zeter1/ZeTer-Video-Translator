@@ -29,6 +29,7 @@ class Ticket:
     stamp: Stamp
     provider: str | None  # None denotes a local attempt
     scope: tuple = ()
+    comparison: object = None
 
 
 @dataclass(frozen=True)
@@ -152,7 +153,9 @@ class DispatchGuard:
         with self._lock:
             return (not self._cancelled and self._active.get(ticket.stamp.segment) is ticket
                     and (ticket.provider is None or (ticket.stamp.generation == self._generation
-                                                     and ticket.provider in self._allowed)))
+                                                     and ticket.provider in self._allowed))
+                    and (ticket.comparison is None or
+                         self._comparison_current(ticket.stamp.segment, ticket.comparison)))
 
     def prepare(self, segment):
         if not isinstance(segment, str) or not segment.strip():
@@ -161,7 +164,21 @@ class DispatchGuard:
             return Stamp(self._owner, self._generation, segment,
                          self._revisions.get(segment, 0))
 
-    def start(self, stamp, provider, initiate, *, scope=(), with_ticket=False, reserve=None):
+    def _comparison_current(self, key, expected):
+        # Caller holds the guard lock. Never reauthorize a revoked online baseline.
+        return (isinstance(expected, Draft) and expected.status == 'DRAFT'
+                and self._drafts.get(key) is expected and key not in self._protected
+                and (expected.provider is None or (expected.generation == self._generation
+                                                    and expected.provider in self._allowed)))
+
+    def start_comparison(self, stamp, expected, provider, initiate, *, scope, reserve):
+        if self._persist_transaction is None or not callable(reserve) or not isinstance(expected, Draft):
+            raise ValueError('Comparison requires durable draft and reservation')
+        return self.start(stamp, provider, initiate, scope=scope, with_ticket=True,
+                          reserve=reserve, _comparison=expected)
+
+    def start(self, stamp, provider, initiate, *, scope=(), with_ticket=False, reserve=None,
+              _comparison=None):
         """Linearize fake send against policy changes; return ticket and handle.
 
         Provider None is local. The caller must enforce route eligibility,
@@ -178,6 +195,9 @@ class DispatchGuard:
             if (self._cancelled or key in self._protected or key in self._restoring
                     or self._mutation_pending(key)
                     or stamp.revision != self._revisions.get(key, 0)
+                    or (_comparison is not None and
+                        (not self._comparison_current(key, _comparison)
+                         or key in self._active or key in self._pending))
                     or (provider is not None and (stamp.generation != self._generation
                                                   or provider not in self._allowed))):
                 return None
@@ -185,7 +205,7 @@ class DispatchGuard:
             self._revisions[key] = revision
             self._active.pop(key, None)
             self._pending.pop(key, None)
-            ticket = Ticket(Stamp(self._owner, self._generation, key, revision), provider, scope)
+            ticket = Ticket(Stamp(self._owner, self._generation, key, revision), provider, scope, _comparison)
             if reserve is None:
                 return self._activate_locked(ticket, initiate, with_ticket)
             self._pending[key] = ticket
@@ -200,6 +220,7 @@ class DispatchGuard:
             self._pending.pop(key)
             if (self._cancelled or key in self._protected or self._mutation_pending(key)
                     or revision != self._revisions.get(key)
+                    or (_comparison is not None and not self._comparison_current(key, _comparison))
                     or (provider is not None and (ticket.stamp.generation != self._generation
                                                   or provider not in self._allowed))):
                 return None
@@ -222,7 +243,7 @@ class DispatchGuard:
         self._writing[segment] = token
         return token, identity
 
-    def _write(self, segment, token, identity, draft, valid):
+    def _write(self, segment, token, identity, draft, valid, *, persist_transaction=None):
         """One segment mutation owns the slot until commit or rollback.
 
         The trusted transactional callback stages/validates SQL, calls authorize
@@ -247,8 +268,9 @@ class DispatchGuard:
                 return authorized
 
         try:
-            if self._persist_transaction is not None:
-                committed = self._persist_transaction(segment, identity, draft, authorize)
+            transaction = persist_transaction if persist_transaction is not None else self._persist_transaction
+            if transaction is not None:
+                committed = transaction(segment, identity, draft, authorize)
                 if not decided or type(committed) is not bool or committed != authorized:
                     raise RuntimeError('Invalid transactional persistence contract')
             else:
@@ -279,6 +301,7 @@ class DispatchGuard:
         with self._lock:
             key = ticket.stamp.segment
             if (self._cancelled or self._active.get(key) is not ticket
+                    or ticket.comparison is not None
                     or key in self._protected or self._mutation_pending(key)):
                 return False
             self._active.pop(key)
@@ -297,6 +320,29 @@ class DispatchGuard:
                           and ticket.provider in self._allowed)))
 
         return self._write(key, token, identity, draft, valid)
+
+    def publish_comparison(self, ticket, expected, persist_transaction):
+        # The comparison occupies the same mutation slot and never adopts alternate text.
+        if (not isinstance(ticket, Ticket) or ticket.stamp.owner is not self._owner
+                or ticket.comparison is not expected or not isinstance(expected, Draft)
+                or self._persist_transaction is None or not callable(persist_transaction)):
+            raise ValueError('Invalid comparison authorization')
+        key = ticket.stamp.segment
+
+        def valid():
+            return (not self._cancelled and key not in self._manual_waiters
+                    and ticket.stamp.revision == self._revisions.get(key)
+                    and self._comparison_current(key, expected)
+                    and (ticket.provider is None or (ticket.stamp.generation == self._generation
+                                                     and ticket.provider in self._allowed)))
+
+        with self._lock:
+            if (self._active.get(key) is not ticket or self._mutation_pending(key) or not valid()):
+                return False
+            self._active.pop(key)
+            token, identity = self._begin_write(key)
+        return self._write(key, token, identity, expected, valid,
+                           persist_transaction=persist_transaction)
 
     def protect(self, segment, text, status, expected=None, *, payload=None):
         if (not isinstance(segment, str) or not segment.strip() or not isinstance(text, str)
