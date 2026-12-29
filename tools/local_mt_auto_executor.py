@@ -17,12 +17,18 @@ from uuid import uuid4
 
 from tools.local_mt_auto_policy import rank_routes
 from tools.local_mt_attempt_ledger import AttemptLedger, CheckpointResult, Receipt, ReservationDenied
-from tools.local_mt_dispatch_guard import DispatchGuard, Draft
+from tools.local_mt_dispatch_guard import DispatchGuard, Draft, OnlineDispatch
 from tools.local_mt_job_lease import JobLifecycle, job_operation
 from tools.local_mt_fake_transport import BoundedFakeAdapter, FakeTransportFailure
 from tools.local_mt_contracts import Candidate, Segment, assess_batch
 from tools.local_mt_candidate_comparison import blocking_codes, compare_candidates
 from tools.local_mt_provenance import ProvenancedCandidate, decode_provenance, encode_provenance
+from videotranslator.translation.consent import ConsentScope
+
+# The only admitted scoped online initiation contract is in-memory.
+# A real HTTP adapter must not be registered against this identifier.
+_SCOPED_FAKE_ENDPOINT = 'memory://bounded-fake'
+_TARGET_TEXT = frozenset({'target_text'})
 
 
 @dataclass
@@ -84,9 +90,24 @@ def _allowed(snapshot, provider):
 
 class AutoExecutor:
     def __init__(self, pair, snapshot, providers, budget, clock, cancelled, *, explicit_consent=False,
-                 attempt_ledger=None):
+                 attempt_ledger=None, scoped_consent=False, approved_providers=frozenset(),
+                 trusted_local_providers=frozenset()):
+        if (type(scoped_consent) is not bool or (scoped_consent and explicit_consent is not True)
+                or type(approved_providers) is not frozenset
+                or type(trusted_local_providers) is not frozenset
+                or any(type(p) is not str or not p for p in trusted_local_providers)
+                or bool(approved_providers & trusted_local_providers)
+                or (not scoped_consent and (approved_providers or trusted_local_providers))):
+            raise ValueError('Scoped runtime requires explicit authority')
+        self._consent_scope = ConsentScope('translation_job', uuid4().hex) if scoped_consent else None
         self.pair, self.snapshot = pair, snapshot
         self.providers = dict(providers)
+        # Registration is trusted by the job factory, not by changing inventory.
+        # This is a routing boundary, not a sandbox for injected Python code.
+        self._scoped_registry = MappingProxyType(dict(self.providers)) if scoped_consent else None
+        self._trusted_local_providers = trusted_local_providers
+        if not trusted_local_providers.issubset(self.providers):
+            raise ValueError('Unregistered trusted local provider')
         self.budget, self.clock, self.cancelled = budget, clock, cancelled
         self.calls = self.online_chars = 0
         self._attempt_ledger = attempt_ledger
@@ -96,7 +117,12 @@ class AutoExecutor:
                 raise ValueError('Durable reservations require explicit consent and a trusted ledger')
             self.budget = _FrozenBudget(budget.max_calls, budget.max_online_chars, budget.deadline)
         self._guard = DispatchGuard(persist_transaction=self._persist_checkpoint
-                                    if attempt_ledger is not None else None)
+                                    if attempt_ledger is not None else None,
+                                    consent_scope=self._consent_scope,
+                                    approved_providers=approved_providers,
+                                    approved_dispatch_endpoints=frozenset(
+                                        (p, _SCOPED_FAKE_ENDPOINT) for p in approved_providers
+                                        if type(self._scoped_registry.get(p)) is BoundedFakeAdapter))
         self._explicit_consent = explicit_consent
         self._run_lock = Lock()
         self._consent_signature = None
@@ -119,7 +145,20 @@ class AutoExecutor:
         """
         self._lifecycle.close()
 
-    def _routes(self):
+    @property
+    def consent_scope(self):
+        return self._consent_scope
+
+    @job_operation
+    def set_scoped_consent(self, current):
+        return self._guard.set_scoped_consent(current)
+
+    def _admission(self, operation):
+        if self._consent_scope is None:
+            return None
+        return OnlineDispatch(self._consent_scope, operation, _TARGET_TEXT, _SCOPED_FAKE_ENDPOINT)
+
+    def _routes(self, operation='translate'):
         supplied = self.snapshot()
         if (not isinstance(supplied, Snapshot) or type(supplied.consent_epoch) is not int
                 or supplied.consent_epoch < 0):
@@ -138,7 +177,7 @@ class AutoExecutor:
             self._guard.set_allowed(snap.policy.allowed_online if snap.policy.allow_online else frozenset(),
                                     advance=previous is not None and signature != previous)
             self._consent_signature = signature
-        epoch, allowed = self._guard.consent()
+        epoch, allowed = self._guard.consent(self._admission(operation))
         snap = replace(snap, consent_epoch=epoch, policy=replace(snap.policy,
                        allow_online=bool(allowed), allowed_online=allowed))
         return snap, rank_routes(snap.inventory, self.pair, snap.policy, snap.ranks)
@@ -358,9 +397,16 @@ class AutoExecutor:
             if self.calls >= self.budget.max_calls:
                 reason = 'CALL_BUDGET'
                 break
-            snap, routes = self._routes()
+            operation = 'repair' if comparison is not None else 'translate'
+            snap, routes = self._routes(operation)
             by_id = {e.id: e for e in snap.inventory}
-            available = [p for p in routes if p not in tried and p in self.providers]
+            registry = self._scoped_registry if self._scoped_registry is not None else self.providers
+            available = [p for p in routes if p not in tried and p in registry]
+            if self._scoped_registry is not None:
+                available = [p for p in available
+                             if (by_id[p].kind == 'local' and p in self._trusted_local_providers
+                                 and not isinstance(registry[p], BoundedFakeAdapter))
+                             or (by_id[p].kind == 'online' and type(registry[p]) is BoundedFakeAdapter)]
             choices = [p for p in available if by_id[p].kind == 'local'
                        or self.online_chars + len(s.source) <= self.budget.max_online_chars]
             if not choices:
@@ -370,7 +416,7 @@ class AutoExecutor:
             kind = by_id[p].kind
             tried.add(p)
             # Recheck a fresh snapshot, not an atomic transport authorization.
-            current, current_routes = self._routes()
+            current, current_routes = self._routes(operation)
             if p not in current_routes or next(e.kind for e in current.inventory if e.id == p) != kind:
                 failures.append('ROUTE_CHANGED')
                 continue
@@ -390,7 +436,14 @@ class AutoExecutor:
             if kind == 'online' and self.online_chars + len(s.source) > self.budget.max_online_chars:
                 failures.append('ONLINE_CHAR_BUDGET')
                 continue
-            adapter = self.providers[p]
+            adapter = registry[p]
+            if self._consent_scope is not None and (
+                    (kind == 'online' and type(adapter) is not BoundedFakeAdapter)
+                    or (kind == 'local' and (p not in self._trusted_local_providers
+                                              or isinstance(adapter, BoundedFakeAdapter)))):
+                failures.append('UNSUPPORTED')
+                continue
+            admission = self._admission(operation) if kind == 'online' else None
             two_phase = callable(getattr(adapter, 'initiate', None)) and callable(getattr(adapter, 'wait', None))
             proof = None
             if pinned_mode:
@@ -465,11 +518,12 @@ class AutoExecutor:
                 if comparison is None:
                     started = self._guard.start(stamp, p if kind == 'online' else None, initiate,
                                                 scope=scope, with_ticket=True,
-                                                reserve=reserve if self._attempt_ledger is not None else None)
+                                                reserve=reserve if self._attempt_ledger is not None else None,
+                                                admission=admission)
                 else:
                     started = self._guard.start_comparison(
                         stamp, comparison, p if kind == 'online' else None, initiate,
-                        scope=scope, reserve=reserve)
+                        scope=scope, reserve=reserve, admission=admission)
                 if started is None:
                     old = self.read(s.id)
                     if old is not None:
@@ -505,7 +559,7 @@ class AutoExecutor:
                     reason = 'DEADLINE'
                     break
                 if kind == 'online':
-                    current, _ = self._routes()
+                    current, _ = self._routes(operation)
                     if (not _allowed(current, p) or current.consent_epoch != snap.consent_epoch
                             or current.policy.allowed_online != snap.policy.allowed_online):
                         failures.append('CONSENT_CHANGED')

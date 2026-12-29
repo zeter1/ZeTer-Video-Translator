@@ -27,11 +27,21 @@ class Stamp:
 
 
 @dataclass(frozen=True)
+class OnlineDispatch:
+    # Runtime-only, never persisted or reconstructed from settings.
+    scope: ConsentScope
+    operation: str
+    data: frozenset
+    endpoint: str
+
+
+@dataclass(frozen=True)
 class Ticket:
     stamp: Stamp
     provider: str | None  # None denotes a local attempt
     scope: tuple = ()
     comparison: object = None
+    admission: OnlineDispatch | None = None
 
 
 @dataclass(frozen=True)
@@ -41,11 +51,13 @@ class Draft:
     generation: int
     status: str
     payload: object = None
+    admission: OnlineDispatch | None = None
 
 
 class DispatchGuard:
     def __init__(self, *, persist=None, persist_transaction=None,
-                 consent_scope=None, approved_providers=frozenset()):
+                 consent_scope=None, approved_providers=frozenset(),
+                 approved_dispatch_endpoints=frozenset()):
         if (type(approved_providers) is not frozenset
                 or any(type(p) is not str or not p for p in approved_providers)
                 or (consent_scope is None and approved_providers)
@@ -53,6 +65,13 @@ class DispatchGuard:
                     (type(consent_scope) is not ConsentScope
                      or consent_scope.kind != 'translation_job'))):
             raise ValueError('Invalid scoped online authority')
+        if (type(approved_dispatch_endpoints) is not frozenset
+                or any(type(item) is not tuple or len(item) != 2
+                       or type(item[0]) is not str or item[0] not in approved_providers
+                       or type(item[1]) is not str or not item[1]
+                       for item in approved_dispatch_endpoints)):
+            raise ValueError('Invalid scoped dispatch endpoints')
+        self._approved_dispatch_endpoints = approved_dispatch_endpoints
         self._consent_scope = consent_scope
         self._approved_providers = approved_providers
         self._scoped_snapshot = None
@@ -109,9 +128,31 @@ class DispatchGuard:
                 self._allowed = providers
             return self._generation
 
-    def consent(self):
+    def _online_current(self, provider, generation, admission):
+        # Caller holds the lock. The admission is part of the ticket/draft.
+        if provider is None:
+            return admission is None
+        if generation != self._generation:
+            return False
+        if self._consent_scope is None:
+            return admission is None and provider in self._allowed
+        return (type(admission) is OnlineDispatch
+                and admission.scope is self._consent_scope
+                and type(admission.operation) is str
+                and admission.operation in ('translate', 'repair')
+                and type(admission.endpoint) is str
+                and (provider, admission.endpoint) in self._approved_dispatch_endpoints
+                and online_allowed(self._scoped_snapshot, admission.scope, provider,
+                                   admission.operation, admission.data, self._approved_providers))
+
+    def consent(self, admission=None):
         with self._lock:
-            return self._generation, self._allowed
+            if self._consent_scope is None:
+                return self._generation, self._allowed
+            allowed = frozenset(p for p in self._approved_providers
+                                if not self._cancelled and
+                                self._online_current(p, self._generation, admission))
+            return self._generation, allowed
 
     def bind(self, segment, identity):
         with self._lock:
@@ -188,8 +229,7 @@ class DispatchGuard:
         """Check a live ticket, not a permission to start another request."""
         with self._lock:
             return (not self._cancelled and self._active.get(ticket.stamp.segment) is ticket
-                    and (ticket.provider is None or (ticket.stamp.generation == self._generation
-                                                     and ticket.provider in self._allowed))
+                    and self._online_current(ticket.provider, ticket.stamp.generation, ticket.admission)
                     and (ticket.comparison is None or
                          self._comparison_current(ticket.stamp.segment, ticket.comparison)))
 
@@ -204,17 +244,16 @@ class DispatchGuard:
         # Caller holds the guard lock. Never reauthorize a revoked online baseline.
         return (isinstance(expected, Draft) and expected.status == 'DRAFT'
                 and self._drafts.get(key) is expected and key not in self._protected
-                and (expected.provider is None or (expected.generation == self._generation
-                                                    and expected.provider in self._allowed)))
+                and self._online_current(expected.provider, expected.generation, expected.admission))
 
-    def start_comparison(self, stamp, expected, provider, initiate, *, scope, reserve):
+    def start_comparison(self, stamp, expected, provider, initiate, *, scope, reserve, admission=None):
         if self._persist_transaction is None or not callable(reserve) or not isinstance(expected, Draft):
             raise ValueError('Comparison requires durable draft and reservation')
         return self.start(stamp, provider, initiate, scope=scope, with_ticket=True,
-                          reserve=reserve, _comparison=expected)
+                          reserve=reserve, _comparison=expected, admission=admission)
 
     def start(self, stamp, provider, initiate, *, scope=(), with_ticket=False, reserve=None,
-              _comparison=None):
+              _comparison=None, admission=None):
         """Linearize fake send against policy changes; return ticket and handle.
 
         Provider None is local. The caller must enforce route eligibility,
@@ -228,21 +267,22 @@ class DispatchGuard:
             raise ValueError('Foreign or invalid stamp')
         with self._lock:
             key = stamp.segment
-            if (self._cancelled or (provider is not None and self._consent_scope is not None)
+            if (self._cancelled
+                    or (type(admission) is OnlineDispatch and admission.operation !=
+                        ('repair' if _comparison is not None else 'translate'))
                     or key in self._protected or key in self._restoring
                     or self._mutation_pending(key)
                     or stamp.revision != self._revisions.get(key, 0)
                     or (_comparison is not None and
                         (not self._comparison_current(key, _comparison)
                          or key in self._active or key in self._pending))
-                    or (provider is not None and (stamp.generation != self._generation
-                                                  or provider not in self._allowed))):
+                    or not self._online_current(provider, stamp.generation, admission)):
                 return None
             revision = stamp.revision + 1
             self._revisions[key] = revision
             self._active.pop(key, None)
             self._pending.pop(key, None)
-            ticket = Ticket(Stamp(self._owner, self._generation, key, revision), provider, scope, _comparison)
+            ticket = Ticket(Stamp(self._owner, self._generation, key, revision), provider, scope, _comparison, admission)
             if reserve is None:
                 return self._activate_locked(ticket, initiate, with_ticket)
             self._pending[key] = ticket
@@ -258,8 +298,7 @@ class DispatchGuard:
             if (self._cancelled or key in self._protected or self._mutation_pending(key)
                     or revision != self._revisions.get(key)
                     or (_comparison is not None and not self._comparison_current(key, _comparison))
-                    or (provider is not None and (ticket.stamp.generation != self._generation
-                                                  or provider not in self._allowed))):
+                    or not self._online_current(provider, ticket.stamp.generation, ticket.admission)):
                 return None
             return self._activate_locked(ticket, initiate, with_ticket)
 
@@ -342,19 +381,16 @@ class DispatchGuard:
                     or key in self._protected or self._mutation_pending(key)):
                 return False
             self._active.pop(key)
-            if ticket.provider is not None and (ticket.stamp.generation != self._generation
-                                                or ticket.provider not in self._allowed):
+            if not self._online_current(ticket.provider, ticket.stamp.generation, ticket.admission):
                 return False
-            draft = Draft(text, ticket.provider, ticket.stamp.generation, 'DRAFT', payload)
+            draft = Draft(text, ticket.provider, ticket.stamp.generation, 'DRAFT', payload, ticket.admission)
             token, identity = self._begin_write(key)
 
         def valid():
             return (not self._cancelled and key not in self._protected
                     and key not in self._manual_waiters
                     and ticket.stamp.revision == self._revisions.get(key)
-                    and (ticket.provider is None or
-                         (ticket.stamp.generation == self._generation
-                          and ticket.provider in self._allowed)))
+                    and self._online_current(ticket.provider, ticket.stamp.generation, ticket.admission))
 
         return self._write(key, token, identity, draft, valid)
 
@@ -370,8 +406,7 @@ class DispatchGuard:
             return (not self._cancelled and key not in self._manual_waiters
                     and ticket.stamp.revision == self._revisions.get(key)
                     and self._comparison_current(key, expected)
-                    and (ticket.provider is None or (ticket.stamp.generation == self._generation
-                                                     and ticket.provider in self._allowed)))
+                    and self._online_current(ticket.provider, ticket.stamp.generation, ticket.admission))
 
         with self._lock:
             if (self._active.get(key) is not ticket or self._mutation_pending(key) or not valid()):
@@ -392,9 +427,8 @@ class DispatchGuard:
             return (not self._cancelled and segment not in self._manual_waiters
                     and self._drafts.get(segment) is expected
                     and expected is not None and expected.status == 'DRAFT'
-                    and expected.text == text and (expected.provider is None or
-                    (expected.generation == self._generation
-                     and expected.provider in self._allowed)))
+                    and expected.text == text and
+                    self._online_current(expected.provider, expected.generation, expected.admission))
 
         with self._changed:
             if status == 'ACCEPTED':
@@ -419,7 +453,7 @@ class DispatchGuard:
     def _read_locked(self, segment):
         draft = self._drafts.get(segment)
         if (draft is not None and draft.status == 'DRAFT' and draft.provider is not None
-                and draft.generation != self._generation):
+                and not self._online_current(draft.provider, draft.generation, draft.admission)):
             return replace(draft, status='UNRESOLVED')
         return draft
 
