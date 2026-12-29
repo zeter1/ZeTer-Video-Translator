@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from tools.local_mt_job_lease import JobLease
 from tools.local_mt_durable_clock import DurableDeadline
+from tools.local_mt_provenance import RuntimeProvenance, check_pinned, decode_provenance, encode_provenance
 
 
 class ReservationDenied(Exception):
@@ -46,6 +47,7 @@ class Receipt:
     model_sha256: str
     calls: int
     online_chars: int
+    provenance: RuntimeProvenance | None = None
 
 
 @dataclass(frozen=True)
@@ -72,9 +74,21 @@ def _hash(value):
     return sha256(value.encode('utf-8')).hexdigest()
 
 
+def _receipt_payload(receipt):
+    value = asdict(receipt)
+    # Schema-1 jobs predate runtime provenance. Their exact historical
+    # checkpoint/comparison digests must not acquire even a null field.
+    if value['provenance'] is None:
+        del value['provenance']
+    return value
+
+
 class AttemptLedger:
     def __init__(self, path, *, job, pair, policy_version, max_calls,
-                 max_online_chars, expires_at, models):
+                 max_online_chars, expires_at, models, provenance_version=1):
+        if type(provenance_version) is not int or provenance_version not in (1, 2):
+            raise ValueError('Unsupported ledger provenance scope')
+        self._provenance_version = provenance_version
         if (not _string(job) or not _string(policy_version)
                 or not isinstance(pair, tuple) or len(pair) != 2 or not all(map(_string, pair))
                 or not all(map(_count, (max_calls, max_online_chars)))
@@ -89,7 +103,7 @@ class AttemptLedger:
                             or (model[0] == 'online' and model[2] == 'unknown'))):
                 raise ValueError('Invalid pinned model identity')
         self._path = Path(path).resolve()
-        self._config = _json(dict(schema=1, job=job, pair=pair, policy_version=policy_version,
+        self._config = _json(dict(schema=provenance_version, job=job, pair=pair, policy_version=policy_version,
                                   max_calls=max_calls, max_online_chars=max_online_chars,
                                   expires_at=expires_at, models=models))
         self._deadline = DurableDeadline(expires_at, self._config)
@@ -114,13 +128,35 @@ class AttemptLedger:
                        'alternate_attempt TEXT UNIQUE NOT NULL REFERENCES attempts(attempt_id), '
                        'baseline_digest TEXT NOT NULL, evidence TEXT, digest TEXT NOT NULL)')
             row = db.execute('SELECT value FROM config WHERE id=1').fetchone()
+            proof_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                     "AND name='attempt_provenance'").fetchone()
             if row is None:
+                if proof_table is not None:
+                    raise ValueError('Unbound persisted provenance')
                 if any(db.execute('SELECT 1 FROM ' + table + ' LIMIT 1').fetchone()
                        for table in ('segments', 'attempts', 'result_checkpoints', 'candidate_comparisons')):
                     raise ValueError('Unbound persisted data')
                 db.execute('INSERT INTO config VALUES (1, ?)', (self._config,))
             self._verify(db)
+            if self.requires_provenance:
+                if row is None:
+                    db.execute('CREATE TABLE attempt_provenance ('
+                               'attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES attempts(attempt_id), '
+                               'version INTEGER NOT NULL CHECK(version=1), payload TEXT NOT NULL, digest TEXT NOT NULL)')
+                elif proof_table is None:
+                    raise ValueError('Persisted provenance table missing')
+                if (db.execute('SELECT 1 FROM attempts a LEFT JOIN attempt_provenance p '
+                               'ON a.attempt_id=p.attempt_id WHERE p.attempt_id IS NULL LIMIT 1').fetchone()
+                        or db.execute('SELECT 1 FROM attempt_provenance p LEFT JOIN attempts a '
+                                      'ON a.attempt_id=p.attempt_id WHERE a.attempt_id IS NULL LIMIT 1').fetchone()):
+                    raise ValueError('Persisted provenance coverage mismatch')
+            elif proof_table is not None:
+                raise ValueError('Unexpected provenance in legacy scope')
             self._deadline.initialize(db, new=row is None)
+
+    @property
+    def requires_provenance(self):
+        return self._provenance_version == 2
 
     @contextmanager
     def _transaction(self):
@@ -192,10 +228,10 @@ class AttemptLedger:
             self._verify(db)
             return self._counts(db)
 
-    def reserve(self, s, provider, kind, generation, session):
-        return self._reserve(s, provider, kind, generation, session)
+    def reserve(self, s, provider, kind, generation, session, *, provenance=None):
+        return self._reserve(s, provider, kind, generation, session, provenance=provenance)
 
-    def reserve_comparison(self, s, provider, kind, generation, session, baseline):
+    def reserve_comparison(self, s, provider, kind, generation, session, baseline, *, provenance=None):
         # Distinct controlled transition. Ordinary reservation remains closed.
         if (not isinstance(baseline, CheckpointResult) or baseline.status != 'DRAFT'
                 or not isinstance(baseline.receipt, Receipt) or baseline.receipt.session != session
@@ -205,9 +241,10 @@ class AttemptLedger:
                 or not any(isinstance(code, str) and code.startswith('QUALITY_') for code in baseline.failures)
                 or (baseline.receipt.kind == 'online' and baseline.receipt.generation != generation)):
             raise ReservationDenied('COMPARISON_BASELINE')
-        return self._reserve(s, provider, kind, generation, session, baseline=baseline)
+        return self._reserve(s, provider, kind, generation, session,
+                             baseline=baseline, provenance=provenance)
 
-    def _reserve(self, s, provider, kind, generation, session, *, baseline=None):
+    def _reserve(self, s, provider, kind, generation, session, *, baseline=None, provenance=None):
         if not _string(provider) or not _string(session) or not _count(generation):
             raise ValueError('Invalid attempt identity')
         identity = self._identity(s)
@@ -235,6 +272,18 @@ class AttemptLedger:
                     model = c['models'].get(provider)
                     if model is None or model[0] != kind:
                         raise ReservationDenied('UNPINNED_MODEL')
+                    proof_payload, proof = None, None
+                    if c['schema'] == 2:
+                        if provenance is None:
+                            raise ReservationDenied('PROVENANCE_REQUIRED')
+                        try:
+                            proof_payload = encode_provenance(provenance)
+                            proof = decode_provenance(proof_payload)
+                            check_pinned(proof, model)
+                        except ValueError as exc:
+                            raise ReservationDenied('PROVENANCE_MISMATCH') from exc
+                    elif provenance is not None:
+                        raise ReservationDenied('UNEXPECTED_PROVENANCE')
                     if db.execute('SELECT 1 FROM attempts WHERE segment=? AND provider=?', (s.id, provider)).fetchone():
                         raise ReservationDenied('DUPLICATE_ATTEMPT')
                     calls, chars = self._counts(db)
@@ -248,7 +297,10 @@ class AttemptLedger:
                                (s.id, provider, attempt, session, generation, charge, calls + 1, chars + charge))
                     receipt = Receipt(attempt, c['job'], tuple(c['pair']), c['policy_version'], session,
                                       generation, s.id, s.start_ms, s.end_ms, _hash(s.source), provider,
-                                      kind, model[1], model[2], calls + 1, chars + charge)
+                                      kind, model[1], model[2], calls + 1, chars + charge, proof)
+                    if proof is not None:
+                        db.execute('INSERT INTO attempt_provenance VALUES (?,1,?,?)',
+                                   (attempt, proof_payload, _hash(_json(_receipt_payload(receipt)))))
                     if baseline is not None:
                         base_digest = checkpoint[-1]
                         digest = self._comparison_digest(s, base_digest, baseline.receipt, receipt, None)
@@ -278,10 +330,23 @@ class AttemptLedger:
             return None
         segment, provider, session, generation, calls, chars, identity = row
         start, end, source_hash, _, _ = json.loads(identity)
-        kind, revision, model_hash = c['models'][provider]
-        return Receipt(attempt_id, c['job'], tuple(c['pair']), c['policy_version'], session,
-                       generation, segment, start, end, source_hash, provider, kind, revision,
-                       model_hash, calls, chars)
+        model = c['models'][provider]
+        kind, revision, model_hash = model
+        proof, digest = None, None
+        if c['schema'] == 2:
+            saved = db.execute('SELECT version,payload,digest FROM attempt_provenance WHERE attempt_id=?',
+                               (attempt_id,)).fetchone()
+            if saved is None or saved[0] != 1:
+                raise ValueError('Missing or unsupported persisted provenance')
+            proof = decode_provenance(saved[1])
+            check_pinned(proof, model)
+            digest = saved[2]
+        receipt = Receipt(attempt_id, c['job'], tuple(c['pair']), c['policy_version'], session,
+                          generation, segment, start, end, source_hash, provider, kind, revision,
+                          model_hash, calls, chars, proof)
+        if c['schema'] == 2 and digest != _hash(_json(_receipt_payload(receipt))):
+            raise ValueError('Persisted runtime provenance integrity mismatch')
+        return receipt
 
     def _validated_result(self, db, c, s, status, text, receipt, failures):
         if (status not in ('DRAFT', 'MANUAL', 'ACCEPTED') or not isinstance(text, str)
@@ -318,7 +383,7 @@ class AttemptLedger:
 
     @classmethod
     def _result_digest(cls, s, version, result, failures_json):
-        receipt = asdict(result.receipt) if result.receipt is not None else None
+        receipt = _receipt_payload(result.receipt) if result.receipt is not None else None
         return _hash(_json([s.id, cls._identity(s), version, result.status,
                             result.text, receipt, failures_json]))
 
@@ -387,7 +452,7 @@ class AttemptLedger:
     @classmethod
     def _comparison_digest(cls, s, baseline_digest, baseline, alternate, evidence):
         return _hash(_json([1, s.id, cls._identity(s), baseline_digest,
-                            asdict(baseline), asdict(alternate), evidence]))
+                            _receipt_payload(baseline), _receipt_payload(alternate), evidence]))
 
     @staticmethod
     def _validate_comparison_payload(payload):

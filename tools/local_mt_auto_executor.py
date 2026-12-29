@@ -22,6 +22,7 @@ from tools.local_mt_job_lease import JobLifecycle, job_operation
 from tools.local_mt_fake_transport import BoundedFakeAdapter, FakeTransportFailure
 from tools.local_mt_contracts import Candidate, Segment, assess_batch
 from tools.local_mt_candidate_comparison import blocking_codes, compare_candidates
+from tools.local_mt_provenance import ProvenancedCandidate, decode_provenance, encode_provenance
 
 
 @dataclass
@@ -341,6 +342,7 @@ class AutoExecutor:
                 self._guard.publish(started[0], '', payload=result)
             return self.read(s.id) or Result('CANCELLED')
         failures, tried = [], set()
+        pinned_mode = self._attempt_ledger is not None and self._attempt_ledger.requires_provenance
         if comparison is not None:
             tried.update(self._attempt_ledger.attempted_providers(s))
         # One distinct alternate, even if a technical error occurs. A retry
@@ -390,7 +392,21 @@ class AutoExecutor:
                 continue
             adapter = self.providers[p]
             two_phase = callable(getattr(adapter, 'initiate', None)) and callable(getattr(adapter, 'wait', None))
-            if self._explicit_consent and not two_phase:
+            proof = None
+            if pinned_mode:
+                # The new pilot scope never falls back to a legacy adapter.
+                # prepare_provenance is a pure, trusted fixture declaration,
+                # not a probe, consent grant or permission to load models.
+                if not all(callable(getattr(adapter, method, None)) for method in
+                           ('prepare_provenance', 'initiate_pinned', 'wait_pinned')):
+                    failures.append('PROVENANCE_UNAVAILABLE')
+                    continue
+                try:
+                    proof = decode_provenance(encode_provenance(adapter.prepare_provenance(s)))
+                except (TypeError, ValueError):
+                    failures.append('PROVENANCE_UNAVAILABLE')
+                    continue
+            elif self._explicit_consent and not two_phase:
                 failures.append('UNSUPPORTED')
                 continue
             stamp = self._guard.prepare(s.id)
@@ -401,18 +417,24 @@ class AutoExecutor:
                         sha256(s.source.encode('utf-8')).hexdigest())
             scope = (identity + (self._session,) if self._attempt_ledger is not None else
                      identity + (self.calls + 1, self.online_chars + (len(s.source) if kind == 'online' else 0)))
+            if pinned_mode:
+                scope += (proof,)
             receipt = None
             def reserve(start_ticket):
                 nonlocal receipt
                 # A pending ticket is not send authorization. SQLite may block
                 # here while cancellation and consent changes remain available.
+                options = {'provenance': proof} if pinned_mode else {}
                 if baseline is None:
-                    receipt = self._attempt_ledger.reserve(s, p, kind, start_ticket.stamp.generation, self._session)
+                    receipt = self._attempt_ledger.reserve(
+                        s, p, kind, start_ticket.stamp.generation, self._session, **options)
                 else:
                     receipt = self._attempt_ledger.reserve_comparison(
-                        s, p, kind, start_ticket.stamp.generation, self._session, baseline)
+                        s, p, kind, start_ticket.stamp.generation, self._session, baseline, **options)
                 actual = (receipt.pair, receipt.provider, receipt.kind, receipt.segment,
                           receipt.start_ms, receipt.end_ms, receipt.source_sha256, receipt.session)
+                if pinned_mode:
+                    actual += (receipt.provenance,)
                 if actual != start_ticket.scope or receipt.generation != start_ticket.stamp.generation:
                     raise ValueError('Receipt does not match pending dispatch scope')
                 self.calls, self.online_chars = receipt.calls, receipt.online_chars
@@ -429,6 +451,8 @@ class AutoExecutor:
                     self.calls += 1
                     if kind == 'online':
                         self.online_chars += len(s.source)
+                if pinned_mode:
+                    return adapter.initiate_pinned(s, self.budget.deadline, receipt.provenance)
                 # Legacy callables are fake-only; no atomic send claim for them.
                 return adapter.initiate(s, self.budget.deadline) if two_phase else None
             ticket = None
@@ -448,7 +472,21 @@ class AutoExecutor:
                     failures.append('CONSENT_CHANGED')
                     continue
                 ticket, handle = started
-                if isinstance(adapter, BoundedFakeAdapter):
+                if pinned_mode:
+                    observed = adapter.wait_pinned(handle, self.budget.deadline)
+                    if type(observed) is not ProvenancedCandidate:
+                        failures.append('PROVENANCE_UNAVAILABLE')
+                        continue
+                    try:
+                        actual_proof = decode_provenance(encode_provenance(observed.provenance))
+                    except (TypeError, ValueError):
+                        failures.append('PROVENANCE_UNAVAILABLE')
+                        continue
+                    if actual_proof != receipt.provenance:
+                        failures.append('PROVENANCE_CHANGED')
+                        continue
+                    c = observed.candidate
+                elif isinstance(adapter, BoundedFakeAdapter):
                     # Only the trusted in-memory fixture implements this bounded
                     # wait contract. No claim is made for real HTTP adapters.
                     text = adapter.wait(handle, self.budget.deadline, current=lambda: (
