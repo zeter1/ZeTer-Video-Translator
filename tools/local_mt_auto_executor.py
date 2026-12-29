@@ -402,6 +402,11 @@ class AutoExecutor:
                     failures.append('PROVENANCE_UNAVAILABLE')
                     continue
                 try:
+                    # Route-bound native adapters must reject mismatched registration
+                    # before reservation. Existing synthetic adapters remain compatible.
+                    validate_route = getattr(adapter, 'validate_pinned_route', None)
+                    if validate_route is not None:
+                        validate_route(self.pair, p, kind)
                     proof = decode_provenance(encode_provenance(adapter.prepare_provenance(s)))
                 except (TypeError, ValueError):
                     failures.append('PROVENANCE_UNAVAILABLE')
