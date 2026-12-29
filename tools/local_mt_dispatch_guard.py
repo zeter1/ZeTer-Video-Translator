@@ -4,8 +4,9 @@ The start callback must synchronously initiate the request (not enqueue a
 future send), return promptly, and never reenter this guard. Waiting/decoding
 belongs outside the lock. This does not enforce that contract on real I/O.
 Trusted attempt reservation may block outside the guard lock; the ticket is
-revalidated before synchronous initiation. Result persistence still executes
-under this fake-only lock.
+revalidated before synchronous initiation. Checkpoint reads may block outside
+the guard lock; the segment cannot start until restore finishes. Result writes
+still execute under this fake-only lock.
 No real network, timeout or provider implementation is supplied.
 """
 from dataclasses import dataclass, replace
@@ -46,6 +47,7 @@ class DispatchGuard:
         self._revisions = {}
         self._active = {}
         self._pending = {}  # reservation in progress, not an active send
+        self._restoring = set()  # checkpoint read in progress, never a send
         self._drafts = {}
         self._protected = set()
         self._identities = {}
@@ -71,22 +73,40 @@ class DispatchGuard:
                 raise ValueError('Source identity changed')
 
     def restore(self, segment, load):
-        """Restore only the saved result, never permission or an active ticket."""
+        """Read a saved result outside the lock, then revalidate before adoption.
+
+        The pending restore prevents sends for this segment, not cancellation,
+        consent changes, or a manual edit. A stale read never rewrites storage.
+        """
         with self._lock:
             if segment not in self._identities:
                 raise ValueError('Unbound source for restore')
-            if segment in self._drafts or segment in self._active or segment in self._pending:
+            if (self._cancelled or segment in self._drafts or segment in self._active
+                    or segment in self._pending or segment in self._restoring):
                 return
+            revision = self._revisions.get(segment, 0)
+            self._restoring.add(segment)
+        try:
             draft = load()
-            if draft is None:
+            if draft is not None:
+                if (not isinstance(draft, Draft)
+                        or draft.status not in ('DRAFT', 'ACCEPTED', 'MANUAL')):
+                    raise ValueError('Invalid checkpoint draft')
+                if draft.status == 'DRAFT' and draft.provider is not None:
+                    # Session changes invalidate all unaccepted online drafts.
+                    # A new allowlist never revives old permission.
+                    draft = replace(draft, status='UNRESOLVED')
+        except BaseException:
+            with self._lock:
+                self._restoring.remove(segment)
+            raise
+        with self._lock:
+            self._restoring.remove(segment)
+            if (draft is None or self._cancelled or segment in self._drafts
+                    or segment in self._protected or segment in self._active
+                    or segment in self._pending
+                    or revision != self._revisions.get(segment, 0)):
                 return
-            if (not isinstance(draft, Draft)
-                    or draft.status not in ('DRAFT', 'ACCEPTED', 'MANUAL')):
-                raise ValueError('Invalid checkpoint draft')
-            if draft.status == 'DRAFT' and draft.provider is not None:
-                # A session change invalidates every unaccepted online draft.
-                # A new allowlist never revives old permission.
-                draft = replace(draft, status='UNRESOLVED')
             self._drafts[segment] = draft
             if draft.status in ('ACCEPTED', 'MANUAL'):
                 self._protected.add(segment)
@@ -136,7 +156,8 @@ class DispatchGuard:
             raise ValueError('Foreign or invalid stamp')
         with self._lock:
             key = stamp.segment
-            if (self._cancelled or key in self._protected or stamp.revision != self._revisions.get(key, 0)
+            if (self._cancelled or key in self._protected or key in self._restoring
+                    or stamp.revision != self._revisions.get(key, 0)
                     or (provider is not None and (stamp.generation != self._generation
                                                   or provider not in self._allowed))):
                 return None
