@@ -73,7 +73,12 @@ class TranslationMixin:
             except Exception:
                 pass
 
+    def _assert_online_translation_allowed(self):
+        if self._quality_mode() == "offline":
+            raise RuntimeError("Локальный режим запрещает онлайн-перевод.")
+
     def _get_translation_client(self):
+        self._assert_online_translation_allowed()
         if self.translation_client is None:
             install_requests_default_timeout()
             self.translation_client = ReusableGoogleTranslator(self.target_info["code"])
@@ -95,15 +100,17 @@ class TranslationMixin:
     def _get_local_translation_manager(self) -> LocalTranslationManager:
         manager = getattr(self, "local_translation_manager", None)
         settings = getattr(self, "hybrid_translation_settings", {}) or {}
+        auto_install_pairs = (self._quality_mode() != "offline"
+                              and bool(settings.get("auto_install_argos_pairs", True)))
         if manager is None:
             manager = LocalTranslationManager(
-                auto_install_pairs=bool(settings.get("auto_install_argos_pairs", True)),
+                auto_install_pairs=auto_install_pairs,
                 log=self.log,
                 problem_cb=self._problem,
             )
             self.local_translation_manager = manager
         else:
-            manager.auto_install_pairs = bool(settings.get("auto_install_argos_pairs", True))
+            manager.auto_install_pairs = auto_install_pairs
         return manager
 
     def _save_checkpoint(self, path: Path, input_path: str, source_lang: str, segments: list):
@@ -141,8 +148,7 @@ class TranslationMixin:
             circuit.mark_success()
 
     def _translate_google_segment(self, text: str, index: int = 0, attempts: int = 3) -> str:
-        if self._quality_mode() == "offline":
-            raise RuntimeError("Локальный режим запрещает онлайн-перевод.")
+        self._assert_online_translation_allowed()
         text = (text or "").strip()
         if not text:
             return ""
@@ -365,8 +371,7 @@ class TranslationMixin:
                                         ) -> tuple[dict[int, str], list[tuple[int, dict, Exception]]]:
         if not records:
             return {}, []
-        if self._quality_mode() == "offline":
-            raise RuntimeError("Локальный режим запрещает онлайн-перевод.")
+        self._assert_online_translation_allowed()
         segment_func = segment_func or self.translate_segment
         if len(records) == 1:
             index, record = records[0]
