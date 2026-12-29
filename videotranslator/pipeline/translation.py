@@ -99,9 +99,9 @@ class TranslationMixin:
 
     def _get_local_translation_manager(self) -> LocalTranslationManager:
         manager = getattr(self, "local_translation_manager", None)
-        settings = getattr(self, "hybrid_translation_settings", {}) or {}
-        auto_install_pairs = (self._quality_mode() != "offline"
-                              and bool(settings.get("auto_install_argos_pairs", True)))
+        # Translation jobs only use installed models. Legacy settings are
+        # retained for compatibility, but are not model-action consent.
+        auto_install_pairs = False
         if manager is None:
             manager = LocalTranslationManager(
                 auto_install_pairs=auto_install_pairs,

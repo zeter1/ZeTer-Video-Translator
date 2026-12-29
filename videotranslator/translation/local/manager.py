@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-import importlib.util
 
 from videotranslator.models.manager_v8 import RuntimeModelManager
 from .argos_engine import ArgosEngine
@@ -20,7 +19,8 @@ class LocalResult:
 class LocalTranslationManager:
     def __init__(self, root: str | Path | None = None, auto_install_pairs: bool = False, log=None, problem_cb=None):
         self.model_manager = RuntimeModelManager(root)
-        self.auto_install_pairs = bool(auto_install_pairs)
+        # Retain the attribute/signature for older callers, not the authority.
+        self.auto_install_pairs = False
         self.log = log
         self.problem_cb = problem_cb
         self.backends = []
@@ -59,24 +59,9 @@ class LocalTranslationManager:
         target = str(target_lang or "").lower().split("-")[0]
         if not source or not target or source == target:
             return True
-        if self.has_local_route(source, target):
-            return True
-        if not self.auto_install_pairs:
-            return False
-        # Auto-install only the language model.  The heavy Python engine itself
-        # is installed explicitly from the Models tab, never during a video job.
-        if importlib.util.find_spec("argostranslate") is None:
-            return False
-        try:
-            if progress_cb:
-                progress_cb(f"Устанавливаю локальный языковой пакет {source}→{target}…")
-            ok = self.model_manager.ensure_argos_pair(source, target, progress_cb=progress_cb)
-            self.refresh()
-            return bool(ok)
-        except Exception as exc:
-            if self.log:
-                self.log(f"   ⚠️ Локальный пакет {source}→{target} не установлен: {type(exc).__name__}: {exc}")
-            return False
+        # Availability is local only; model installation belongs to the
+        # explicit model-action path, never a translation job.
+        return self.has_local_route(source, target)
 
     def translate(self, text: str, source_lang: str, target_lang: str) -> LocalResult:
         return self.translate_many([text], source_lang, target_lang)[0]

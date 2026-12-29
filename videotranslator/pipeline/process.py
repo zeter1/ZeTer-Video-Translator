@@ -730,16 +730,7 @@ class ProcessMixin:
                 try:
                     manager = self._get_local_translation_manager()
                     has_route = manager.has_local_route(self.source_language, target_code)
-                    if not has_route and self.hybrid_translation_settings.get("auto_install_argos_pairs"):
-                        self.log(
-                            f"   📦 Локальный пакет {self.source_language}→{target_code} не найден; "
-                            "пытаюсь установить Argos автоматически…"
-                        )
-                        has_route = manager.ensure_pair(
-                            self.source_language,
-                            target_code,
-                            progress_cb=lambda message: self.log(f"      {message}"),
-                        )
+                    # A missing route is not permission to download a model.
                     self._local_translation_route_available = bool(has_route)
                     backends = manager.available_backends(self.source_language, target_code) if has_route else []
                     self._local_backends = tuple(backends)
