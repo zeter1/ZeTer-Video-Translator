@@ -93,7 +93,8 @@ class AutoExecutor:
             if not isinstance(attempt_ledger, AttemptLedger) or not explicit_consent:
                 raise ValueError('Durable reservations require explicit consent and a trusted ledger')
             self.budget = _FrozenBudget(budget.max_calls, budget.max_online_chars, budget.deadline)
-        self._guard = DispatchGuard(persist=self._persist_checkpoint if attempt_ledger is not None else None)
+        self._guard = DispatchGuard(persist_transaction=self._persist_checkpoint
+                                    if attempt_ledger is not None else None)
         self._explicit_consent = explicit_consent
         self._run_lock = Lock()
         self._consent_signature = None
@@ -169,9 +170,8 @@ class AutoExecutor:
             return replace(result, status='ACCEPTED')
         return result
 
-    def _persist_checkpoint(self, segment, identity, draft):
-        # The existing guard owns publication. Its trusted fake-only callback
-        # commits before exposing a draft, acceptance or manual transition.
+    def _persist_checkpoint(self, segment, identity, draft, authorize):
+        # Stage SQLite outside the guard; authorize immediately before commit.
         sid, source, start, end, protected = identity
         s = Segment(sid, source, start, end, protected)
         result = draft.payload
@@ -182,6 +182,8 @@ class AutoExecutor:
             if result.provider != 'manual' or receipt is not None or draft.provider is not None:
                 raise ValueError('Invalid manual checkpoint provenance')
         elif receipt is not None:
+            if draft.status == 'DRAFT' and receipt.session != self._session:
+                raise ValueError('Draft requires a current-session receipt')
             epoch = receipt.generation if receipt.kind == 'online' else None
             if (result.provider, result.kind, result.consent_epoch, draft.provider, draft.generation) != (
                     receipt.provider, receipt.kind, epoch,
@@ -189,7 +191,15 @@ class AutoExecutor:
                 raise ValueError('Checkpoint dispatch provenance mismatch')
         elif result.provider != 'empty' or draft.provider is not None:
             raise ValueError('Missing model checkpoint receipt')
-        self._attempt_ledger.save_checkpoint(s, draft.status, draft.text, receipt, result.failures)
+        def decision():
+            # Observe the cooperative deadline/cancel hook outside the guard;
+            # explicit consent/cancel/revision are revalidated inside authorize.
+            eligible = (draft.status != 'DRAFT' or (not self.cancelled()
+                        and (receipt is None or not self._expired())))
+            return authorize(eligible)
+
+        return self._attempt_ledger.save_checkpoint(
+            s, draft.status, draft.text, receipt, result.failures, authorize=decision)
 
     def _restore_checkpoint(self, s):
         stored = self._attempt_ledger.read_checkpoint(s)
@@ -222,9 +232,12 @@ class AutoExecutor:
         findings = assess_batch((s,), (c,))
         if any(f.code == 'INVALID_SOURCE' for f in findings):
             raise ValueError('Invalid source')
-        if self._attempt_ledger is not None:
+        identity = _identity(s)
+        # A bound segment was already checked against the ledger. Do not block
+        # manual admission behind an in-flight automatic SQLite write.
+        if self._attempt_ledger is not None and not self._guard.is_bound(s.id, identity):
             self._attempt_ledger.bind(s)
-        self._guard.bind(s.id, _identity(s))
+        self._guard.bind(s.id, identity)
         result = Result('UNRESOLVED' if findings else 'MANUAL', 'manual', c,
                         tuple(f.code for f in findings))
         self._guard.protect(s.id, c.text, 'MANUAL', payload=result)
@@ -424,6 +437,11 @@ class AutoExecutor:
                 old = self.read(s.id)
                 if old is not None:
                     return old
+                if self._cancelled():
+                    return Result('CANCELLED', failures=tuple(failures))
+                if self._expired():
+                    reason = 'DEADLINE'
+                    break
                 failures.append('CONSENT_CHANGED')
             except ReservationDenied as exc:
                 if self._attempt_ledger is None or receipt is not None:

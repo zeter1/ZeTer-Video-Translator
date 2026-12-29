@@ -5,12 +5,15 @@ future send), return promptly, and never reenter this guard. Waiting/decoding
 belongs outside the lock. This does not enforce that contract on real I/O.
 Trusted attempt reservation may block outside the guard lock; the ticket is
 revalidated before synchronous initiation. Checkpoint reads may block outside
-the guard lock; the segment cannot start until restore finishes. Result writes
-still execute under this fake-only lock.
+the guard lock; the segment cannot start until restore finishes. Durable result
+mutations stage SQLite changes outside the guard lock and revalidate at a
+pre-commit decision. Cancellation/revocation before that decision vetoes the
+write; after it, a successful commit is adopted consistently. Legacy trusted
+fixture callbacks authorize before calling persist, not inside SQLite.
 No real network, timeout or provider implementation is supplied.
 """
 from dataclasses import dataclass, replace
-from threading import Lock
+from threading import Condition, Lock
 
 
 @dataclass(frozen=True)
@@ -38,9 +41,15 @@ class Draft:
 
 
 class DispatchGuard:
-    def __init__(self, *, persist=None):
+    def __init__(self, *, persist=None, persist_transaction=None):
+        if persist is not None and persist_transaction is not None:
+            raise ValueError('Choose one persistence callback contract')
         self._lock = Lock()
+        self._changed = Condition(self._lock)
         self._persist = persist
+        self._persist_transaction = persist_transaction
+        self._writing = {}
+        self._manual_waiters = {}
         self._owner = object()
         self._generation = 0
         self._allowed = frozenset()
@@ -72,6 +81,15 @@ class DispatchGuard:
             if self._identities.setdefault(segment, identity) != identity:
                 raise ValueError('Source identity changed')
 
+    def is_bound(self, segment, identity):
+        """Check already validated in-memory identity without touching storage."""
+        with self._lock:
+            if segment not in self._identities:
+                return False
+            if self._identities[segment] != identity:
+                raise ValueError('Source identity changed')
+            return True
+
     def restore(self, segment, load):
         """Read a saved result outside the lock, then revalidate before adoption.
 
@@ -82,7 +100,8 @@ class DispatchGuard:
             if segment not in self._identities:
                 raise ValueError('Unbound source for restore')
             if (self._cancelled or segment in self._drafts or segment in self._active
-                    or segment in self._pending or segment in self._restoring):
+                    or segment in self._pending or segment in self._restoring
+                    or self._mutation_pending(segment)):
                 return
             revision = self._revisions.get(segment, 0)
             self._restoring.add(segment)
@@ -104,7 +123,7 @@ class DispatchGuard:
             self._restoring.remove(segment)
             if (draft is None or self._cancelled or segment in self._drafts
                     or segment in self._protected or segment in self._active
-                    or segment in self._pending
+                    or segment in self._pending or self._mutation_pending(segment)
                     or revision != self._revisions.get(segment, 0)):
                 return
             self._drafts[segment] = draft
@@ -157,6 +176,7 @@ class DispatchGuard:
         with self._lock:
             key = stamp.segment
             if (self._cancelled or key in self._protected or key in self._restoring
+                    or self._mutation_pending(key)
                     or stamp.revision != self._revisions.get(key, 0)
                     or (provider is not None and (stamp.generation != self._generation
                                                   or provider not in self._allowed))):
@@ -178,7 +198,8 @@ class DispatchGuard:
             if self._pending.get(key) is not ticket:
                 return None
             self._pending.pop(key)
-            if (self._cancelled or key in self._protected or revision != self._revisions.get(key)
+            if (self._cancelled or key in self._protected or self._mutation_pending(key)
+                    or revision != self._revisions.get(key)
                     or (provider is not None and (ticket.stamp.generation != self._generation
                                                   or provider not in self._allowed))):
                 return None
@@ -189,6 +210,66 @@ class DispatchGuard:
         self._active[ticket.stamp.segment] = ticket
         return ticket, handle
 
+    def _mutation_pending(self, segment):
+        # Caller holds the guard lock.
+        return segment in self._writing or segment in self._manual_waiters
+
+    def _begin_write(self, segment):
+        # Caller holds the guard lock. Identity lookup precedes marker creation.
+        identity = (self._identities[segment] if self._persist is not None
+                    or self._persist_transaction is not None else None)
+        token = object()
+        self._writing[segment] = token
+        return token, identity
+
+    def _write(self, segment, token, identity, draft, valid):
+        """One segment mutation owns the slot until commit or rollback.
+
+        The trusted transactional callback stages/validates SQL, calls authorize
+        exactly once, rolls back on False, and returns True only after commit.
+        Authorization is a decision, not a guarantee of commit. A later cancel
+        cannot retroactively roll back an authorized successful commit. A manual
+        writer waits for the slot (without holding the guard lock), and vetoes an
+        undecided automatic write. Reads expose only the last committed result.
+        """
+        decided = False
+        authorized = False
+
+        def authorize(eligible=True):
+            nonlocal decided, authorized
+            if type(eligible) is not bool:
+                raise ValueError('Expected boolean eligibility')
+            with self._lock:
+                if decided:
+                    raise RuntimeError('Duplicate result authorization')
+                decided = True
+                authorized = eligible and self._writing.get(segment) is token and valid()
+                return authorized
+
+        try:
+            if self._persist_transaction is not None:
+                committed = self._persist_transaction(segment, identity, draft, authorize)
+                if not decided or type(committed) is not bool or committed != authorized:
+                    raise RuntimeError('Invalid transactional persistence contract')
+            else:
+                committed = authorize()
+                if committed and self._persist is not None:
+                    self._persist(segment, identity, draft)
+            if not committed:
+                return False
+            with self._lock:
+                if draft.status in ('ACCEPTED', 'MANUAL'):
+                    self._revisions[segment] = self._revisions.get(segment, 0) + 1
+                    self._active.pop(segment, None)
+                    self._pending.pop(segment, None)
+                    self._protected.add(segment)
+                self._drafts[segment] = draft
+            return True
+        finally:
+            with self._changed:
+                del self._writing[segment]
+                self._changed.notify_all()
+
     def publish(self, ticket, text, *, payload=None):
         """Store a caller-checked draft, never a semantic acceptance."""
         if not isinstance(ticket, Ticket) or ticket.stamp.owner is not self._owner:
@@ -197,40 +278,60 @@ class DispatchGuard:
             raise ValueError('Invalid draft text')
         with self._lock:
             key = ticket.stamp.segment
-            if self._cancelled or self._active.get(key) is not ticket or key in self._protected:
+            if (self._cancelled or self._active.get(key) is not ticket
+                    or key in self._protected or self._mutation_pending(key)):
                 return False
             self._active.pop(key)
             if ticket.provider is not None and (ticket.stamp.generation != self._generation
                                                 or ticket.provider not in self._allowed):
                 return False
             draft = Draft(text, ticket.provider, ticket.stamp.generation, 'DRAFT', payload)
-            if self._persist is not None:
-                self._persist(key, self._identities[key], draft)
-            self._drafts[key] = draft
-            return True
+            token, identity = self._begin_write(key)
+
+        def valid():
+            return (not self._cancelled and key not in self._protected
+                    and key not in self._manual_waiters
+                    and ticket.stamp.revision == self._revisions.get(key)
+                    and (ticket.provider is None or
+                         (ticket.stamp.generation == self._generation
+                          and ticket.provider in self._allowed)))
+
+        return self._write(key, token, identity, draft, valid)
 
     def protect(self, segment, text, status, expected=None, *, payload=None):
         if (not isinstance(segment, str) or not segment.strip() or not isinstance(text, str)
                 or status not in ('MANUAL', 'ACCEPTED')):
             raise ValueError('Invalid protected result')
-        with self._lock:
+
+        def valid():
+            if status == 'MANUAL':
+                return True
+            return (not self._cancelled and segment not in self._manual_waiters
+                    and self._drafts.get(segment) is expected
+                    and expected is not None and expected.status == 'DRAFT'
+                    and expected.text == text and (expected.provider is None or
+                    (expected.generation == self._generation
+                     and expected.provider in self._allowed)))
+
+        with self._changed:
             if status == 'ACCEPTED':
-                draft = self._drafts.get(segment)
-                if (self._cancelled or draft is None or draft is not expected or draft.status != 'DRAFT'
-                        or draft.text != text or (draft.provider is not None
-                                                  and draft.generation != self._generation)):
+                if self._mutation_pending(segment) or not valid():
                     raise ValueError('Draft changed or no longer eligible for acceptance')
-                protected = replace(draft, status='ACCEPTED')
+                protected = replace(expected, status='ACCEPTED')
+                token, identity = self._begin_write(segment)
             else:
-                protected = Draft(text, None, self._generation, 'MANUAL', payload)
-            if self._persist is not None:
-                self._persist(segment, self._identities[segment], protected)
-            self._revisions[segment] = self._revisions.get(segment, 0) + 1
-            self._active.pop(segment, None)
-            self._pending.pop(segment, None)
-            self._protected.add(segment)
-            # Trusted explicit confirmation, not automatic promotion of a draft.
-            self._drafts[segment] = protected
+                self._manual_waiters[segment] = self._manual_waiters.get(segment, 0) + 1
+                try:
+                    while segment in self._writing:
+                        self._changed.wait()
+                    protected = Draft(text, None, self._generation, 'MANUAL', payload)
+                    token, identity = self._begin_write(segment)
+                finally:
+                    self._manual_waiters[segment] -= 1
+                    if not self._manual_waiters[segment]:
+                        del self._manual_waiters[segment]
+        if not self._write(segment, token, identity, protected, valid):
+            raise ValueError('Draft changed or no longer eligible for acceptance')
 
     def _read_locked(self, segment):
         draft = self._drafts.get(segment)

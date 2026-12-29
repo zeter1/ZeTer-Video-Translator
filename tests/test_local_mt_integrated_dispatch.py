@@ -620,7 +620,7 @@ raise AssertionError("crash boundary not reached")
 
     def test_checkpoint_write_failure_does_not_publish_and_resume_is_unresolved(self):
         first = self.build()
-        def fail(*args):
+        def fail(*args, **kwargs):
             raise OSError('synthetic checkpoint failure')
         self.ledger.save_checkpoint = fail
         with self.assertRaisesRegex(OSError, 'synthetic checkpoint failure'):

@@ -24,6 +24,10 @@ class ReservationDenied(Exception):
     pass
 
 
+class _CheckpointVeto(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class Receipt:
     attempt_id: str
@@ -293,35 +297,43 @@ class AttemptLedger:
             self._check_bound(db, s.id, self._identity(s))
             return self._decode_checkpoint(db, c, s, self._checkpoint_row(db, s.id))
 
-    def save_checkpoint(self, s, status, text, receipt, failures):
-        """Commit the existing guard's result transition before publication.
+    def save_checkpoint(self, s, status, text, receipt, failures, *, authorize=None):
+        """Stage a result transition and authorize before the SQLite commit.
 
-        Only trusted fake callers are supported. A manual edit can replace an
-        accepted result; acceptance requires the same saved draft. A new draft
-        cannot replace any saved result.
-        The SQLite lock is not a job lease or a real transport authorization.
+        The trusted callback is invoked once, after SQL staging/validation and
+        before commit. False rolls back without refunding an attempt. A later
+        policy change cannot veto a previously authorized commit. SQLite errors
+        propagate; a successful return means committed, not semantic acceptance.
+        Direct trusted fixture calls may omit the callback.
         """
+        if authorize is not None and not callable(authorize):
+            raise ValueError('Invalid checkpoint authorizer')
         identity = self._identity(s)
-        with self._transaction() as db:
-            c = self._verify(db)
-            self._check_bound(db, s.id, identity)
-            result = self._validated_result(db, c, s, status, text, receipt, failures)
-            old = self._decode_checkpoint(db, c, s, self._checkpoint_row(db, s.id))
-            if old == result:
-                return
-            if status == 'DRAFT' and old is not None:
-                raise ValueError('Saved result cannot be replaced by draft')
-            if status == 'ACCEPTED' and (old is None or old.status != 'DRAFT'
-                    or (old.text, old.receipt, old.failures) != (text, receipt, failures)):
-                raise ValueError('Acceptance requires the same saved draft')
-            attempt_id = receipt.attempt_id if receipt is not None else None
-            failures_json = _json(failures)
-            digest = self._result_digest(s, 1, result, failures_json)
-            db.execute('INSERT INTO result_checkpoints VALUES (?,1,?,?,?,?,?) '
-                       'ON CONFLICT(segment) DO UPDATE SET version=excluded.version, '
-                       'status=excluded.status, text=excluded.text, attempt_id=excluded.attempt_id, '
-                       'failures=excluded.failures, digest=excluded.digest',
-                       (s.id, status, text, attempt_id, failures_json, digest))
+        try:
+            with self._transaction() as db:
+                c = self._verify(db)
+                self._check_bound(db, s.id, identity)
+                result = self._validated_result(db, c, s, status, text, receipt, failures)
+                old = self._decode_checkpoint(db, c, s, self._checkpoint_row(db, s.id))
+                if old != result:
+                    if status == 'DRAFT' and old is not None:
+                        raise ValueError('Saved result cannot be replaced by draft')
+                    if status == 'ACCEPTED' and (old is None or old.status != 'DRAFT'
+                            or (old.text, old.receipt, old.failures) != (text, receipt, failures)):
+                        raise ValueError('Acceptance requires the same saved draft')
+                    attempt_id = receipt.attempt_id if receipt is not None else None
+                    failures_json = _json(failures)
+                    digest = self._result_digest(s, 1, result, failures_json)
+                    db.execute('INSERT INTO result_checkpoints VALUES (?,1,?,?,?,?,?) '
+                               'ON CONFLICT(segment) DO UPDATE SET version=excluded.version, '
+                               'status=excluded.status, text=excluded.text, attempt_id=excluded.attempt_id, '
+                               'failures=excluded.failures, digest=excluded.digest',
+                               (s.id, status, text, attempt_id, failures_json, digest))
+                if authorize is not None and not authorize():
+                    raise _CheckpointVeto()
+        except _CheckpointVeto:
+            return False
+        return True
 
     def has_previous_attempt(self, s, session):
         """An earlier session's uncompleted reservation has unknown outcome."""
