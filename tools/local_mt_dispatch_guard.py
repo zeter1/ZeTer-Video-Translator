@@ -15,6 +15,8 @@ No real network, timeout or provider implementation is supplied.
 from dataclasses import dataclass, replace
 from threading import Condition, Lock
 
+from videotranslator.translation.consent import ConsentScope, ConsentSnapshot, online_allowed
+
 
 @dataclass(frozen=True)
 class Stamp:
@@ -42,7 +44,18 @@ class Draft:
 
 
 class DispatchGuard:
-    def __init__(self, *, persist=None, persist_transaction=None):
+    def __init__(self, *, persist=None, persist_transaction=None,
+                 consent_scope=None, approved_providers=frozenset()):
+        if (type(approved_providers) is not frozenset
+                or any(type(p) is not str or not p for p in approved_providers)
+                or (consent_scope is None and approved_providers)
+                or (consent_scope is not None and
+                    (type(consent_scope) is not ConsentScope
+                     or consent_scope.kind != 'translation_job'))):
+            raise ValueError('Invalid scoped online authority')
+        self._consent_scope = consent_scope
+        self._approved_providers = approved_providers
+        self._scoped_snapshot = None
         if persist is not None and persist_transaction is not None:
             raise ValueError('Choose one persistence callback contract')
         self._lock = Lock()
@@ -63,7 +76,30 @@ class DispatchGuard:
         self._identities = {}
         self._cancelled = False
 
+    def set_scoped_consent(self, current):
+        # New runtime authority cannot be widened by legacy set_allowed.
+        if self._consent_scope is None:
+            raise PermissionError('Scoped online authority required')
+        with self._lock:
+            self._generation += 1
+            self._scoped_snapshot = (current if type(current) is ConsentSnapshot
+                                     and current.scope is self._consent_scope else None)
+            return self._generation
+
+    def check_online_admission(self, scope, provider, operation, data, *, generation=None):
+        # Bounded preflight only. Never hold the guard over blocking HTTP.
+        with self._lock:
+            if (self._cancelled or self._consent_scope is None
+                    or scope is not self._consent_scope
+                    or (generation is not None and generation != self._generation)
+                    or not online_allowed(self._scoped_snapshot, scope, provider,
+                                          operation, data, self._approved_providers)):
+                raise PermissionError('Scoped online admission denied')
+            return self._generation
+
     def set_allowed(self, providers, *, advance=False):
+        if self._consent_scope is not None:
+            raise PermissionError('Legacy allowlist cannot grant scoped online access')
         if (not isinstance(providers, frozenset)
                 or not all(isinstance(p, str) and p.strip() for p in providers)):
             raise ValueError('Expected immutable provider allowlist')
@@ -192,7 +228,8 @@ class DispatchGuard:
             raise ValueError('Foreign or invalid stamp')
         with self._lock:
             key = stamp.segment
-            if (self._cancelled or key in self._protected or key in self._restoring
+            if (self._cancelled or (provider is not None and self._consent_scope is not None)
+                    or key in self._protected or key in self._restoring
                     or self._mutation_pending(key)
                     or stamp.revision != self._revisions.get(key, 0)
                     or (_comparison is not None and
