@@ -102,7 +102,14 @@ class FrozenArgosTests(unittest.TestCase):
         from videotranslator.translation.local.argos_engine import ArgosEngine
         src = SimpleNamespace(code="en", get_translation=mock.Mock(return_value=None))
         dst = SimpleNamespace(code="ru")
-        module = SimpleNamespace(get_installed_languages=lambda: [src, dst])
+        local_provider = object()
+        class LocalRoute:
+            def __init__(self):
+                self.translate = mock.Mock()
+        settings = SimpleNamespace(ModelProvider=SimpleNamespace(OPENNMT=local_provider),
+                                   model_provider=local_provider)
+        module = SimpleNamespace(get_installed_languages=lambda: [src, dst],
+                                 settings=settings, PackageTranslation=LocalRoute)
         with mock.patch("videotranslator.translation.local.argos_engine.get_argos_translation_module",
                         return_value=module), \
              mock.patch("videotranslator.translation.local.argos_engine.enable_sentencepiece_unicode_paths"):
@@ -111,7 +118,7 @@ class FrozenArgosTests(unittest.TestCase):
             self.assertFalse(RuntimeModelManager._argos_pair_installed("en", "ru"))
             with self.assertRaisesRegex(RuntimeError, "маршрут перевода"):
                 engine.translate("Hello", "en", "ru")
-            real_route = mock.Mock()
+            real_route = LocalRoute()
             real_route.translate.return_value = "Привет"
             src.get_translation.return_value = real_route
             self.assertTrue(engine.available("en", "ru"))
