@@ -21,6 +21,7 @@ from tools.local_mt_dispatch_guard import DispatchGuard, Draft
 from tools.local_mt_job_lease import JobLifecycle, job_operation
 from tools.local_mt_fake_transport import BoundedFakeAdapter, FakeTransportFailure
 from tools.local_mt_contracts import Candidate, Segment, assess_batch
+from tools.local_mt_candidate_comparison import blocking_codes
 
 
 @dataclass
@@ -220,7 +221,13 @@ class AutoExecutor:
         kind = receipt.kind if receipt is not None else None
         provider = receipt.provider if receipt is not None else 'empty'
         epoch = receipt.generation if kind == 'online' else None
-        result = Result('STRUCTURAL_PASS', provider, c, stored.failures, kind, epoch, receipt)
+        # Older pilot drafts receive the same source-grounded veto on restore.
+        # Never reinterpret a previously accepted or manual checkpoint.
+        quality = blocking_codes(replace(s, manual_text=None), c, self.pair) if stored.status == 'DRAFT' else ()
+        failures = tuple(dict.fromkeys(stored.failures + quality))
+        blocked = stored.status == 'DRAFT' and any(code.startswith('QUALITY_') for code in failures)
+        result = Result('UNRESOLVED' if blocked else 'STRUCTURAL_PASS', provider, c,
+                        failures, kind, epoch, receipt)
         return Draft(stored.text, provider if kind == 'online' else None,
                      receipt.generation if receipt is not None else 0, stored.status, result)
 
@@ -430,7 +437,9 @@ class AutoExecutor:
                 if assess_batch((s,), (c,)):
                     failures.append('INVALID_OUTPUT')
                     continue
-                result = Result('STRUCTURAL_PASS', p, c, tuple(failures), kind,
+                quality = blocking_codes(s, c, self.pair) if self._attempt_ledger is not None else ()
+                result = Result('UNRESOLVED' if quality else 'STRUCTURAL_PASS', p, c,
+                                tuple(failures) + quality, kind,
                                 ticket.stamp.generation if kind == 'online' else None, receipt)
                 if self._guard.publish(ticket, c.text, payload=result):
                     return self.read(s.id)
