@@ -408,6 +408,7 @@ class UIBatchWorkerMixin:
                         input_path=os.path.abspath(file_path),
                         output_path=os.path.abspath(output_path),
                         success=bool(file_ok),
+                        file_status=entry["status"],
                         elapsed_sec=entry["elapsed_sec"],
                     )
                 except Exception as exc:
@@ -500,12 +501,15 @@ class UIBatchWorkerMixin:
             )
             self._problem(
                 "batch_finished",
-                level="warning" if successful < total else "info",
-                message="Пакетная обработка завершена.",
+                level="info" if successful == total or batch_state["status"] == WAITING.value else "warning",
+                message=("Пакет ожидает внешнего перевода." if batch_state["status"] == WAITING.value
+                         else "Пакетная обработка завершена."),
                 successful=successful,
                 total=total,
                 failed=failed,
                 pending=pending,
+                waiting=waiting,
+                batch_status=batch_state["status"],
                 cancelled=cancelled,
                 elapsed_sec=round(time.monotonic() - batch_started_at, 3),
                 output_dir=os.path.abspath(out_folder),

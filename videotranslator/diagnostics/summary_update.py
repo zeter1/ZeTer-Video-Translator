@@ -99,12 +99,17 @@ class ProblemSummaryMixin:
             batch = self._summary["batch"]
             index = int(details.get("file_index") or 0)
             success = bool(details.get("success"))
+            file_status = "succeeded" if success else "failed"
+            if not success and details.get("file_status") in {"WAITING_EXTERNAL_TRANSLATION", "cancelled", "missing"}:
+                file_status = details["file_status"]
+            if file_status == "WAITING_EXTERNAL_TRANSLATION":
+                self._summary["current_file"]["status"] = file_status
             for item in batch.get("files", []):
                 if int(item.get("file_index") or 0) == index:
                     item.update({
                         "input_path": details.get("input_path") or item.get("input_path") or "",
                         "output_path": details.get("output_path") or item.get("output_path") or "",
-                        "status": "succeeded" if success else "failed",
+                        "status": file_status,
                         "elapsed_sec": details.get("elapsed_sec"),
                     })
                     break
@@ -117,8 +122,11 @@ class ProblemSummaryMixin:
             successful = int(details.get("successful") or 0)
             total = int(details.get("total") or batch.get("total") or 0)
             cancelled = bool(details.get("cancelled"))
+            status = "cancelled" if cancelled else ("completed" if successful == total else "completed_with_errors")
+            if not cancelled and successful < total and details.get("batch_status") == "WAITING_EXTERNAL_TRANSLATION":
+                status = "WAITING_EXTERNAL_TRANSLATION"
             batch.update({
-                "status": "cancelled" if cancelled else ("completed" if successful == total else "completed_with_errors"),
+                "status": status,
                 "successful": successful,
                 "failed": int(details.get("failed") or 0),
                 "pending": int(details.get("pending") or 0),

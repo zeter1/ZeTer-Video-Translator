@@ -110,21 +110,22 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(self.run_job())
         self.assertFalse(registry(self.root))
 
-    def test_long_pause_adaptation_and_acceptance(self):
+    def test_long_pause_is_advisory_and_preserves_confirmation(self):
         self.assertIs(self.run_job(), WAITING)
         store, video = next(iter(registry(self.root).values()))
         first = store.read()
         store.edit_translations({x.id:"Слова" for x in first.manifest.segments}, video, 0)
         store.confirm(video, 1)
-        self.tr.build_timeline.return_value = (str(self.root/"x.wav"), [dict(duration=2,segments=[2],at=5)],10)
+        confirmed = store.read()
+        self.tr.build_timeline.return_value = (str(self.root/"x.wav"), [dict(duration=1.513,segments=[2],at=5)],9.513)
         with patch.object(Job, "require_voice"):
-            self.assertIs(self.run_job(), WAITING)
-            s = store.read()
-            self.assertFalse(s.confirmed)
-            self.assertEqual(s.plan["parts"][0]["active"], [s.manifest.segments[1].id])
-            self._assemble_with_mixer_settings.assert_not_called()
-            store.confirm(video, s.generation)
-            self.assertIs(self.run_job(), True)
+            self.assertIs(self.run_job(), True, self.logs[-8:])
+        s = store.read()
+        self.assertTrue(s.confirmed)
+        self.assertEqual(s.generation, confirmed.generation)
+        self.assertEqual(s.plan, confirmed.plan)
+        self._assemble_with_mixer_settings.assert_called_once()
+        self.assertTrue(any("Адаптация необязательна" in line for line in self.logs))
         self.transcribe_video.assert_called_once()
 
     def test_worker(self):

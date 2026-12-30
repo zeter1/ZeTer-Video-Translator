@@ -285,6 +285,23 @@ class ProblemLoggerTests(unittest.TestCase):
             self.assertEqual(summary["tts_cache"], {})
             self.assertEqual(summary["tts_voice"]["selected_voice"], "voice-two")
 
+    def test_external_wait_is_not_reported_as_failure(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.object(vt, "get_problem_logs_dir", return_value=Path(temp_dir)):
+                logger = vt.ProblemLogger()
+                logger.event("batch_started", files_count=1, files=["C:/one.mp4"])
+                logger.event("file_pipeline_started", input_path="C:/one.mp4")
+                logger.event("batch_file_finished", file_index=1, input_path="C:/one.mp4",
+                             success=False, file_status="WAITING_EXTERNAL_TRANSLATION")
+                logger.event("batch_finished", successful=0, total=1, failed=0, pending=1,
+                             waiting=1, cancelled=False, batch_status="WAITING_EXTERNAL_TRANSLATION")
+                summary = json.loads(logger.summary_path.read_text(encoding="utf-8"))
+                logger.close()
+            self.assertEqual(summary["batch"]["status"], "WAITING_EXTERNAL_TRANSLATION")
+            self.assertEqual(summary["batch"]["files"][0]["status"], "WAITING_EXTERNAL_TRANSLATION")
+            self.assertEqual(summary["batch"]["failed"], 0)
+            self.assertEqual(summary["current_file"]["status"], "WAITING_EXTERNAL_TRANSLATION")
+
     def test_repeated_problems_are_grouped_and_long_lists_report_truncation(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             directory = Path(temp_dir)

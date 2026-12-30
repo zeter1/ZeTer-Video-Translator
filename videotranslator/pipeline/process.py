@@ -1254,9 +1254,23 @@ class ProcessMixin:
             )
             self._check_cancel()
 
-            if job and job.adaptation(pause_plan):
-                self.set_progress(87, "Длинные паузы. Проверьте задание на адаптацию.")
-                return WAITING
+            # A confirmed external translation must not be invalidated by Pause Sync.
+            # Keep long pauses as a quality advisory; manual revision remains optional.
+            if job:
+                long_pauses = [p for p in (pause_plan or []) if p.get("duration", 0) >= 1.5]
+                if long_pauses:
+                    longest = max(p["duration"] for p in long_pauses)
+                    self.log(
+                        f"   ℹ️ Pause Sync: длинных пауз {len(long_pauses)}, "
+                        f"максимум {longest:.3f}с. Адаптация необязательна; продолжаем сборку MP4."
+                    )
+                    self._problem(
+                        "pause_sync_adaptation_advisory",
+                        message="Длинные паузы: адаптация перевода необязательна, сборка продолжается.",
+                        pause_count=len(long_pauses),
+                        max_pause_sec=round(longest, 3),
+                        blocking=False,
+                    )
             accepted_mix_plan = None
             if should_review_mix(self.audio_settings, mix_preview):
                 self.current_stage = "mix_preview"
