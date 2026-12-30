@@ -1,141 +1,194 @@
-**Язык / Language:** [Русский](README.md) · **English**
+<p align="center"><img src="docs/readme/banner.svg" alt="ZeTer Video Translator — Windows video translation and dubbing" width="100%"></p>
 
-# ZeTer Video Translator
+<p align="center"><a href="README.md">Русский</a> · English</p>
 
-**Watch a tutorial in your own language and keep your eyes on the demonstration.** ZeTer Video Translator turns a video on your Windows PC into an MP4 with translated narration. You can also save a separate SRT subtitle file and keep the original soundtrack quietly in the background.
+<p align="center">
+  <a href="https://github.com/zeter1/ZeTer-Video-Translator/releases/latest"><img alt="Latest release tag" src="https://img.shields.io/github/v/release/zeter1/ZeTer-Video-Translator?display_name=tag&amp;style=flat-square"></a>
+  <a href="https://github.com/zeter1/ZeTer-Video-Translator/actions/workflows/python-check.yml"><img alt="Python checks" src="https://img.shields.io/github/actions/workflow/status/zeter1/ZeTer-Video-Translator/python-check.yml?branch=main&amp;style=flat-square&amp;label=checks"></a>
+  <a href="https://github.com/zeter1/ZeTer-Video-Translator/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/zeter1/ZeTer-Video-Translator/total?style=flat-square"></a>
+  <a href="https://github.com/zeter1/ZeTer-Video-Translator/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/zeter1/ZeTer-Video-Translator?style=flat-square"></a>
+  <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square">
+</p>
 
-<a href="docs/screenshots/home.png"><img src="docs/screenshots/home.png" alt="Video translation" width="100%"></a>
+<h1 align="center">ZeTer Video Translator</h1>
+<p align="center"><strong>Watch videos in your language — with translated narration and subtitles.</strong></p>
+<p align="center"><a href="https://github.com/zeter1/ZeTer-Video-Translator/releases/latest"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-Download_EXE-167D56?style=for-the-badge&amp;logo=windows&amp;logoColor=white"></a></p>
+<p align="center"><a href="https://github.com/zeter1/ZeTer-Video-Translator/releases/latest/download/ZeTer-Video-Translator.exe">Direct EXE download</a> · <a href="https://github.com/zeter1/ZeTer-Video-Translator/releases/latest/download/ZeTer-Video-Translator.sha256.txt">SHA-256</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="https://dkoles.com">Author website</a> · <a href="https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101">Development services</a></p>
 
-<a href="docs/screenshots/editor.png"><img src="docs/screenshots/editor.png" alt="Translation editor" width="100%"></a>
+ZeTer Video Translator is a Windows application that turns local recordings into MP4 files with translated narration. Speech recognition runs on your PC, text translation takes place in an external AI service of your choice, and the application handles narration and video assembly. Use it for tutorials, courses, lectures, interviews and technical demonstrations.
 
-<a href="docs/screenshots/voices.png"><img src="docs/screenshots/voices.png" alt="Voice selection" width="100%"></a>
+> **Current workflow:** the new user-facing workflow does not require a built-in machine translation engine. You manually send the exported task to ChatGPT, Codex or Qwen and import the response. Access to or a subscription for external services is not included in the EXE.
 
-<a href="docs/screenshots/light.png"><img src="docs/screenshots/light.png" alt="Light theme" width="100%"></a>
+[Features](#features) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Updates](#updates) · [Models and requirements](#models-and-requirements) · [FAQ](#faq)
 
-[Download for Windows](https://github.com/zeter1/ZeTer-Video-Translator/releases) · [See what changed](CHANGELOG.md) · [Get help](SUPPORT.md)
+## Features
 
-## Try a short clip first
+| Feature | What it offers |
+|---|---|
+| 🎙️ Speech recognition | Whisper or TinyASR; manual selection or automatic selection based on CPU, RAM, VRAM, CUDA and installed models |
+| 🧠 External AI translation | ChatGPT / Codex / Qwen, target language selection, split tasks for long recordings |
+| 📦 File exchange | ZIP export for ChatGPT/Codex, ZIP/JSON import with structure, ID and completeness checks; a separate Qwen profile |
+| 🔊 Narration | Local Silero and Piper voices; online Microsoft Edge TTS voices with separate consent |
+| 🎬 Pause Sync | Aligns translated narration with on-screen activity |
+| 📝 Subtitles | Source and translated SRT files in the applicable assembly workflow |
+| 📁 Queue and history | Multiple videos, progress tracking, persistent translations and compatible checkpoint recovery |
+| 🔄 Updates | Stable-release checks and notifications; users replace the EXE themselves |
 
-Pick a minute of a tutorial that includes a name, a technical term and a pause. That gives you a quick way to judge the voice and timing before translating a whole course.
+## How it works
 
-1. Choose a video and a destination folder. Automatic mode translates into Russian. Use manual mode for another language or more control.
-2. Listen to a sample in **Voices**. In manual mode, enable review to compare each line with the original and correct names or terms before narration.
-3. Start the job and follow its progress in **Tasks**. Open the output folder from the completion notification and play the MP4.
+~~~mermaid
+flowchart TD
+    A["1. Add video"] --> B["2. Choose settings and ASR model"]
+    B --> C["3. Local speech recognition"]
+    C --> D["4. Export ZIP / MD task"]
+    D --> E["5. ChatGPT / Codex / Qwen: translate text"]
+    E --> F["6. Import ZIP / JSON and validate"]
+    F --> G["7. Generate narration"]
+    G --> H["8. FFmpeg + Pause Sync"]
+    H --> I["Final MP4 and subtitles"]
+~~~
 
-### When the details matter
+### Why Pause Sync?
 
-- **Software tutorials.** Replay a line next to the original video. A pronunciation dictionary lets you control how an abbreviation sounds while keeping its spelling in subtitles.
-- **Interviews.** Mix in the room sound and the speaker’s own voice at a lower volume.
-- **A series of lessons.** Queue several videos. The queue survives a restart and compatible checkpoints let interrupted jobs reuse completed work.
+A translated sentence may be longer than the original. Simply replacing the audio can cause explanations to lag behind the screen. Pause Sync uses natural pauses first, then limited speech acceleration and, when needed, temporarily freezes the video until narration finishes. The output duration may change.
 
-## Choose a Windows version
+## Quick start
 
-Open [Releases](https://github.com/zeter1/ZeTer-Video-Translator/releases) and look for the EXE and SHA-256 checksum under **Assets**. Check the release date and notes. Earlier builds may have the previous interface. The screenshots above show the source version on this branch. Windows SmartScreen may warn about an unsigned build.
+**1. Download and launch.** Open the [latest stable release](https://github.com/zeter1/ZeTer-Video-Translator/releases/latest), download the EXE, save it in a separate writable folder and launch it. The published build does not require a separate Python or FFmpeg installation; models are downloaded separately. If WebView2 is unavailable, the classic interface may open.
 
-For offline work, install the recognition model, a supported translation pair and a local Piper voice in advance. Automatic mode may send some text to online services. For sensitive recordings, verify your provider settings and work offline. The new interface uses Microsoft Edge WebView2 and falls back to the classic window if unavailable.
+**2. Prepare models.** In Models, install a suitable recognition model and a local voice. Automatic model selection uses installed models and does not download them without your action.
 
-## Run from source
+**3. Add a video.** Choose input files, an output folder, target language, voice, audio settings and recognition model. Start speech recognition and follow progress in Tasks.
 
-1. Install Python 3.10–3.13 for Windows.
-2. Install FFmpeg and FFprobe and add them to `PATH`, or place the executables next to `video_translator.py`.
-3. Download the project:
+**4. Translate text with AI.** In the AI translation list, select a video and service profile.
 
-```bash
+| Service | Export from the app | Import into the app |
+|---|---|---|
+| [ChatGPT](https://chatgpt.com/) / Codex | ZIP with START_HERE.md and tasks | ZIP with completed JSON files (or supported JSON) |
+| [Qwen](https://chat.qwen.ai/) | MD or ZIP with task parts | JSON responses following the profile instructions |
+
+For ChatGPT/Codex, upload the archive to a conversation and ask the service to follow the enclosed instructions. If the task exceeds service limits, process parts separately while preserving their identifiers. Do not edit metadata fields. For Qwen, follow the instructions in each task. External service limits change; export profiles cannot guarantee that every response fits into a single conversation.
+
+**5. Import and review.** Load the returned ZIP/JSON, check completeness and confirm the translation before assembly.
+
+**6. Get your video.** Start narration and assembly; open the output folder when the job succeeds. A short sample is a good first test.
+
+## Interface
+
+<details>
+<summary>Historical interface screenshots (before the external translation workflow update)</summary>
+
+| Main window | Editor |
+|---|---|
+| [![Main window](docs/screenshots/home.png)](docs/screenshots/home.png) | [![Editor](docs/screenshots/editor.png)](docs/screenshots/editor.png) |
+| Voices | Light theme |
+| [![Voices](docs/screenshots/voices.png)](docs/screenshots/voices.png) | [![Light theme](docs/screenshots/light.png)](docs/screenshots/light.png) |
+
+These screenshots are retained for reference and may not reflect the current interface. Follow the quick-start instructions above for the current workflow.
+</details>
+
+## Models and requirements
+
+| Component | Purpose |
+|---|---|
+| Whisper Base / Small | Local recognition; availability and speed depend on the model and hardware |
+| TinyASR | Alternative local recognition engine; check source-language support |
+| Silero / Piper | Local voice synthesis using installed voices |
+| Microsoft Edge TTS | Online narration; requires internet and consent to send text |
+| FFmpeg / FFprobe | Audio extraction, video assembly and media validation |
+
+- Windows x64; the newer interface uses Microsoft Edge WebView2 Runtime.
+- Sufficient free disk space for the EXE, models, source media, temporary WAV and output MP4.
+- A compatible CUDA GPU may accelerate supported models; CPU resources also matter.
+- Internet access is required for model downloads, external translation, online voices and update checks.
+
+Fixed minimum and recommended RAM/VRAM requirements have not been established here; performance depends on the recording, model and hardware. Verify each model and voice license before commercial use.
+
+## Updates
+
+1. Open About and check for updates, or visit [Releases](https://github.com/zeter1/ZeTer-Video-Translator/releases/latest).
+2. Download the new EXE and SHA-256 file. In PowerShell, from the download folder:
+
+~~~powershell
+Get-FileHash .\ZeTer-Video-Translator.exe -Algorithm SHA256
+~~~
+
+Compare the calculated hash with the published SHA-256 file.
+
+3. Finish active jobs and close the app. Back up the old EXE and data.
+4. Replace only the EXE; keep models, settings, translations, caches and working files. Do not delete the entire application folder.
+5. Launch the new version and check your tasks and models.
+
+Models are normally kept separately in ~/.video_translator_models; data locations depend on configuration and write permissions. See [runtime data](docs/RUNTIME_DATA.md). Update notifications do not install the EXE automatically. Windows SmartScreen may warn about an unsigned executable; verify its origin and checksum before launching.
+
+## Privacy
+
+Recognition and local voices run on the PC. Manual external AI translation sends the exported text to your chosen provider; online voices send text to the narration provider. Review confidential recordings, tasks and diagnostics before sharing. The complete workflow is not fully offline.
+
+[Security and privacy](SECURITY.md)
+
+## FAQ
+
+**Do I need an API key?** The manual external AI file-exchange workflow does not require configuring an API key inside the app. Access conditions for the external service depend on its provider.
+
+**What if the AI returns an incomplete translation?** Retry missing parts following the exported instructions and preserve the identifiers. The app checks response completeness and format.
+
+**Do I have to reinstall models after updating?** Normally not if you preserve the model store and configuration.
+
+**Can I translate long videos?** Tasks are split into parts; resource usage and service limits depend on length and model. Start with a short sample.
+
+**What if a job fails?** Keep recovery data. See [support](SUPPORT.md) or [open an issue](https://github.com/zeter1/ZeTer-Video-Translator/issues/new/choose) with version, failing stage and sanitized logs.
+
+## Development and verification
+
+<details>
+<summary>Source setup, architecture and tests</summary>
+
+Install Python 3.10–3.13 (CI uses 3.12), clone the repository and prepare dependencies:
+
+~~~powershell
 git clone https://github.com/zeter1/ZeTer-Video-Translator.git
 cd ZeTer-Video-Translator
-```
-
-4. Create an environment and install dependencies:
-
-```powershell
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
-py -m pip install --upgrade pip
-py -m pip install -r requirements.txt
-```
+python -m pip install -r requirements.txt
+python -m pip install -r requirements-optional-ai.txt
+python video_translator.py
+~~~
 
-For optional local engines, run `py -m pip install -r requirements-optional-ai.txt`. Whisper may download the selected model on first use.
+Windows helper scripts Установить_зависимости.bat and Запустить.bat are also available. Prepare FFmpeg/FFprobe as described in the [build guide](docs/WINDOWS_BUILD.md). Models are not bundled in the EXE.
 
-### Running
+~~~text
+video_translator.py    # launcher and compatibility
+videotranslator/       # recognition, UI, TTS, media, recovery
+tests/                 # regression tests
+tools/                 # build and diagnostics
+docs/                  # documentation
+~~~
 
-```powershell
-py video_translator.py
-```
+~~~powershell
+python tools/verify_project.py
+~~~
 
-You can also use `Запустить.bat`.
+[Architecture](docs/ARCHITECTURE.md) · [Verification](docs/VERIFICATION.md) · [GitHub Actions](https://github.com/zeter1/ZeTer-Video-Translator/actions) · [Windows build](docs/WINDOWS_BUILD.md)
 
-## Pause Sync
+Automated checks do not replace a real Windows end-to-end run with installed models, long videos and external services.
+</details>
 
-1. Available natural pauses after source speech are used first.
-2. Translation is moderately accelerated within the configured limit when necessary.
-3. If the phrase still does not fit, the video is temporarily paused until translated speech finishes.
+## Other ZeTer projects
 
-## Architecture
+| Project | Purpose |
+|---|---|
+| [ZeTer Video Downloader](https://github.com/zeter1/ZeTer-Video-Downloader) | Video downloads |
+| [ZeTer Media Converter](https://github.com/zeter1/ZeTer-Media-Converter) | Video and audio conversion |
+| [ZeTer Screen Recorder](https://github.com/zeter1/zeter-screen-recorder) | Screen recording |
+| [ZeTer Voice](https://github.com/zeter1/ZeTer-Voice) | Voice tools |
+| [ZeTer VoiceFlow](https://github.com/zeter1/ZeTer-VoiceFlow) | Voice utilities |
 
-Whisper transcribes speech with optional glossary hints. Translation options include MarianMT, Argos and online services. Piper, Edge TTS and gTTS provide narration. FFmpeg assembles the video and ffprobe helps verify the output.
+## Author and license
 
-```text
-video_translator.py        # compatibility launcher
-videotranslator/
-├── pipeline/              # orchestration, translation, TTS, timeline
-├── media/                 # FFmpeg/FFprobe, audio/video operations
-├── speech/                # Whisper loading
-├── network/               # retries / network-storm protection
-├── recovery/              # checkpoints and batch recovery
-├── diagnostics/           # structured diagnostics
-├── sync/                  # Pause Sync
-├── reports/
-├── tts/
-└── ui/
-tests/                     # regression tests
-tools/                     # project tooling
-docs/                      # documentation
-legacy/                    # historical implementation
-```
+**Dmitry Kolesnichenko** develops Windows applications and web services. This repository is published as a portfolio project for architecture study and source viewing; no separate open-source license is provided. Third-party components have their own terms.
 
-## Reliability
+[Website](https://dkoles.com) · [GitHub](https://github.com/zeter1) · [Development services](https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101) · [Contact](https://dkoles.com/news/dmitrij_kolesnichenko_obo_mne/2026-07-30-21#about-contact)
 
-- atomic checkpoints;
-- interrupted-job recovery;
-- reuse of completed TTS fragments;
-- bounded retries;
-- network-storm protection;
-- heartbeat reporting for long Whisper/FFmpeg stages;
-- final MP4 validation;
-- bounded cache and diagnostics storage.
-
-## Verification
-
-```powershell
-python -m compileall -q video_translator.py videotranslator tests tools
-python -m unittest discover -s tests -v
-```
-
-GitHub Actions runs compilation and the offline regression suite. Full end-to-end translation with real Whisper/TTS/FFmpeg execution requires Windows and the corresponding runtime environment.
-
-## Limitations
-
-- translation quality depends on source speech recognition quality;
-- heavily obscured speech may be missed by Whisper;
-- Edge TTS, gTTS and online translation require network access;
-- the complete media pipeline depends on FFmpeg/FFprobe;
-- CI does not download real Whisper models and does not replace end-to-end runtime verification.
-
-## Diagnostics and support
-
-- [Support and diagnostics](SUPPORT.md)
-- [Security / privacy](SECURITY.md)
-- `docs/` — architecture and operational documentation;
-- `.github/ISSUE_TEMPLATE/bug_report.yml` — structured bug report form.
-
-## License
-
-The project is published for portfolio review, architecture study, and source-code inspection. No separate open-source license is currently granted.
-
-## About the developer
-
-I’m **Dmitry Kolesnichenko**. I build Windows applications and web services for people who work with media. Two questions shaped this project. What happens when a translated sentence runs past the action on screen? And how much work is lost if a long job stops halfway through?
-
-The [timing code](videotranslator/sync/) uses pauses to give narration room. The [recovery code](videotranslator/recovery/) tracks work that can be reused. You can explore the [architecture](docs/ARCHITECTURE.md) and [tests](tests/) to see how those decisions hold up.
-
-Have a repetitive audio or video task? [See my other projects](https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101#development-projects) or [tell me about your workflow](https://dkoles.com/news/dmitrij_kolesnichenko_obo_mne/2026-07-30-21#about-contact).
+If the application is useful to you, consider starring the repository or suggesting an improvement through Issues.
