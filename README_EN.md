@@ -13,14 +13,31 @@
 <h1 align="center">ZeTer Video Translator</h1>
 <p align="center"><strong>AI-assisted video translation and dubbing</strong></p>
 <p align="center">Watch foreign-language tutorials, courses, lectures and interviews with Russian narration.</p>
-<p align="center"><a href="https://github.com/zeter1/ZeTer-Video-Translator/releases"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-Download_EXE-167D56?style=for-the-badge&amp;logo=windows&amp;logoColor=white"></a></p>
+<p align="center"><a href="https://github.com/zeter1/ZeTer-Video-Translator/releases"><img alt="Download for Windows — Releases page" src="https://img.shields.io/badge/Windows-Download_EXE-167D56?style=for-the-badge&amp;logo=windows&amp;logoColor=white"></a></p>
 <p align="center"><a href="CHANGELOG.md">Changelog</a> · <a href="https://dkoles.com">Author website</a> · <a href="https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101">Development services</a></p>
 
 ZeTer Video Translator is a Windows application that turns local recordings into MP4 files with translated narration. Speech recognition runs on your PC, text translation takes place in an external AI service of your choice, and the application handles narration and video assembly. Use it for tutorials, courses, lectures, interviews and technical demonstrations.
 
 > **Current workflow:** the new user-facing workflow does not require a built-in machine translation engine. You manually send the exported task to ChatGPT, Codex or Qwen and import the response. Access to or a subscription for external services is not included in the EXE.
 
-[Download](https://github.com/zeter1/ZeTer-Video-Translator/releases) · [Quick start](#quick-start) · [Features](#features) · [How it works](#how-it-works) · [Interface](#interface) · [Languages](#supported-languages) · [Models](#models-and-requirements) · [Updates](#updates) · [FAQ](#faq)
+[Download](https://github.com/zeter1/ZeTer-Video-Translator/releases) · [Quick start](#quick-start) · [Features](#features) · [How it works](#how-it-works) · [Interface](#interface) · [Languages](#supported-languages) · [Models](#models-and-requirements) · [Updates](#updates) · [FAQ](#faq) · [Settings](#settings-reference) · [Multiple videos](#processing-multiple-videos)
+
+## What you will get
+
+**Foreign-language source video → finished MP4 with Russian narration.** Choose a voice, review the translation before assembly and save the result to your folder. The original file is not replaced.
+
+| What you need | What the app does |
+|---|---|
+| A local video | Extracts and recognizes speech |
+| An installed ASR model and voice | Prepares text and narrates the reviewed translation |
+| Access to ChatGPT, Codex or Qwen | Exports tasks and validates returned files |
+| Free disk space | Assembles the MP4 using Pause Sync |
+
+<a href="docs/screenshots/home.png"><img src="docs/screenshots/home.png" alt="ZeTer Video Translator main window (previous interface)" width="100%"></a>
+
+*Overview image of a previous interface; button placement may have changed. The guide below uses the current labels.*
+
+**Start here:** [download for Windows](https://github.com/zeter1/ZeTer-Video-Translator/releases) → [translate your first video](#quick-start) → [adjust settings](#settings-reference).
 
 ## Who is it for?
 
@@ -53,17 +70,7 @@ ZeTer Video Translator is a Windows application that turns local recordings into
 
 The diagram below shows the full workflow, including file exchange with the AI service.
 
-~~~mermaid
-flowchart TD
-    A["1. Add video"] --> B["2. Choose settings and ASR model"]
-    B --> C["3. Local speech recognition"]
-    C --> D["4. Export ZIP / MD task"]
-    D --> E["5. ChatGPT / Codex / Qwen: translate text"]
-    E --> F["6. Import ZIP / JSON and validate"]
-    F --> G["7. Generate narration"]
-    G --> H["8. FFmpeg + Pause Sync"]
-    H --> I["Final MP4 and subtitles"]
-~~~
+<img src="docs/readme/workflow-en.svg" alt="Eight stages from adding a video to the finished MP4" width="100%">
 
 ### Why Pause Sync?
 
@@ -73,6 +80,8 @@ A translated sentence may be longer than the original. Simply replacing the audi
 
 Imagine a source segment lasting 4 seconds and a Russian narration lasting 6 seconds. Without synchronization, the translation could overlap the next segment. Pause Sync accounts for available pauses and allowed speech acceleration, and holds a frame if needed. This is an illustration, not a measured benchmark.
 
+<img src="docs/readme/pause-sync-en.svg" alt="Illustrative comparison of narration with and without Pause Sync" width="100%">
+
 ## Quick start
 
 **Goal:** produce your first video with Russian narration, from source file to finished MP4. Start with a short sample (1–2 minutes).
@@ -80,6 +89,15 @@ Imagine a source segment lasting 4 seconds and a Russian narration lasting 6 sec
 [1. Download](#step-1-download-and-launch) · [2. Models](#step-2-install-models) · [3. Videos](#step-3-add-videos) · [4. Settings](#step-4-configure-settings) · [5. Recognition](#step-5-recognize-speech) · [6. AI translation](#step-6-translate-text-with-ai) · [7. Import](#step-7-import-and-review) · [8. Assembly](#step-8-narration-and-output)
 
 The current interface uses Russian labels; the original button names are provided below to help you find them.
+
+### Before you start
+
+- [ ] Select a short test video you have permission to process.
+- [ ] Ensure there is space for models, temporary audio and the MP4.
+- [ ] Make sure you can access your chosen external AI service.
+- [ ] Create a separate output folder so you can easily find the finished video.
+
+There is no need to install every model or upload the original video to an AI service. A short test is intended to validate the workflow, not measure maximum performance.
 
 ### Step 1. Download and launch
 
@@ -105,6 +123,8 @@ Open Models («Модели»). Install at least one recognition model and, for 
 Click Install («Установить»), wait for the download and check the Installed («Установлено») status. Auto selection chooses only from installed models.
 
 **Result:** a recognition model and the chosen narration option are available.
+
+**Minimum setup for a first run:** one installed ASR model (for example Whisper Base) and one available Russian voice. Piper also needs its engine. Edge TTS does not require a local voice but needs internet access and permission to send text. An ASR model listens to the source; a voice reads the translated text.
 
 ### Step 3. Add videos
 
@@ -153,6 +173,8 @@ Choose either workflow. No API key needs to be configured in the app; you submit
 | [ChatGPT](https://chatgpt.com/) / Codex | One complete ZIP | ZIP containing the translation |
 | [Qwen](https://chat.qwen.ai/) | One MD file per new conversation | One or more JSON files |
 
+<img src="docs/readme/exchange-en.svg" alt="Two external AI file exchange routes" width="100%">
+
 #### Option A — ChatGPT / Codex (ZIP)
 
 1. Select the video and click Download ChatGPT/CODEX translation task («Скачать задание на перевод ChatGPT/CODEX»).
@@ -182,6 +204,8 @@ If the service does not provide a JSON download, copy the JSON code block and us
 
 Use Limits and terminology («Лимиты и термины») to adjust part sizes and supply names or technical terms. External service limits depend on the selected model. If a response is incomplete, first import the valid responses, then use Download missing tasks («Скачать недостающие задания») or Split into smaller parts («Разбить мельче»). There is no need to redo saved translations. Follow the new task instructions and preserve the segment identifiers.
 
+**Long video example:** if the task is split into four parts and only three responses are available, import those responses first. Then export missing tasks for the remaining segments. Four parts is illustrative; the actual number depends on text and selected limits. Do not manually combine JSON from unrelated videos or change IDs.
+
 ### Step 7. Import and review
 
 1. In AI translation, click Import completed task («Загрузить выполненное задание»).
@@ -191,6 +215,8 @@ Use Limits and terminology («Лимиты и термины») to adjust part s
 5. Select the video and click Edit text («Исправить текст») to correct errors. Compare the source and translation, paying special attention to numbers, names and technical terms. Optionally request a review by another AI.
 
 **Result:** a complete reviewed translation ready for confirmation.
+
+**Quality check before narration:** compare source and target text in the editor; correct omissions, names, numbers, commands and units. If you edit a source segment, translate it again. If you restore a previous text version, reconfirm the translation. A valid JSON structure does not prove semantic accuracy.
 
 ### Step 8. Narration and output
 
@@ -217,6 +243,16 @@ Use Limits and terminology («Лимиты и термины») to adjust part s
 
 If the problem persists, report the app version, failing stage and sanitized logs in [Issues](https://github.com/zeter1/ZeTer-Video-Translator/issues/new/choose).
 
+### Finished video checklist
+
+- [ ] The MP4 opens in a media player.
+- [ ] Russian narration is audible and comfortable.
+- [ ] Beginning, middle and end are checked; segments are not cut off.
+- [ ] The narration matches the on-screen action.
+- [ ] The source remains intact; SRT subtitles are checked if generated.
+
+If the duration differs, check synchronization first: Pause Sync may intentionally hold a frame.
+
 ## Processing multiple videos
 
 1. Add files or a folder, select the output directory and start recognition.
@@ -228,15 +264,21 @@ If the problem persists, report the app version, failing stage and sanitized log
 
 Before starting a large queue, process one short sample with the same settings. This helps you choose the voice and recognition model without reprocessing the whole folder.
 
+### Active jobs, history and recovery
+
+The **active** list in “AI translation” is not a list of every video. Completed MP4s automatically leave the active list; translated text without an MP4 remains active. “Показать завершённые” opens history; “Показать активные” returns to active jobs. “Удалить выбранные” hides selected records, and “Вернуть в список” restores hidden unfinished jobs. “Очистить завершённые” clears completed records from the working list, not the source videos.
+
+In “Задачи” (Tasks), open the finished video folder, go to the text, retry a failed or stopped task, or open its log. After restarting, check saved state and do not delete working data. Recovery depends on checkpoint compatibility.
+
+See [runtime data](docs/RUNTIME_DATA.md) and [restart recovery](docs/RESTART_RECOVERY.md).
+
 ## Interface
 
 These screenshots predate the external translation workflow update and may not reflect the current interface.
 
 ### Main window
 
-<a href="docs/screenshots/home.png"><img src="docs/screenshots/home.png" alt="Main window" width="100%"></a>
-
-Main window: choose source files and processing settings.
+[The main window is shown near the top](#what-you-will-get). Image of the previous interface.
 
 ### Translation editor
 
@@ -302,6 +344,37 @@ Fixed minimum and recommended RAM/VRAM requirements have not been established he
 On a lower-powered PC, start with a short sample, Auto or a lighter installed model. Close resource-intensive applications and check available disk space. Evaluate the result on your own recording before starting a large queue.
 
 Processing speed depends on hardware, video length, engines and settings. Comparative benchmarks and guaranteed processing times have not been published.
+
+## Settings reference
+
+Labels and ranges below were checked against the main WebView form. For a first video, start with the factory audio settings; then change one setting at a time and compare a short test.
+
+| Setting (Russian UI) | Effect | Starting point |
+|---|---|---|
+| Перевод + оригинал | Mix translated and original tracks | Off — narration only |
+| Громкость оригинала | 0–100%; enabled when keeping the original | 15% if enabled |
+| Громкость озвучки | 50–150% | 100% |
+| Прослушать микс перед сборкой MP4 | Preview a single-video mix before assembly; batch processing does not wait | Enable for a first test |
+| Максимальное ускорение речи | 1.15× more holds; 1.20× balance; 1.25× fewer holds | Factory 1.15×; try 1.20× for longer segments |
+| Убрать гул ниже | 0–220 Hz, low-frequency filtering | 55 Hz |
+| Смягчить верх | 0–16000 Hz; values below 2500 display as Off | Off |
+| Итоговая громкость | −24 to −12 LUFS | −16 LUFS |
+| Лёгкое шумоподавление | Additional noise processing | Off; try on noisy recordings |
+| По умолчанию | Reset audio settings | Use if changes make the result worse |
+
+**Practical scenarios:** for a lecture, start with narration only. For a tutorial with important interface sounds, keep the original at reduced volume. Compare 1.15× and 1.20× on the same short clip if segments are long. These are suggestions, not benchmark results.
+
+### Selecting an ASR model for your PC
+
+| Situation | Try |
+|---|---|
+| Limited free RAM or VRAM | Auto, one short clip, Whisper Base |
+| More resources available | Auto or Whisper Small; compare recognition on the same clip |
+| English, Russian or Ukrainian speech | TinyASR as a Whisper alternative |
+| Other source languages | Whisper |
+| Unsure which model to install | Start with Whisper Base; Auto does not download models |
+
+Performance depends on the hardware, recording and engine. A short test does not guarantee large-batch performance; universal benchmarks have not been published.
 
 ## Updates
 
