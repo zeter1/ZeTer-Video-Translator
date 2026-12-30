@@ -1,10 +1,49 @@
 """Blocking prompts for the Tk owner thread, independent of WebView2 callbacks."""
 from __future__ import annotations
 
+import ctypes
+import sys
 import tkinter as tk
 from tkinter import ttk, messagebox as native
 
 from .surfaces import palette, configure_styles, rounded, cross, badge
+
+
+def _attach_native_owner(popup, owner):
+    """Tk's borderless Windows wrappers can ignore wm transient ownership.
+
+    Use a real HWND owner, not a global topmost flag: Windows then keeps the
+    prompt above its application, including after switching applications.
+    """
+    if sys.platform != "win32":
+        return
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    ptr = ctypes.c_void_p
+    user.GetAncestor.argtypes = [ptr, ctypes.c_uint]
+    user.GetAncestor.restype = ptr
+    user.GetWindow.argtypes = [ptr, ctypes.c_uint]
+    user.GetWindow.restype = ptr
+    hwnd = user.GetAncestor(popup.winfo_id(), 2)  # GA_ROOT: Tk wrapper
+    parent = user.GetAncestor(owner.winfo_id(), 2)
+    if not hwnd or not parent or hwnd == parent:
+        raise OSError("Invalid modal window handles")
+    if user.GetWindow(hwnd, 4) == parent:  # GW_OWNER
+        return
+    set_owner = getattr(user, "SetWindowLongPtrW", None) or user.SetWindowLongW
+    set_owner.argtypes = [ptr, ctypes.c_int, ctypes.c_ssize_t]
+    set_owner.restype = ctypes.c_ssize_t
+    ctypes.set_last_error(0)
+    set_owner(hwnd, -8, parent)  # GWLP_HWNDPARENT for a top-level window
+    error = ctypes.get_last_error()
+    if user.GetWindow(hwnd, 4) != parent:
+        raise OSError(error, "Could not establish native modal ownership")
+
+
+def _exists(window):
+    try:
+        return bool(window.winfo_exists())
+    except tk.TclError:
+        return False
 
 
 def _open(method, kind, title, message, parent=None, **kw):
@@ -103,20 +142,28 @@ def _open(method, kind, title, message, parent=None, **kw):
     previous = owner.grab_current()
     was_disabled = owner.attributes("-disabled")
     try:
-        owner.attributes("-disabled", True)
         popup.deiconify()
         popup.update_idletasks()
+        try:
+            _attach_native_owner(popup, owner)
+        except (OSError, tk.TclError):
+            # Never disable a window behind an unowned prompt. Fall back to
+            # Tk's platform dialog with explicit parent and the same result.
+            popup.destroy()
+            return getattr(native, method)(title, message, parent=owner, **kw)
+        owner.attributes("-disabled", True)
         rounded(popup, width, height)
         popup.lift()
         popup.grab_set()
         focus.focus_force()
         owner.wait_window(popup)
     finally:
-        if not view.app._closing and owner.winfo_exists():
+        if _exists(popup):
+            popup.destroy()
+        if not view.app._closing and _exists(owner):
             owner.attributes("-disabled", was_disabled)
-            if previous is not None and previous.winfo_exists():
+            if previous is not None and _exists(previous):
                 previous.grab_set()
-            owner.lift()
     return chosen if ask else "ok"
 
 
