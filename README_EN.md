@@ -11,7 +11,7 @@
 </p>
 
 <h1 align="center">ZeTer Video Translator</h1>
-<p align="center"><strong>Watch videos in your language — with translated narration and subtitles.</strong></p>
+<p align="center"><strong>Translate video transcripts into your language and create Russian narration.</strong></p>
 <p align="center"><a href="https://github.com/zeter1/ZeTer-Video-Translator/releases/latest"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-Download_EXE-167D56?style=for-the-badge&amp;logo=windows&amp;logoColor=white"></a></p>
 <p align="center"><a href="https://github.com/zeter1/ZeTer-Video-Translator/releases/latest/download/ZeTer-Video-Translator.exe">Direct EXE download</a> · <a href="https://github.com/zeter1/ZeTer-Video-Translator/releases/latest/download/ZeTer-Video-Translator.sha256.txt">SHA-256</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="https://dkoles.com">Author website</a> · <a href="https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101">Development services</a></p>
 
@@ -26,9 +26,9 @@ ZeTer Video Translator is a Windows application that turns local recordings into
 | Feature | What it offers |
 |---|---|
 | 🎙️ Speech recognition | Whisper or TinyASR; manual selection or automatic selection based on CPU, RAM, VRAM, CUDA and installed models |
-| 🧠 External AI translation | ChatGPT / Codex / Qwen, target language selection, split tasks for long recordings |
+| 🧠 External AI translation | ChatGPT / Codex / Qwen, target language selection for text, split tasks for long recordings |
 | 📦 File exchange | ZIP export for ChatGPT/Codex, ZIP/JSON import with structure, ID and completeness checks; a separate Qwen profile |
-| 🔊 Narration | Local Silero and Piper voices; online Microsoft Edge TTS voices with separate consent |
+| 🔊 Narration | Russian narration: local Silero and Piper voices; online Microsoft Edge TTS voices with separate consent |
 | 🎬 Pause Sync | Aligns translated narration with on-screen activity |
 | 📝 Subtitles | Source and translated SRT files in the applicable assembly workflow |
 | 📁 Queue and history | Multiple videos, progress tracking, persistent translations and compatible checkpoint recovery |
@@ -54,24 +54,147 @@ A translated sentence may be longer than the original. Simply replacing the audi
 
 ## Quick start
 
-**1. Download and launch.** Open the [latest stable release](https://github.com/zeter1/ZeTer-Video-Translator/releases/latest), download the EXE, save it in a separate writable folder and launch it. The published build does not require a separate Python or FFmpeg installation; models are downloaded separately. If WebView2 is unavailable, the classic interface may open.
+**Goal:** produce your first video with Russian narration, from source file to finished MP4. Start with a short sample (1–2 minutes).
 
-**2. Prepare models.** In Models, install a suitable recognition model and a local voice. Automatic model selection uses installed models and does not download them without your action.
+[1. Download](#step-1-download-and-launch) · [2. Models](#step-2-install-models) · [3. Videos](#step-3-add-videos) · [4. Settings](#step-4-configure-settings) · [5. Recognition](#step-5-recognize-speech) · [6. AI translation](#step-6-translate-text-with-ai) · [7. Import](#step-7-import-and-review) · [8. Assembly](#step-8-narration-and-output)
 
-**3. Add a video.** Choose input files, an output folder, target language, voice, audio settings and recognition model. Start speech recognition and follow progress in Tasks.
+The current interface uses Russian labels; the original button names are provided below to help you find them.
 
-**4. Translate text with AI.** In the AI translation list, select a video and service profile.
+### Step 1. Download and launch
 
-| Service | Export from the app | Import into the app |
+1. Open the [latest stable release](https://github.com/zeter1/ZeTer-Video-Translator/releases/latest).
+2. Download [ZeTer-Video-Translator.exe](https://github.com/zeter1/ZeTer-Video-Translator/releases/latest/download/ZeTer-Video-Translator.exe).
+3. Create a separate writable folder, for example `D:\ZeTer Video Translator`, place the EXE inside and launch it.
+
+The published standalone build does not require separate Python or FFmpeg installations. Models are downloaded separately. The classic interface may open if WebView2 is unavailable. If Windows warns you, verify the file origin and SHA-256 as described in [Updates](#updates).
+
+**Result:** the main application window is open.
+
+### Step 2. Install models
+
+Open Models («Модели»). Install at least one recognition model and, for local Russian narration, a compatible voice and its engine.
+
+| Component | Purpose |
+|---|---|
+| Whisper Base / Small | Multilingual speech recognition |
+| TinyASR | Alternative for English, Russian and Ukrainian |
+| Silero or Piper | Local Russian narration; install the Piper engine too if required |
+| Microsoft Edge TTS | Online narration; internet and consent to send text are required |
+
+Click Install («Установить»), wait for the download and check the Installed («Установлено») status. Auto selection chooses only from installed models.
+
+**Result:** a recognition model and the chosen narration option are available.
+
+### Step 3. Add videos
+
+1. Click Choose video («Выбрать видео») or Add folder («Добавить папку»).
+2. Select one or more files. Supported formats include MP4, MOV, MKV, AVI, WebM, TS and FLV.
+3. Check the source list. Removing an entry does not delete the source file.
+4. Set an output folder with sufficient free disk space.
+
+**Result:** videos and the destination folder are selected.
+
+### Step 4. Configure settings
+
+For your first run, leave audio settings at their defaults and fill in the main fields from top to bottom.
+
+| Setting | Recommendation |
+|---|---|
+| Source language («Язык видео») | Detected automatically |
+| Target language («Перевести на») | Russian for narrated video; other languages for text translation |
+| Narration voice («Голос озвучки») | Choose an installed local voice or an online Edge voice |
+| Speech recognition («Распознавание речи») | Auto, based on hardware and installed models |
+| Output folder («Папка результата») | Choose where to save the finished video |
+| Translation + original («Перевод + оригинал») | Enable to keep the original soundtrack in the background |
+| Original/narration volume | Adjust the audio balance |
+| Maximum speech speed | Start with the balanced 1.20× setting |
+| Preview mix before MP4 assembly | Enable to check audio for a single video |
+
+> [!IMPORTANT]
+> The current interface supports narration in Russian only. Text translation is available for other target languages. TinyASR supports English, Russian and Ukrainian; choose Whisper for other source languages.
+
+Pause Sync uses available pauses and can hold a video frame to avoid cutting off narration. The output duration may differ from the original.
+
+### Step 5. Recognize speech
+
+1. Click Recognize speech («Распознать речь»), or Add to queue («Добавить в очередь») if processing is already active.
+2. Follow progress in Tasks («Задачи»). The application extracts and recognizes speech locally.
+3. When recognition finishes, open AI translation («Перевод с ИИ») in Tasks and select the video.
+
+**Result:** the source speech is transcribed; translation has not yet been performed.
+
+### Step 6. Translate text with AI
+
+Choose either workflow. No API key needs to be configured in the app; you submit the exported task to the service yourself.
+
+| Service | Send to AI | Import into the app |
 |---|---|---|
-| [ChatGPT](https://chatgpt.com/) / Codex | ZIP with START_HERE.md and tasks | ZIP with completed JSON files (or supported JSON) |
-| [Qwen](https://chat.qwen.ai/) | MD or ZIP with task parts | JSON responses following the profile instructions |
+| [ChatGPT](https://chatgpt.com/) / Codex | One complete ZIP | ZIP containing the translation |
+| [Qwen](https://chat.qwen.ai/) | One MD file per new conversation | One or more JSON files |
 
-For ChatGPT/Codex, upload the archive to a conversation and ask the service to follow the enclosed instructions. If the task exceeds service limits, process parts separately while preserving their identifiers. Do not edit metadata fields. For Qwen, follow the instructions in each task. External service limits change; export profiles cannot guarantee that every response fits into a single conversation.
+#### Option A — ChatGPT / Codex (ZIP)
 
-**5. Import and review.** Load the returned ZIP/JSON, check completeness and confirm the translation before assembly.
+1. Select the video and click Download ChatGPT/CODEX translation task («Скачать задание на перевод ChatGPT/CODEX»).
+2. Save the ZIP archive. **Do not extract it for the normal workflow.**
+3. Click Open ChatGPT («Открыть ChatGPT») or open the chosen service yourself.
+4. Start a new conversation, attach the entire ZIP and send it. If needed, add:
 
-**6. Get your video.** Start narration and assembly; open the output folder when the job succeeds. A short sample is a good first test.
+   > Follow the instructions inside the archive. Translate every part into the specified language and return a completed ZIP archive for import into ZeTer Video Translator. Preserve the task structure and identifiers.
+
+5. Download the returned translation ZIP. Do not edit its metadata fields or manually modify JSON.
+
+**Result:** a completed ZIP ready for import. You do not need to upload the original video; the AI needs the exported text task.
+
+#### Option B — Qwen (MD → JSON)
+
+1. Click Download Qwen translation task («Скачать задание на перевод Qwen»).
+2. Save the MD file for a short video; extract the ZIP if the program generated multiple parts.
+3. Open [Qwen](https://chat.qwen.ai/) and start a new conversation.
+4. Attach one MD file and send it. Save the resulting JSON according to the task instructions.
+5. For multiple parts, use a separate new conversation for each MD file and save all responses.
+
+If the service does not provide a JSON download, copy the JSON code block and use Paste JSON from clipboard («Вставить JSON из буфера обмена») in the app.
+
+**Result:** all returned JSON files are ready to import.
+
+#### Long videos or truncated responses
+
+Use Limits and terminology («Лимиты и термины») to adjust part sizes and supply names or technical terms. External service limits depend on the selected model. If a response is incomplete, first import the valid responses, then use Download missing tasks («Скачать недостающие задания») or Split into smaller parts («Разбить мельче»). There is no need to redo saved translations. Follow the new task instructions and preserve the segment identifiers.
+
+### Step 7. Import and review
+
+1. In AI translation, click Import completed task («Загрузить выполненное задание»).
+2. Select the completed ZIP from ChatGPT/Codex or one or more JSON files from Qwen.
+3. The app checks structure, IDs and completeness. Review the summary before saving.
+4. Check the segments («Реплики») column. Every segment must have a translation. Download missing tasks if any are absent.
+5. Select the video and click Edit text («Исправить текст») to correct errors. Compare the source and translation, paying special attention to numbers, names and technical terms. Optionally request a review by another AI.
+
+**Result:** a complete reviewed translation ready for confirmation.
+
+### Step 8. Narration and output
+
+1. Select a video with a complete reviewed Russian translation.
+2. Click Narrate and assemble («Озвучить и собрать») and confirm. Online narration requires separate consent.
+3. Monitor narration, synchronization and assembly in Tasks. If you enabled mix preview for a single video, check the audio balance before assembly.
+4. After successful completion, open the selected output folder and play the MP4. SRT subtitles are also available in the applicable workflow.
+5. Check the beginning, middle and end of the video for intelligible narration aligned with on-screen activity.
+
+**Result:** a finished video with new narration. The original file remains intact.
+
+### Troubleshooting
+
+| Situation | What to do |
+|---|---|
+| Recognition button unavailable | Add a video, select the output folder, and check models and voice |
+| Recognition is slow | Use Auto or a lighter installed model; check CPU/GPU load and memory |
+| AI returned plain text instead of a file | Request the file format specified in the task; Qwen JSON can also be pasted |
+| Archive rejected | Use the response matching the selected task; check format and preserve identifiers |
+| Translation incomplete | Import received responses and download only the missing tasks |
+| Narration unavailable | Check that the target is Russian, the voice and engine are available, and translation is complete |
+| Processing interrupted | Keep working data; after restarting, check Tasks and available recovery |
+| New version available | Follow [Updates](#updates) without deleting models or data |
+
+If the problem persists, report the app version, failing stage and sanitized logs in [Issues](https://github.com/zeter1/ZeTer-Video-Translator/issues/new/choose).
 
 ## Interface
 
