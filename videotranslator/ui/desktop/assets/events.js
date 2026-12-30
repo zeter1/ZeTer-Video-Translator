@@ -17,13 +17,14 @@ document.addEventListener('keydown',e=>{
 $dlg.addEventListener('cancel',e=>{e.preventDefault();closeBox()})
 const updates={
  state:showState,form:settingsChanged,status:refreshStatus,
+ exchange:showExchange,exchangeDone:()=>{if(opened==='exchange')closeBox();go('queue');note('Перевод подтверждён. Следите за озвучкой и сборкой здесь.')},
  files:files=>{
    s.files=files
    if(!files.some(f=>f.id===s.current))s.current=files[0]?.id||''
    if(view==='home')render()
  },
  clip:updateClip,tasks:updateJobs,queued:()=>{s.jobFilter='all';go('queue');note('Задание сохранено в очереди.')},
- catalog:p=>{catalog=p;if(view==='models'||view==='voices'&&s.library==='voices')render()},
+ catalog:p=>{catalog=p;if(view==='home')$('.setup').outerHTML=options();if(view==='models'||view==='voices'&&s.library==='voices')render()},
  logs:events=>{
    const had=s.events.length
    s.events=s.events.concat(events).slice(-2000)

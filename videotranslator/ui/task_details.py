@@ -10,6 +10,7 @@ from typing import Callable
 
 
 _TASK_STATUS_LABELS = {
+    "WAITING_EXTERNAL_TRANSLATION": "Ожидает перевода",
     "queued": "В очереди",
     "running": "Переводится",
     "interrupted": "Будет продолжена",
@@ -19,6 +20,7 @@ _TASK_STATUS_LABELS = {
 }
 
 _FILE_STATUS_LABELS = {
+    "WAITING_EXTERNAL_TRANSLATION": "Ожидает перевода",
     "pending": "Ожидает",
     "processing": "Переводится",
     "succeeded": "Готово",

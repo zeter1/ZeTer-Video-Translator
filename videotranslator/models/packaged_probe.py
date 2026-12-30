@@ -32,11 +32,6 @@ def configure_probe_environment():
 def run_model_probe(root):
     from videotranslator.models.catalog import get_model
     from videotranslator.models.manager_v8 import RuntimeModelManager
-    from videotranslator.translation.local.argos_engine import (
-        ArgosEngine, OfflineArgosSentencizer, find_argos_translation,
-        get_argos_translation_module,
-    )
-    from videotranslator.translation.local.marian_engine import MarianEngine
     from videotranslator.tts.piper import PiperVoice
     report = {"frozen": bool(getattr(sys, "frozen", False)), "checks": {}}
     path = root / "model-self-test.json"
@@ -60,30 +55,6 @@ def run_model_probe(root):
         if not status["installed"] or status["integrity"] != "ok":
             raise RuntimeError(f"Installation failed: {status}")
         return status
-    def translate_argos():
-        import argostranslate.settings
-        if Path(argostranslate.settings.package_data_dir).resolve() != (root / "argos packages").resolve():
-            raise RuntimeError("Argos store is not isolated")
-        install("argos-en-ru")
-        engine = ArgosEngine()
-        if not engine.available("en", "ru"):
-            raise RuntimeError("Argos installed a package but did not construct a translation route")
-        route = find_argos_translation(get_argos_translation_module(), "en", "ru")
-        underlying = getattr(route, "underlying", None)
-        if not isinstance(getattr(underlying, "sentencizer", None), OfflineArgosSentencizer):
-            raise RuntimeError("Argos is not using the offline sentence splitter")
-        text = engine.translate("Hello world. This is a test.", "en", "ru")
-        if not re.search("[А-Яа-яЁё]", text):
-            raise RuntimeError(f"Argos returned no Russian text: {text!r}")
-        if len(OfflineArgosSentencizer(None).split_sentences("Hello world. This is a test.")) != 2:
-            raise RuntimeError("Argos sentence splitter did not preserve both sentences")
-        return {"text": text, "sentence_splitter": "offline_bounded"}
-    def translate_marian():
-        status = install("marian-en-ru")
-        text = MarianEngine(status["path"]).translate("Hello world. This is a test.", "en", "ru")
-        if not re.search("[А-Яа-яЁё]", text):
-            raise RuntimeError(f"Marian returned no Russian text: {text!r}")
-        return {"text": text}
     def synthesize(slug):
         item = get_model(f"piper-{slug}-ru")
         status = install(item["id"])
@@ -94,8 +65,6 @@ def run_model_probe(root):
         if frames <= 0 or rate <= 0:
             raise RuntimeError("Empty PCM audio")
         return {"frames": frames, "sample_rate": rate}
-    check("argos-en-ru", translate_argos)
-    check("marian-en-ru", translate_marian)
     for slug in ("dmitri", "denis", "irina", "ruslan"):
         check(f"piper-{slug}-ru", lambda slug=slug: synthesize(slug))
     return 0 if all(row["status"] == "PASS" for row in report["checks"].values()) else 1

@@ -1,7 +1,7 @@
 """Runtime installer/verifier for optional local translation and TTS models.
 
-Large downloads are always explicit UI actions, except Argos language pairs that
-may be installed on demand when the user enabled auto-install in settings.
+Translation jobs only inspect installed models. Downloads belong to explicit
+model actions, not legacy auto-install settings.
 """
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 from videotranslator.core.settings_io import atomic_write_json, read_json
 from videotranslator.core.process_flags import no_console_creationflags
 from videotranslator.models.catalog import MARIAN_MODEL_FILES, get_catalog, get_model
+from videotranslator.translation.consent import model_action_allowed
 
 
 class ModelRuntimeImportError(RuntimeError):
@@ -1069,23 +1070,45 @@ class RuntimeModelManager:
                 })
         return {"checked": True, "items": items, "errors": errors}
 
-    def update_if_needed(self, model_id: str, *, progress_cb=None) -> dict:
+    def update_if_needed(self, model_id: str, *, progress_cb=None,
+                         consent_scope=None, current_consent=None) -> dict:
         """Keep an already-installed catalog item healthy without redownloading it blindly.
 
         A voice is checksum-verified.  Other managed model data is refreshed only
         when a manifest from an earlier application/catalog version no longer
         matches the current catalog definition. Existing installs created before
         manifests were introduced are adopted after a successful local verification.
+
+        MT maintenance reports missing/update candidates without permission. A
+        repair requires a live, exact model-action grant supplied by a trusted
+        caller. This is admission to install, not cancellation of in-flight I/O.
+        Catalog changes require a separate explicit update action. TTS behavior
+        is unchanged.
         """
         with self._install_lock:
             item = get_model(model_id)
             current = self.status(model_id)
             manifest = self._read_manifest(item)
+            is_translation = item.get("type") == "translation"
+
+            def repair_allowed():
+                if not is_translation:
+                    return True
+                try:
+                    snapshot = current_consent() if callable(current_consent) else None
+                    return model_action_allowed(snapshot, consent_scope, model_id, "repair")
+                except Exception:
+                    return False
+
             if not current["installed"]:
                 if not manifest:
                     return {**current, "maintenance_action": "not_installed"}
+                if not repair_allowed():
+                    return {**current, "maintenance_action": "repair_needed"}
                 if progress_cb:
                     progress_cb(f"{item['name']}: ранее установленный компонент неполон, восстанавливаю…")
+                if not repair_allowed():
+                    return {**current, "maintenance_action": "repair_needed"}
                 repaired = self.install(model_id, progress_cb=progress_cb, force=True)
                 return {**repaired, "maintenance_action": "repaired"}
 
@@ -1116,6 +1139,8 @@ class RuntimeModelManager:
                 current = verified
 
             if manifest and self._catalog_changed(item):
+                if is_translation:
+                    return {**current, "maintenance_action": "update_available"}
                 if progress_cb:
                     progress_cb(f"{item['name']}: обнаружена новая версия каталога, обновляю…")
                 refreshed = self.install(model_id, progress_cb=progress_cb, force=True)

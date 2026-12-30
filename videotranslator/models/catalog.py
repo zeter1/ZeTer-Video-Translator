@@ -66,7 +66,7 @@ MODELS = [
         "size_download_mb": 34.1,
         "size_disk_mb": 85,
         "offline": True,
-        "quality": "Быстрый локальный TTS",
+        "quality": "Озвучивает текст на компьютере. Для работы нужен один голос Piper.",
         "recommended": True,
         "license_note": "GPL-3.0 движок; голоса имеют свои лицензии",
         "pip": "piper-tts==1.8.0",
@@ -96,7 +96,9 @@ for slug, display, sha256, config_sha256 in _PIPER_RU:
         "size_disk_mb": 64,
         "size_note": "63.3 МБ голос; +34.1 МБ Piper Engine при первой установке",
         "offline": True,
-        "quality": "Хорошее локальное нейроголосовое",
+        "quality": (f"Читает русский перевод голосом «{display}». Нужен движок Piper."
+                    if slug in ("dmitri", "denis") else
+                    f"Русский голос «{display}» для прослушивания образцов. Для сборки выберите Дениса или Дмитрия."),
         "recommended": slug in {"dmitri", "irina"},
         "license_note": "MIT (rhasspy/piper-voices)",
         "filename": filename,

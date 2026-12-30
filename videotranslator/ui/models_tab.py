@@ -33,6 +33,9 @@ class UIModelsMixin:
         """Only catalog entries or a detected language code may be installed."""
         if self._closing:
             return
+        if getattr(self, "_external_only", False) and (model_id == "argos-route" or any(
+                m["id"] == model_id and m["type"] == "translation" for m in get_catalog())):
+            return
         key = (model_id, language)
         offered = self.__dict__.setdefault("_model_offers", set())
         if key in offered:
@@ -80,15 +83,17 @@ class UIModelsMixin:
 
     def _build_ai_models_panel(self, parent):
         self.runtime_model_manager = RuntimeModelManager()
+        self._external_only = True
+        self._model_updates = {}
+        self._asr_updates = {}
 
-        intro = ttk.LabelFrame(parent, text="Hybrid AI v9 — локальные переводчики и голоса", padding=10)
+        intro = ttk.LabelFrame(parent, text="Локальное распознавание и озвучка", padding=10)
         intro.pack(fill="x", padx=10, pady=(10, 5))
         ttk.Label(
             intro,
             text=(
-                "Основной режим: локальный перевод → проверка качества → Google Repair только для "
-                "подозрительных фрагментов. Первичная установка моделей и голосов выполняется вручную; "
-                "после установки они сохраняются постоянно и повторно не скачиваются без необходимости."
+                "Речь распознаётся на компьютере. Для перевода откройте «Перевод с ИИ». "
+                "Вручную загрузите текст задания в чат и верните ответ в программу."
             ),
             wraplength=720,
             foreground="#1565c0",
@@ -98,7 +103,7 @@ class UIModelsMixin:
                 intro,
                 text=(
                     "EXE-режим: Python-движки должны быть встроены при сборке. "
-                    "Из этой вкладки после этого устанавливаются/обновляются модели, языковые пакеты и голоса."
+                    "Из этой вкладки после этого устанавливаются/обновляются движок и голоса."
                 ),
                 wraplength=720,
                 foreground="#6a1b9a",
@@ -113,56 +118,9 @@ class UIModelsMixin:
         self.var_auto_update_local_ai = tk.BooleanVar(value=True)
         options = ttk.Frame(intro)
         options.pack(fill="x", pady=(8, 0))
-        ttk.Label(options, text="Качество перевода текста: offline / fast / smart / max").pack(anchor="w")
-        quality = ttk.Combobox(options, textvariable=self.var_translation_quality,
-                               values=("offline", "fast", "smart", "max"), state="readonly")
-        quality.pack(anchor="w")
-        quality.bind("<<ComboboxSelected>>", lambda _event: self.save_settings())
-        profile_labels = {"auto": "Автоматически", "general": "Общая",
-                          "music": "Музыка", "it": "IT и технологии",
-                          "education": "Образование", "business": "Бизнес",
-                          "video-games": "Видеоигры"}
-        profile_row = ttk.Frame(options)
-        profile_row.pack(fill="x", pady=(3, 0))
-        ttk.Label(profile_row, text="Тематика:").pack(side="left")
-        profile_button = ttk.Menubutton(profile_row, text=profile_labels["auto"])
-        profile_menu = tk.Menu(profile_button, tearoff=False)
-        profile_button.configure(menu=profile_menu)
-        profile_button.pack(side="left", padx=6)
-        def select_profile(profile):
-            self.var_translation_profile.set(profile)
-            self.save_settings()
-        for profile, label in profile_labels.items():
-            profile_menu.add_command(label=label, command=lambda p=profile: select_profile(p))
-        self.var_translation_profile.trace_add("write", lambda *_: profile_button.configure(
-            text=profile_labels.get(self.var_translation_profile.get(), profile_labels["auto"])))
-        consent = ttk.Checkbutton(options,
-            text="Smart: разрешить отправку соседних реплик в Google",
-            variable=self.var_translation_context_online_consent, command=self.save_settings)
-        consent.pack(anchor="w")
-        _bind_translation_quality_controls(self, profile_button, consent)
-        ttk.Label(options, text="Fast сохраняет прежний перевод. Auto: для языков кроме английского — общая тема. "
-                  "Без согласия Smart отправляет только нужные для исправления реплики. "
-                  "Offline запрещает сетевой перевод текста, но не обязательно сеть для распознавания/озвучки.",
-                  wraplength=720).pack(anchor="w")
-        ttk.Checkbutton(
-            options,
-            text="Локальный перевод — основной; Google только чинит проблемные сегменты",
-            variable=self.var_hybrid_local_first,
-            command=self.save_settings,
-        ).pack(anchor="w")
-        ttk.Checkbutton(
-            options,
-            text="После определения языка автоматически ставить недостающий маршрут Argos (при необходимости через English)",
-            variable=self.var_auto_install_argos,
-            command=self.save_settings,
-        ).pack(anchor="w")
-        ttk.Checkbutton(
-            options,
-            text="При шторме Edge TTS использовать установленный локальный Piper до gTTS",
-            variable=self.var_local_piper_fallback,
-            command=self.save_settings,
-        ).pack(anchor="w")
+        from .speech_models import show
+        ttk.Button(options, text="Распознавание речи · Whisper и TinyASR",
+                   command=lambda: show(self)).pack(anchor="w", pady=4)
         ttk.Checkbutton(
             options,
             text="При запуске проверять установленные модели/голоса и предлагать обновление или восстановление",
@@ -199,7 +157,7 @@ class UIModelsMixin:
         headings = {
             "name": "Модель / голос",
             "type": "Тип",
-            "quality": "Качество",
+            "quality": "Назначение",
             "download": "Загрузка",
             "disk": "На диске",
             "status": "Состояние",
@@ -248,11 +206,25 @@ class UIModelsMixin:
         self._startup_model_check_started = True
         self._startup_scan_busy = True
         self._set_model_buttons_busy(True)
-        self.lbl_model_action.config(text="При запуске проверяю установленные модели и голоса. Ничего не скачиваю…")
+        self.lbl_model_action.config(text="Проверяю модели и версии компонентов. Установка только после подтверждения.")
 
         def run():
             try:
                 result = self.runtime_model_manager.startup_scan_installed_updates()
+                from .speech_models import check_updates
+                result["asr"] = check_updates(threading.Event())
+                from videotranslator.speech import node_runtime as node
+                current = node.find()
+                release = getattr(self, "_node_release", node.PIN)
+                if manual or current:
+                    try:
+                        release = node.latest()
+                    except (OSError, ValueError):
+                        result["errors"] = list(result.get("errors") or []) + [
+                            {"model_id":"node", "error":"Не удалось проверить версию на nodejs.org"}]
+                result["node_release"] = release
+                if current and current[0] < release.version:
+                    result["asr"]["node"] = "update"
             except Exception as exc:
                 result = {
                     "checked": False,
@@ -278,7 +250,8 @@ class UIModelsMixin:
 
     def _finish_startup_model_scan(self, result: dict):
         self._startup_scan_busy = False
-        items = list(result.get("items") or [])
+        excluded = {m["id"] for m in get_catalog() if m.get("type") == "translation"}
+        items = [m for m in result.get("items") or [] if m.get("model_id") not in excluded]
         errors = list(result.get("errors") or [])
         scan_mode = str(result.get("scan_mode") or "full")
         actionable = [
@@ -287,6 +260,19 @@ class UIModelsMixin:
         ]
         app_update = [row for row in items if row.get("action") == "app_update_required"]
 
+        self._model_updates = {r["model_id"]:r["action"] for r in actionable}
+        if "node_release" in result:
+            self._node_release = result["node_release"]
+        self._asr_updates = result.get("asr", {})
+        if self._asr_updates and not self._closing:
+            from .speech_models import MODELS, show
+            names = ", ".join(MODELS[k][0] for k in self._asr_updates)
+            show_topmost_notification(self.root, "Обновление распознавания",
+                names+" · откройте «Модели» и нажмите «Обновить».",
+                action=("Выбрать модель", lambda: show(self)))
+        if app_update and not getattr(self, "_closing", False):
+            show_topmost_notification(self.root, "Доступно обновление движка",
+                                       "Для обновления Piper потребуется новая версия программы.")
         if errors:
             self._problem(
                 "local_ai_startup_check_partial",
@@ -296,7 +282,9 @@ class UIModelsMixin:
             )
 
         if not actionable:
-            if app_update:
+            if self._asr_updates:
+                self.lbl_model_action.config(text="Есть обновления. Откройте «Модели» и нажмите «Обновить».")
+            elif app_update:
                 names = ", ".join(row.get("name", row.get("model_id", "")) for row in app_update[:4])
                 self.lbl_model_action.config(
                     text=f"Для встроенного движка требуется новая версия программы: {names}. Модели/голоса останутся сохранены."
@@ -322,7 +310,7 @@ class UIModelsMixin:
 
         lines = []
         total_mb = 0.0
-        for row in actionable[:8]:
+        for row in actionable:
             verb = "восстановить" if row.get("action") == "repair_needed" else "обновить"
             lines.append(f"• {row.get('name', row.get('model_id', ''))} — {verb}")
             total_mb += float(row.get("size_download_mb") or 0)
@@ -337,12 +325,7 @@ class UIModelsMixin:
             + f"\n\nМаксимальная повторная загрузка: примерно {total_mb:g} МБ."
             + "\nУстановленные модели и голоса сохраняются между запусками.\n\nОбновить сейчас?"
         )
-        if hasattr(self, "var_auto_ru") and self.var_auto_ru.get():
-            self.lbl_model_action.config(text=f"Доступно обновлений: {len(actionable)}. Их можно установить после перевода.")
-            self.refresh_ai_models()
-            self._set_model_buttons_busy(False)
-            return
-        if not messagebox.askyesno("Обновления локального AI", prompt):
+        if not messagebox.askyesno("Обновления моделей и голосов", prompt):
             self.lbl_model_action.config(text="Обновление отложено. Можно начинать перевод; компоненты не переустанавливались.")
             self.refresh_ai_models()
             self._set_model_buttons_busy(False)
@@ -365,6 +348,8 @@ class UIModelsMixin:
                     update_errors.append({"model_id": model_id, "error": f"{type(exc).__name__}: {exc}"})
 
             def finish():
+                for completed_row in completed:
+                    self._model_updates.pop(completed_row["model_id"], None)
                 if update_errors:
                     self.lbl_model_action.config(
                         text=f"Обновление завершено частично: успешно {len(completed)}, ошибок {len(update_errors)}."
@@ -434,8 +419,12 @@ class UIModelsMixin:
             self.lbl_model_action.config(text=f"Не удалось прочитать состояние моделей: {type(exc).__name__}: {exc}")
             return
         for item in rows:
+            if item.get("type") == "translation":
+                continue
             kind = {"translation": "Переводчик", "voice": "Голос", "voice_engine": "TTS движок"}.get(item.get("type"), item.get("type", ""))
-            if item.get("installed"):
+            if item.get("id") in getattr(self, "_model_updates", {}):
+                status = "Есть обновление"
+            elif item.get("installed"):
                 status = "Установлено" if item.get("integrity") == "ok" else f"Проблема: {item.get('integrity')}"
             else:
                 status = "Не установлено"
@@ -493,6 +482,8 @@ class UIModelsMixin:
             return
         catalog = {row["id"]: row for row in get_catalog()}
         item = catalog.get(model_id) or {}
+        if getattr(self, "_external_only", False) and (model_id == "argos-route" or item.get("type") == "translation"):
+            return
         if model_id == "argos-route" and approved:
             item = {"name": f"Argos {language.upper()} → RU"}
         if action in {"install", "update"} and not approved:
@@ -518,6 +509,8 @@ class UIModelsMixin:
         def finish(message, success):
             if getattr(self, "_closing", False):
                 return
+            if success and action in ("install", "update", "remove"):
+                getattr(self, "_model_updates", {}).pop(model_id, None)
             self.lbl_model_action.config(text=message)
             self._set_model_buttons_busy(False)
             if approved:
@@ -566,7 +559,7 @@ class UIModelsMixin:
                                          "chain": exception_chain(exc), "traceback": redact_diagnostic_text(traceback.format_exc())},
                               **context)
                 message = (f"Не удалось установить {item.get('name', model_id)} ({type(exc).__name__}). "
-                           "Проверьте сеть и свободное место во вкладке «Переводчики и голоса»."
+                           "Проверьте сеть и свободное место во вкладке «Модели и голоса»."
                            if approved else f"Ошибка {action}: {type(exc).__name__}: {exc}")
                 self._safe_after(0, finish, message, False)
 

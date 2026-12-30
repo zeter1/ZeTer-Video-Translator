@@ -166,6 +166,7 @@ class UIBatchStartMixin:
             batch_state["status"] = "queued" if queue_mode else "running"
             resumed = False
 
+        batch_state["external"] = True
         if queue_mode:
             # Durable enqueue is the commit point. Worker/log ownership begins only when
             # this task reaches the head of the FIFO queue.
@@ -306,6 +307,7 @@ class UIBatchStartMixin:
 
         try:
             settings = dict(batch_state.get("settings") or {})
+            batch_state["external"] = True
             language_label = str(settings.get("language_label") or "")
             target_info = (
                 get_target_language(language_label)

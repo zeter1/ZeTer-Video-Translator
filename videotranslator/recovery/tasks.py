@@ -15,7 +15,7 @@ from videotranslator.core.paths import get_translation_checkpoints_dir
 
 RUNNABLE_TASK_STATUSES = {"queued", "interrupted"}
 TERMINAL_TASK_STATUSES = {"completed", "failed", "cancelled"}
-KNOWN_TASK_STATUSES = RUNNABLE_TASK_STATUSES | TERMINAL_TASK_STATUSES | {"running"}
+KNOWN_TASK_STATUSES = RUNNABLE_TASK_STATUSES | TERMINAL_TASK_STATUSES | {"running", "WAITING_EXTERNAL_TRANSLATION"}
 
 
 def _now_iso() -> str:

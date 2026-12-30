@@ -1,4 +1,12 @@
-function emptyFiles(){return `<div class="drop">${empty('Clapperboard','Какие видео перевести?','Выберите один ролик или сразу несколько.',btn('pick','Выбрать видео','FolderOpen','','primary'))}<small class="dim">MP4, MOV, MKV, AVI, WebM, TS, FLV</small></div>`}
+function emptyFiles(){return `<div class="drop">${empty('Clapperboard','Выберите видео для перевода','Добавьте один ролик или сразу всю папку.',`<div class="flex wrap gap8">${btn('pick','Выбрать видео','FolderOpen','','primary')}${btn('pickFolder','Добавить папку','FolderOpen')}</div>`)}<small class="dim">MP4, MOV, MKV, AVI, WebM, TS, FLV</small></div>`}
+
+function guide(){
+ const waiting=s.jobs.some(t=>t.state==='qwen'), work=active(), ready=s.jobs.some(t=>t.state==='done')
+ const stage=waiting?2:s.files.length?1:work?work.stage>1?3:1:ready?3:0
+ const copy=waiting?'Речь распознана. Сохраните задание для своего чата и верните ответ в программу.':s.files.length?'Проверьте язык и папку результата. Нажмите «Распознать речь».':work?'Идёт обработка. Программа подскажет следующий шаг.':ready?'Видео готово. Перейдите в задачи, чтобы открыть папку результата.':'После распознавания откроется окно перевода. Вы сами выбираете чат и передаёте ему только текст.'
+ return `<section class="panel pad stack helper" aria-live="polite"><div class="steps">${['Видео','Речь в текст','Перевод','Озвучка и MP4'].map((t,i)=>`<div class="step ${i<stage?'done':i===stage?'now':''}"><span class="stepnum">${i<stage?ic('Check',15):i+1}</span>${t}</div>`).join('')}</div>
+ <p class="muted small">${copy}</p><div class="flex wrap gap8">${btn('qwen','Перевод с ИИ','Languages','',waiting?'primary':'')}${btn('go','Задачи','ListVideo','queue')}${s.files.length?btn('pickFolder','Добавить папку','FolderOpen'):''}</div></section>`
+}
 
 function fileRow(v){
  const sel=v.id===s.current,c=clip(v.id)
@@ -8,16 +16,17 @@ function fileRow(v){
 }
 const target=()=>s.auto?'Русский':s.lang
 function voiceField(){
- const ru=target()==='Русский',v=preferred(),automatic=s.policy==='auto'
- const name=ru?(automatic?'Автоматически':v.name):s.edge
- const desc=!ru?'Edge · Онлайн':automatic?(s.reserve?'С резервным голосом':'С автоматической заменой'):v.engine==='edge'?'Edge · Онлайн':'Piper · На компьютере'
- return `<div class="voxel"><button class="flex stretch" ${act('selectVoice')}><span class="circle">${ic('AudioLines',20)}</span><span class="stretch"><strong>${esc(name)}</strong><span class="small dim">${desc}</span></span>${ic('ChevronDown',17,'muted')}</button>${ru?'<span class="vsep"></span>'+ib('sample','Образец голоса '+v.name,voicePlaying?'Pause':'Play',v.id,'listen',15):''}</div>`
+ if(target()!=='Русский')return hint('Info','Для этого языка доступен перевод текста. Озвучка пока только на русском.','warn')
+ const choices=voices().filter(v=>['piper-dmitri-ru','piper-denis-ru'].includes(v.id))
+ const v=choices.find(v=>v.id===s.local)
+ if(!choices.length)return link('go','Открыть модели и выбрать голос','Boxes','models')
+ return `<div class="stack-sm gap4">${pick('local',choices.map(x=>[x.id,x.name]),s.local,'Голос Piper')}${v?.ok?'':link('go','Выберите установленный голос или откройте модели','Boxes','models')}</div>`
 }
 function home(){
  const n=s.files.length
  return `<div class="studio"><section class="source stack" aria-label="Исходные видео">
  ${n?player(s.current)+`<div class="fileheading between wrap"><div class="flex gap8"><h2>Видео</h2><span class="badge">${n}</span><span class="dim small tabnums inline">${ic('Clock3',15)} <span id="total">${total()}</span></span></div><div class="flex gap6">${btn('pick','Добавить видео','FolderOpen','','smallbtn flat')}${ib('listMenu','Действия со списком','Ellipsis')}</div></div>
- <div class="files">${s.files.map(fileRow).join('')}</div>`:emptyFiles()}</section>${options()}</div>`
+ <div class="files">${s.files.map(fileRow).join('')}</div>`:emptyFiles()}${guide()}</section>${options()}</div>`
 }
 function shortFolder(path){
  if(!path)return 'Выбрать папку…'
@@ -26,15 +35,15 @@ function shortFolder(path){
  return parts[0]+'\\…\\'+parts.slice(-2).join('\\')
 }
 function options(){
- const n=s.files.length,aut=s.auto,CTA=state.blocked?'Обслуживание моделей…':state.running||active()?'Добавить в очередь':n?`Перевести ${n} видео`:'Перевести видео'
+ const n=s.files.length,aut=s.auto,CTA=state.blocked?'Обслуживание моделей…':state.running||active()?'Добавить в очередь':'Распознать речь'
  return ` <section class="panel setup stack"><div class="stack"><h2>Параметры перевода</h2>
- ${seg('mode',[['auto','Автоматически','Sparkles'],['manual','Вручную','SlidersHorizontal']],aut?'auto':'manual','Режим перевода')}
+ ${seg('mode',[['auto','Автонастройка','Sparkles'],['manual','Настроить','SlidersHorizontal']],aut?'auto':'manual','Режим перевода')}
  </div>
  <div class="langs"><div class="field"><span class="slabel">Язык видео</span><div class="langbox">${ic('ScanLine',18,'dim')}Авто</div></div>${ic('ArrowRight',18,'dim')}
  ${field('Перевести на',aut?`<div class="langbox">${ic('Globe',17,'dim')}Русский</div>`:`<div class="languageValue"><span aria-hidden="true">${esc(s.lang)}</span>${ic('ChevronDown',16,'dim')}${pick('lang',s.languages,s.lang,'Перевести на')}</div>`)}</div>
  ${field('Голос озвучки',voiceField())}
- ${aut?`<div class="autodetail"><div class="between"><span class="muted inline">${ic('AudioLines',17)}Темп речи</span><button class="inline" ${act('sync')}>Pause Sync ${ic('CircleHelp',16,'dim')}</button></div><div class="between"><span class="muted inline">${ic('Captions',17)}Субтитры</span><span>Отдельный SRT</span></div></div>`:`<div class="stack-sm manualControls">${field('Распознавание речи',pick('quality',s.models,s.quality,'Распознавание речи'))}<button class="flex jump touch" ${act('sound')}>${ic('SlidersHorizontal',18,'violet')}<span class="stretch">Звук и темп<span class="soundMore"> речи</span></span>${ic('ChevronRight',16,'dim')}</button>${mark('review','Проверить текст до озвучки',s.review)}</div>`}
- <div class="cloudhint small muted">${ic('Cloud',18,'dim')}<span>${target()!=='Русский'||s.policy==='edge'?'Для озвучки Edge текст передаётся онлайн.':!aut&&!s.hybrid?'В ручном режиме текст может отправляться на перевод онлайн.':'Сначала перевод на компьютере. Отдельные фразы могут обрабатываться онлайн.'}</span></div>
+ ${aut?`<div class="autodetail"><div class="between"><span class="muted inline">${ic('AudioLines',17)}Темп речи</span><button class="inline" ${act('sync')}>Pause Sync ${ic('CircleHelp',16,'dim')}</button></div><div class="between"><span class="muted inline">${ic('Captions',17)}Субтитры</span><span>Отдельный SRT</span></div></div>`:`<div class="stack-sm manualControls">${field('Распознавание речи',pick('quality',s.models,s.quality,'Распознавание речи'))}<button class="flex jump touch" ${act('sound')}>${ic('SlidersHorizontal',18,'violet')}<span class="stretch">Звук и темп<span class="soundMore"> речи</span></span>${ic('ChevronRight',16,'dim')}</button></div>`}
+ <div class="stack-sm gap4">${link('speechModels','Распознавание речи · Модели','Cpu')}<span class="small dim">${aut?'Автовыбор из установленных Whisper и TinyASR.':'Выберите установленную модель Whisper.'}</span></div>
  <div class="save stack"><div class="hr"></div>${field('Папка результата',`<button class="folder touch flex" ${act('folder')} title="${esc(s.folder||'Выбрать папку…')}">${ic('Folder',19,'violet')}<span class="stretch">${esc(shortFolder(s.folder))}</span>${ic('PencilLine',16,'dim')}</button>`)}
  <button class="btn primary big launch" ${act('launch')} ${n&&!state.blocked?'':'disabled'}>${ic('Languages',21)} ${CTA} ${ic('ArrowRight',18)}</button>
  </div></section>`
@@ -61,6 +70,7 @@ function sound(){
 }
 
 Object.assign(actions,{
+ speechModels:k=>send('speechModels',k),qwen:()=>send('qwen'),pickFolder:()=>send('pickFolder'),
  mode:v=>opt('auto',v==='auto'), pick:()=>send('pick'), folder:()=>send('folder'),
  choose:id=>{if(id!==s.current){s.current=id;render()}}, remove:v=>send('remove',v),
  launch:(_,b)=>{b.disabled=true;$('video')?.pause();if(voicePlaying)send('stop');send('launch')},

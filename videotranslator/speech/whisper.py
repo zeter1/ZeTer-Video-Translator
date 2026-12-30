@@ -84,13 +84,14 @@ def _check_model_wait(cancel, deadline):
         raise WhisperModelError("whisper_model_timeout", "Whisper: exceeded model preparation time limit")
 
 
-def _ensure_model_checkpoint(url, cache, cancel, emit, deadline):
+def _ensure_model_checkpoint(url, cache, cancel, emit, deadline, *, local_only=False):
     """Download only the official checkpoint; validate before atomic publication."""
     parts = urlsplit(url)
     expected, filename = parts.path.rsplit("/", 2)[-2:]
     if parts.scheme != "https" or not re.fullmatch(r"[a-f0-9]{64}", expected) or not re.fullmatch(r"[A-Za-z0-9._-]+[.]pt", filename):
         raise WhisperModelError("whisper_model_metadata", "Invalid Whisper checkpoint metadata")
-    cache.mkdir(parents=True, exist_ok=True)
+    if not local_only:
+        cache.mkdir(parents=True, exist_ok=True)
     target = cache / filename
     if target.is_file():
         emit("whisper_model_cache_check", bytes_on_disk=target.stat().st_size)
@@ -106,6 +107,8 @@ def _ensure_model_checkpoint(url, cache, cancel, emit, deadline):
             emit("whisper_model_cache_hit", bytes_on_disk=target.stat().st_size, integrity="sha256_verified")
             return target
         emit("whisper_model_cache_invalid", level="warning", bytes_on_disk=target.stat().st_size, expected_sha256=expected, observed_sha256=digest.hexdigest())
+    if local_only:
+        raise WhisperModelError("local_only", "Нет проверенной локальной модели Whisper. Откройте «Модели» → «Распознавание речи» и установите Whisper Base или Small.")
     for attempt in range(1, WHISPER_DOWNLOAD_ATTEMPTS + 1):
         _check_model_wait(cancel, deadline)
         started = time.monotonic()
@@ -193,12 +196,13 @@ def _ensure_model_checkpoint(url, cache, cancel, emit, deadline):
                     pass
 
 
-def _load_model_worker(size, device, cancel, emit, deadline):
+def _load_model_worker(size, device, cancel, emit, deadline, *, local_only=False):
     import whisper
     if size not in whisper._MODELS:
         raise WhisperModelError("whisper_model_unknown", f"Unsupported Whisper model: {size}")
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home()/".cache")/"whisper"
-    checkpoint = _ensure_model_checkpoint(whisper._MODELS[size], cache, cancel, emit, deadline)
+    checkpoint = _ensure_model_checkpoint(whisper._MODELS[size], cache, cancel, emit, deadline,
+                                          **({"local_only": True} if local_only else {}))
     _check_model_wait(cancel, deadline)
     emit("whisper_model_initializing", checkpoint_bytes=checkpoint.stat().st_size, device=device)
     # Loading a verified path bypasses Whisper's console-only downloader.
@@ -211,7 +215,7 @@ def _load_model_worker(size, device, cancel, emit, deadline):
     return model
 
 
-def get_whisper_model(size: str, *, cancel_event=None, event_cb=None):
+def get_whisper_model(size: str, *, cancel_event=None, event_cb=None, local_only=False):
     """Cancellable caller; at most one model worker, even after timeout/cancel."""
     deadline = time.monotonic() + WHISPER_LOAD_TIMEOUT
     stop = threading.Event()
@@ -250,7 +254,8 @@ def get_whisper_model(size: str, *, cancel_event=None, event_cb=None):
                     model = _whisper_cache[key]
                 else:
                     model = _load_model_worker(size, selected, stop,
-                        lambda e, **d: updates.put((e, d)), deadline)
+                        lambda e, **d: updates.put((e, d)), deadline,
+                        **({"local_only": True} if local_only else {}))
                     _check_model_wait(stop, deadline)
                     _whisper_cache[key] = model
                 result.append((model, None, selected))

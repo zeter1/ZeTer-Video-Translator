@@ -1,0 +1,532 @@
+"""One native exchange window for both the Tk and WebView2 shells."""
+from dataclasses import asdict, replace
+from pathlib import Path
+import queue
+import threading
+import tkinter as tk
+from tkinter import ttk, filedialog, simpledialog
+from . import dialogs as messagebox
+import webbrowser
+
+from videotranslator.core.paths import get_translation_checkpoints_dir
+from videotranslator.translation.workflow import metadata, registry, WAITING
+from videotranslator.translation.exchange import Profile, defaults, prepare, preview, publish, batches, make_plan
+
+LABELS = {WAITING.value: "Нужно задание", "PARTIAL": "Частично",
+          "READY_FOR_REVIEW": "Проверьте текст", "CONFIRMED": "Подтверждено"}
+
+
+def show(app, jobs=None):
+    if getattr(app, "_closing", False):
+        return
+    panel = getattr(app, "_qwen", None)
+    if panel is None or not panel.win.winfo_exists():
+        panel = app._qwen = Panel(app, get_translation_checkpoints_dir())
+    else:
+        panel.visible = True
+        if not panel.desktop or panel.desktop.closed:
+            panel.desktop = None
+            panel.win.deiconify()
+            panel.win.lift()
+        panel.refresh()
+    if jobs:
+        panel.requested = jobs
+    return panel
+
+
+def _scan(base):
+    jobs = registry(base)
+    return {jid: (store, path, store.read(), metadata(store)[1])
+            for jid, (store, path) in jobs.items()}
+
+
+def _run(out, func, args, kwargs):
+    try:
+        out.put((True, func(*args, **kwargs)))
+    except Exception as exc:
+        out.put((False, str(exc) or type(exc).__name__))
+
+
+class Panel:
+    def __init__(self, app, base):
+        self.app, self.base = app, base
+        self.desktop = getattr(app.root, "_vt_desktop", None)
+        if self.desktop and self.desktop.closed:
+            self.desktop = None
+        self.visible = True
+        self.busy = False
+        self.rows = {}
+        self.buttons = {}
+        self.timer = None
+        self.stop = threading.Event()
+        self.profiles = {}
+        self.requested = []
+        self.states = {}
+        self.terms = None
+        w = self.win = tk.Toplevel(app.root)
+        if self.desktop:
+            w.withdraw()
+        self.owner = app.root if self.desktop else w
+        w.title("Перевод с ИИ · ZeTer Video Translator")
+        w.geometry("1080x620")
+        w.minsize(940, 530)
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        w.bind("<Destroy>", self._destroy)
+        body = ttk.Frame(w, padding=16)
+        body.pack(fill="both", expand=True)
+        top = ttk.Frame(body)
+        top.pack(fill="x")
+        ttk.Label(top, text="Перевод с ИИ", font=("Segoe UI", 16, "bold")).pack(side="left")
+        self.action(top, "Обновить", self.refresh, "right")
+        self.action(top, "Лимиты и термины", self.limits, "right")
+        header = tk.Frame(body, bg="#ede9fe", padx=14, pady=10)
+        header.pack(fill="x", pady=12)
+        self.step = tk.Label(header, bg="#ede9fe", fg="#48279a", font=("Segoe UI", 12, "bold"))
+        self.step.pack(anchor="w")
+        self.tip = tk.Label(header, bg="#ede9fe", fg="#22203d", justify="left", wraplength=875,
+                            font=("Segoe UI", 10))
+        self.tip.pack(anchor="w")
+        wrap = ttk.Frame(body)
+        wrap.pack(fill="both", expand=True)
+        columns = ["Видео", "Длина", "Языки", "Части", "Сегменты", "Перевод", "Озвучка"]
+        tree = self.table = ttk.Treeview(wrap, columns=columns, show="headings", height=7)
+        for label, width in zip(columns, (190, 65, 78, 82, 103, 180, 125)):
+            tree.heading(label, text=label)
+            tree.column(label, width=width, minwidth=55)
+        scroll = ttk.Scrollbar(wrap, command=tree.yview)
+        scroll.pack(side="right", fill="y")
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(fill="both", expand=True)
+        tree.bind("<<TreeviewSelect>>", lambda _: self.selection())
+        tree.bind("<Double-1>", lambda _: self.edit())
+        self.hint = ttk.Label(body, wraplength=840)
+        self.hint.pack(fill="x", pady=7)
+        groups = (
+            ("1   Задание", [("Скачать задание на перевод Qwen", lambda: self.export(service="qwen")),
+                             ("Скачать задание на перевод ChatGPT/CODEX", lambda: self.export(service="chatgpt"))]),
+            ("2   Чат", [("Открыть Qwen", lambda: webbrowser.open("https://chat.qwen.ai/")),
+                         ("Открыть ChatGPT", lambda: webbrowser.open("https://chatgpt.com/")),
+                         ("Скачать недостающие задания", lambda: self.export("missing")),
+                         ("Разбить мельче", self.smaller)]),
+            ("3   Ответ", [("Загрузить выполненное задание", self.load),
+                           ("Вставить JSON из буфера обмена", self.paste)]),
+            ("4   Проверка", [("Исправить текст", self.edit),
+                               ("Проверить в другой нейросети", lambda: self.export("review")),
+                               ("Вернуть версию", self.rollback), ("Озвучить и собрать", self.confirm)]))
+        self.groups = [[name, [label for label, fn in group]] for name, group in groups]
+        self.markers = []
+        for title, group in groups:
+            row = ttk.Frame(body)
+            row.pack(fill="x", pady=3)
+            marker = ttk.Label(row, text=title, width=15, font=("Segoe UI", 10, "bold"))
+            marker.grid(row=0, column=0, sticky="w")
+            self.markers.append(marker)
+            for i, (label, fn) in enumerate(group, 1):
+                row.columnconfigure(i, weight=1)
+                self.buttons[label] = ttk.Button(row, text=label, command=fn)
+                self.buttons[label].grid(row=0, column=i, padx=3, ipady=5, sticky="ew")
+        missing = self.buttons["Скачать недостающие задания"]
+        for event in ("<Enter>", "<FocusIn>"):
+            missing.bind(event, self._explain_missing)
+        for event in ("<Leave>", "<FocusOut>"):
+            missing.bind(event, lambda _: self.selection())
+        ttk.Label(body, text="При загрузке задания в чат его текст получит выбранный сервис. Видео остаётся на компьютере.",
+                  foreground="#555").pack(anchor="w", pady=(8,0))
+        self.refresh()
+
+    def _explain_missing(self, event):
+        if self.busy:
+            return
+        selected = [self.rows[k][2] for k in self.table.selection() if k in self.rows]
+        total = sum(len(s.manifest.segments) for s in selected)
+        count = sum(len(s.missing_ids) for s in selected)
+        if not total:
+            text = "Выберите видео, чтобы получить задание только для реплик без перевода."
+        elif not count:
+            text = "Все реплики переведены. Дополнительное задание не нужно. Перейдите к шагу 4."
+        else:
+            text = (f"Переведено {total-count} из {total} реплик. В новое задание войдут только пропущенные "
+                    f"реплики ({count}). Готовый перевод сохранится. Если есть ещё ответы, сначала загрузите их на шаге 3.")
+        self.hint.config(text=text)
+
+    def post(self):
+        if not self.desktop or not self.visible or self.desktop.closed:
+            return
+        selected = set(self.table.selection())
+        rows = [dict(id=k, cells=list(self.table.item(k, "values")), selected=k in selected)
+                for k in self.table.get_children()]
+        if hasattr(self.desktop.controller, "AllowExternalDrop"):
+            self.desktop.controller.AllowExternalDrop = True
+        self.desktop.post("exchange", dict(rows=rows, groups=self.groups, busy=self.busy,
+            title=self.step.cget("text"), tip=self.tip.cget("text"), hint=self.hint.cget("text"),
+            disabled=[k for k,b in self.buttons.items() if b.instate(["disabled"])]))
+
+    def command(self, obj):
+        if obj == "dismiss":
+            if self.desktop and hasattr(self.desktop.controller, "AllowExternalDrop"):
+                self.desktop.controller.AllowExternalDrop = False
+            self.visible = False
+            return
+        if self.busy or not self.visible or not isinstance(obj, list) or len(obj)!=2:
+            return
+        action, keys = obj
+        if action == "drop" and isinstance(keys, list) and 0 < len(keys) <= 500:
+            if all(isinstance(text, str) and len(text)<=2000000 for text in keys):
+                self.import_files(keys)
+            return
+        if not isinstance(action, str) or not isinstance(keys, list) or len(keys)>len(self.rows):
+            return
+        if not all(isinstance(k, str) and k in self.rows for k in keys):
+            return
+        if list(self.table.selection()) != keys:
+            self.table.selection_set(keys)
+            self.selection()
+        if action in self.buttons and not self.buttons[action].instate(["disabled"]):
+            self.buttons[action].invoke()
+
+    def action(self, frame, text, cmd, side):
+        button = self.buttons[text] = ttk.Button(frame, text=text, command=cmd)
+        button.pack(side=side, padx=4)
+
+    def close(self):
+        self.stop.set()
+        if self.timer:
+            self.win.after_cancel(self.timer)
+            self.timer = None
+        self.win.destroy()
+
+    def _destroy(self, event):
+        if event.widget is self.win:
+            self.stop.set()
+
+    def work(self, fn, args, done, **kw):
+        if self.busy or self.stop.is_set():
+            return
+        self.busy = True
+        self.hint.config(text="Обработка…")
+        for button in self.buttons.values():
+            button.state(["disabled"])
+        self.post()
+        out = queue.Queue(1)
+        threading.Thread(target=_run, args=(out, fn, args, kw), daemon=True).start()
+
+        def poll():
+            self.timer = None
+            try:
+                ok, value = out.get_nowait()
+            except queue.Empty:
+                self.timer = self.win.after(30, poll)
+                return
+            self.busy = False
+            for button in self.buttons.values():
+                button.state(["!disabled"])
+            self.selection()
+            if ok:
+                done(value)
+            else:
+                self.hint.config(text="Ошибка. Обновите список перед повтором.")
+                self.post()
+                messagebox.showerror("Перевод с ИИ", value, parent=self.owner)
+        self.timer = self.win.after(10, poll)
+
+    def refresh(self):
+        self.work(_scan, (self.base,), self.display)
+
+    def tasks(self):
+        return self.app._task_queue_state.get("tasks", [])
+
+    def display(self, data):
+        selected = self.requested or self.table.selection()
+        self.requested = []
+        self.rows = data
+        self.table.delete(*self.table.get_children())
+        states = self.states = {e.get("external_job"): e.get("status") for t in self.tasks()
+                  for e in t["batch_state"]["files"]}
+        for jid, (_, path, s, info) in data.items():
+            m = s.manifest
+            bs = batches(s)
+            present = dict(s.translations)
+            complete = sum(all(k in present for k in b.segment_ids) for b in bs.values())
+            length = int(info["duration"])
+            voice = {"succeeded": "MP4 готов", "processing": "В работе", "failed": "Ошибка"}.get(
+                states.get(jid), "Ожидание" if m.target_language == "ru" else "Нет голоса")
+            self.table.insert("", "end", iid=jid, values=(path.name, f"{length//60}:{length%60:02}",
+                m.source_language+" → "+m.target_language, f"{complete} из {len(bs)}" if s.plan else "—",
+                f"{len(present)} из {len(m.segments)}", "Ожидает ответа" if s.plan and not s.translations else LABELS[s.status], voice))
+        if data:
+            self.table.selection_set([k for k in selected if k in data] or [next(iter(data))])
+            self.table.see(self.table.selection()[0])
+        self.selection()
+
+    def selection(self):
+        if self.busy:
+            return
+        keys = self.table.selection()
+        row = self.rows.get(keys[0]) if keys else None
+        hint = "Добавьте видео и запустите распознавание. После завершения нажмите «Обновить»."
+        step, title, tip = 0, "Сначала распознайте речь", "На главном экране выберите видео и нажмите «Распознать речь»."
+        if row:
+            _, path, s, info = row
+            service = (s.plan or {}).get("profile", {}).get("service", "qwen")
+            name = "ChatGPT/CODEX" if service == "chatgpt" else "Qwen"
+            if self.states.get(keys[0]) == "succeeded" and s.confirmed:
+                step, title, tip = 0, "Видео готово", "Откройте «Задачи» → «Открыть папку», чтобы посмотреть MP4."
+            elif s.confirmed:
+                step, title, tip = 0, "Перевод подтверждён", "Ход озвучки и сборки можно посмотреть в разделе «Задачи»."
+            elif (s.plan or {}).get("mode") == "adapt":
+                step, title = 1, "Некоторым фразам нужно больше времени"
+                tip = ("Сохраните задание для адаптации только длинных реплик. После проверки загрузите ответ. "
+                       "Чтобы сохранить весь текст и добавить паузы, нажмите «Озвучить и собрать».")
+            elif not s.missing_ids:
+                step, title = 4, "Проверьте перевод"
+                tip = "Откройте «Исправить текст». Если перевод верный, выберите одно видео и нажмите «Озвучить и собрать»."
+            elif s.plan:
+                step, title = (3, "Загрузите оставшиеся ответы") if s.translations else (2, "Переведите задание в "+name)
+                tip = ("Распакуйте ZIP. " if len(s.plan["parts"])>1 else "") + (
+                    "Прикрепите каждый MD в новый чат. Сохраните JSON из ответа или скопируйте код. "
+                    "Загрузите все ответы сразу на шаге 3. Если часть потерялась, скачайте недостающие задания.")
+            else:
+                step, title = 1, "Выберите нейросеть и сохраните задание"
+                tip = "При желании проверьте распознанный текст. Для нескольких видео выделите строки с Ctrl. Выберите одну кнопку на шаге 1."
+            hint = f"{path.name} · версия {s.generation} · "
+            hint += f"Не хватает строк: {len(s.missing_ids)}." if s.missing_ids else "Проверьте перевод перед озвучкой."
+            hint += " "+info["notice"]
+            if s.manifest.target_language != "ru":
+                hint += " Локальная озвучка для этого языка недоступна."
+        self.step.config(text=(f"Шаг {step} из 4  ·  " if step else "") + title)
+        self.tip.config(text=tip)
+        for i, marker in enumerate(self.markers, 1):
+            marker.config(foreground="#6439c8" if i==step else "#49546b")
+        self.hint.config(text=hint[:260])
+        for name, button in self.buttons.items():
+            enabled = bool(row) or name in ("Обновить", "Лимиты и термины", "Открыть Qwen", "Открыть ChatGPT")
+            if name in ("Скачать недостающие задания", "Разбить мельче"):
+                enabled = row and bool(s.missing_ids)
+            if name == "Проверить в другой нейросети":
+                enabled = row and not s.missing_ids
+            if name == "Вернуть версию":
+                enabled = row and len(keys)==1 and s.generation>0
+            if name == "Исправить текст":
+                enabled = row and len(keys)==1
+            if name == "Озвучить и собрать":
+                enabled = row and len(keys) == 1 and not s.missing_ids and s.manifest.target_language == "ru" and self.states.get(keys[0]) not in ("processing","succeeded")
+            button.state(["!disabled" if enabled else "disabled"])
+        self.post()
+
+    def current(self):
+        return self.rows[self.table.selection()[0]]
+
+    def limits(self):
+        win = tk.Toplevel(self.owner)
+        win.title("Оценочные лимиты для одного чата")
+        fields = {}
+        profile = Profile()
+        service = tk.StringVar(value="qwen")
+        def select():
+            p = self.profiles.get(service.get(), defaults(service.get()))
+            for k, entry in fields.items():
+                entry.delete(0, "end")
+                entry.insert(0, getattr(p, k))
+        for i, (key, title) in enumerate((("qwen", "Qwen"), ("chatgpt", "ChatGPT/CODEX"))):
+            ttk.Radiobutton(win, text=title, value=key, variable=service, command=select).grid(row=0,column=i,pady=8)
+        for i, (key, label) in enumerate(zip(asdict(profile), ("MD, символов", "MD, байт", "Ответ, символов",
+                                                             "Ответ, байт", "Строк", "Резерв, %"))):
+            ttk.Label(win, text=label).grid(row=i+1, column=0, padx=10, pady=4, sticky="w")
+            fields[key] = ttk.Entry(win)
+            fields[key].insert(0, getattr(profile, key))
+            fields[key].grid(row=i+1, column=1, padx=10)
+        ttk.Label(win, text="Имена и термины").grid(row=7, column=0)
+        terms = ttk.Entry(win)
+        terms.insert(0, self.terms or "")
+        terms.grid(row=7, column=1)
+        select()
+        ttk.Label(win, text="Оценка на одну часть с запасом. Доступный объём зависит от вашего тарифа и модели.",
+                  wraplength=330).grid(row=8,columnspan=2,padx=10,pady=8)
+        def save():
+            try:
+                self.profiles[service.get()] = Profile(service=service.get(), **{k:int(v.get()) for k,v in fields.items()})
+            except ValueError as exc:
+                messagebox.showerror("Лимиты", str(exc), parent=win)
+                return
+            self.terms = terms.get()
+            win.destroy()
+        ttk.Button(win, text="Применить для следующего экспорта", command=save).grid(
+            row=9, columnspan=2, pady=10, padx=10)
+
+    def smaller(self):
+        s = self.current()[2]
+        p = Profile(**(s.plan or {}).get("profile", {}))
+        p = self.profiles.get(p.service, p)
+        self.export("missing", replace(p, rows=max(2, p.rows//2), output_chars=max(200, p.output_chars//2),
+                                       output_bytes=max(600, p.output_bytes//2)))
+
+    def export(self, mode="full", profile=None, service=None):
+        keys = self.table.selection()
+        multi = len(keys) > 1
+        directory = filedialog.askdirectory(parent=self.owner) if multi else None
+        if multi and not directory:
+            return
+        if any(self.rows[k][2].plan for k in keys) and not messagebox.askyesno(
+                "План перевода", "При смене состава или лимитов старые задания перестанут приниматься. "
+                "Уже загруженные переводы сохранятся. Продолжить?", parent=self.owner):
+            return
+        pending = iter(keys)
+        saved = []
+        def next_job(_=None):
+            jid = next(pending, None)
+            if not jid:
+                if saved:
+                    messagebox.showinfo("Шаг 2 · Задания сохранены",
+                        f"Файлов сохранено — {len(saved)}.\n{saved[0]}\n\n"
+                        "Распакуйте ZIP, если есть. Каждый файл MD отправьте в отдельный новый чат. "
+                        "Скачайте блок JSON или скопируйте его. Вернитесь сюда и загрузите ответы на шаге 3.",
+                        parent=self.owner)
+                self.refresh()
+                return
+            store, video, s, _info = self.rows[jid]
+            old = s.plan or {}
+            prior = Profile(**old.get("profile", {}))
+            selected = service or prior.service
+            p = profile or self.profiles.get(selected) or (prior if prior.service == selected else defaults(selected))
+            terms = self.terms if self.terms is not None else old.get("glossary", "")
+            adapt = mode == "full" and old.get("mode") == "adapt"
+            effective = "adapt" if adapt else mode
+            subset = [k for part in old["parts"] for k in part["active"]] if adapt else None
+            def save(plan):
+                ext = ".zip" if len(plan["parts"]) > 1 else ".md"
+                name = video.stem[:64]+"_"+jid[:8]+("_Qwen" if p.service=="qwen" else "_ChatGPT_CODEX")+ext
+                dest = Path(directory)/name if multi else filedialog.asksaveasfilename(
+                    parent=self.owner, initialfile=name, defaultextension=ext, confirmoverwrite=False)
+                if not dest:
+                    return
+                if Path(dest).exists():
+                    messagebox.showerror("Экспорт", "Файл уже есть. Выберите другое имя.", parent=self.owner)
+                    return
+                saved.append(dest)
+                self.work(_export, (store, video, s.generation, p, effective, terms, dest, self.stop.is_set, subset), next_job)
+            self.work(make_plan, (s, p, effective, terms, subset), save)
+        next_job()
+
+    def load(self):
+        files = filedialog.askopenfilenames(parent=self.owner, title="Ответы нейросети · выберите один или несколько JSON", filetypes=[("JSON","*.json")])
+        if files:
+            self.import_files([Path(p) for p in files])
+
+    def paste(self):
+        try:
+            self.import_files([self.win.clipboard_get()])
+        except tk.TclError:
+            messagebox.showerror("Буфер обмена", "Скопируйте JSON как текст.", parent=self.owner)
+
+    def import_files(self, files):
+        jobs = {k: (v[0],v[1]) for k,v in self.rows.items()}
+        self.work(preview, (jobs, files, self.stop.is_set), self.accept)
+
+    def accept(self, pv):
+        summary = (f"Новых строк: {sum(map(len,pv.changes.values()))}. Повторов: {pv.repeated}. "
+                   f"Частичных ответов: {pv.partial}. Конфликтов: {len(pv.conflicts)}. Ошибок: {len(pv.errors)}.")
+        details = "\n".join((pv.errors+pv.details)[:6])
+        if not messagebox.askyesno("Импорт перевода", summary+"\n"+details+
+                "\nПрименить корректные строки? Неполные переводы сохранятся как частичные.", parent=self.owner):
+            return
+        resolutions = {}
+        for key, choices in pv.conflicts.items():
+            for value in choices[1:]:
+                if messagebox.askyesno("Конфликт · "+key[1], f"Первый вариант\n{choices[0]}\n\n"
+                        f"Другой вариант\n{value}\n\nПринять другой вариант?", parent=self.owner):
+                    resolutions[key] = value
+                    break
+            if key not in resolutions and messagebox.askyesno("Конфликт", "Оставить первый вариант?\n"+choices[0]+
+                    "\nЕсли выбрать «Нет», строка останется без изменений.", parent=self.owner):
+                resolutions[key] = choices[0]
+        def applied(snapshots):
+            if snapshots:
+                self.requested = [s.manifest.job_id for s in snapshots]
+                missing = sum(len(s.missing_ids) for s in snapshots)
+                messagebox.showinfo("Ответы сохранены",
+                    f"Не хватает реплик — {missing}. Загрузите другие ответы или скачайте недостающие задания."
+                    if missing else "Все реплики на месте. Проверьте текст на шаге 4 и подтвердите озвучку.",
+                    parent=self.owner)
+            self.refresh()
+        self.work(pv.apply, (resolutions, self.stop.is_set), applied)
+
+    def edit(self):
+        if self.busy or not self.table.selection():
+            return
+        store, video, s, _ = self.current()
+        win = tk.Toplevel(self.owner)
+        win.title("Проверка текста · "+video.name)
+        rows = s.manifest.segments
+        originals = {x.id:x.source for x in rows}
+        translations = dict(s.translations)
+        index = [0]
+        title = ttk.Label(win)
+        title.pack(pady=8)
+        boxes = []
+        for label in ("Распознанная речь", "Перевод"):
+            ttk.Label(win, text=label).pack(anchor="w", padx=12)
+            box = tk.Text(win, height=6, width=74, wrap="word", undo=True)
+            box.pack(fill="both", expand=True, padx=12, pady=5)
+            boxes.append(box)
+        def display():
+            x = rows[index[0]]
+            title.config(text=f"{index[0]+1} из {len(rows)} · {x.start_ms/1000:g} – {x.end_ms/1000:g} с")
+            for box, data in zip(boxes, (originals, translations)):
+                box.delete("1.0", "end")
+                box.insert("1.0", data.get(x.id, ""))
+                box.edit_reset()
+        def move(delta):
+            key = rows[index[0]].id
+            for box, data in zip(boxes, (originals, translations)):
+                value = box.get("1.0", "end-1c")
+                if value or key in data:
+                    data[key] = value
+            index[0] = max(0, min(len(rows)-1, index[0]+delta))
+            display()
+        def save():
+            move(0)
+            edits = {x.id:originals[x.id] for x in rows if originals[x.id] != x.source}
+            if edits and translations != dict(s.translations):
+                messagebox.showinfo("Правки", "Сначала сохраните исходник отдельно от перевода.", parent=win)
+                return
+            win.destroy()
+            self.work(store.revise if edits else store.edit_translations,
+                      (edits or translations, video, s.generation), lambda _: self.refresh())
+        for label, action in (("Назад", lambda: move(-1)), ("Далее", lambda: move(1)), ("Сохранить", save)):
+            ttk.Button(win, text=label, command=action).pack(side="left", padx=12, pady=12)
+        display()
+
+    def rollback(self):
+        store, video, s, _ = self.current()
+        if s.generation:
+            n = simpledialog.askinteger("История", f"Вернуть версию от 0 до {s.generation-1}?",
+                                        parent=self.owner, minvalue=0, maxvalue=s.generation-1)
+            if n is not None:
+                self.work(store.rollback, (n, video, s.generation), lambda _: self.refresh())
+
+    def confirm(self):
+        store, video, s, _ = self.current()
+        jid = s.manifest.job_id
+        owner = next((t for t in reversed(self.tasks()) if t["status"] in (WAITING.value,"failed","cancelled")
+                      and any(e.get("external_job")==jid for e in t["batch_state"]["files"])), None)
+        if not owner:
+            messagebox.showinfo("Очередь", "Добавьте видео в очередь или дождитесь окончания распознавания.",
+                                parent=self.owner)
+            return
+        if messagebox.askyesno("Подтверждение перевода", f"{video.name}\nПодтвердить все реплики "
+                                "и продолжить обработку локально?", parent=self.owner):
+            def resume(_):
+                self.app._retry_selected_task(owner["task_id"])
+                self.visible = False
+                if self.desktop and hasattr(self.desktop.controller, "AllowExternalDrop"):
+                    self.desktop.controller.AllowExternalDrop = False
+                if self.desktop:
+                    self.desktop.post("exchangeDone")
+                self.win.withdraw()
+                self.refresh()
+            self.work(store.confirm, (video, s.generation), resume)
+
+
+def _export(store, video, generation, profile, mode, terms, dest, cancel, selected=None):
+    s = prepare(store, video, generation, profile, mode=mode, glossary=terms, selected=selected)
+    return publish(s, dest, cancel)

@@ -174,7 +174,8 @@ TASK_CARDS = [
         },
         "tests": [
             "BatchRecoveryTests.test_worker_saves_successful_batch_state",
-            "BatchRecoveryTests.test_worker_reuses_only_verified_existing_output",
+            "BatchRecoveryTests.test_worker_preserves_verified_legacy_succeeded_output",
+            "WorkflowTests.test_worker",
         ],
         "avoid": ["videotranslator/pipeline/timeline_build.py", "videotranslator/pipeline/tts_generate.py"],
         "default_lines": 120,

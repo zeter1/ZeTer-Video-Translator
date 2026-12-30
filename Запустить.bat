@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal EnableDelayedExpansion
 chcp 65001 >nul
 cd /d "%~dp0"
 set PYTHONUTF8=1
@@ -11,14 +11,14 @@ echo ================================================
 py -3 --version >nul 2>&1
 if not errorlevel 1 (
     py -3 video_translator.py
-    set EXITCODE=%ERRORLEVEL%
+    set EXITCODE=!ERRORLEVEL!
     goto :done
 )
 
 python --version >nul 2>&1
 if not errorlevel 1 (
     python video_translator.py
-    set EXITCODE=%ERRORLEVEL%
+    set EXITCODE=!ERRORLEVEL!
     goto :done
 )
 

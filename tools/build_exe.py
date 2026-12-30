@@ -24,15 +24,9 @@ COLLECT_ALL = (
     "tiktoken",
     "edge_tts",
     "gtts",
-    "deep_translator",
     "moviepy",
-    "argostranslate",
     "ctranslate2",
-    "stanza",
-    "minisbd",
-    "sacremoses",
     "piper",
-    "transformers",
     "sentencepiece",
     "safetensors",
     "huggingface_hub",
@@ -41,8 +35,8 @@ COLLECT_ALL = (
 # Runtime model maintenance compares the installed piper-tts distribution
 # version with the compatibility pin. --collect-all does not guarantee that
 # importlib.metadata can see distribution metadata in a frozen application.
-COPY_METADATA = ("piper-tts", "argostranslate", "ctranslate2", "stanza", "minisbd",
-                 "sacremoses", "sentencepiece", "spacy")
+COPY_METADATA = ("piper-tts", "ctranslate2", "sentencepiece")
+MT_ONLY = ("deep_translator", "argostranslate", "stanza", "minisbd", "sacremoses", "transformers")
 
 
 def add_wheel_libraries(cmd):
@@ -112,6 +106,8 @@ def main() -> None:
         "--name",
         APP_NAME,
     ]
+    tiny_worker = ROOT / "videotranslator" / "speech" / "tinyasr.cjs"
+    cmd.extend(["--add-data", f"{tiny_worker}{os.pathsep}videotranslator/speech"])
     assets = ROOT / "videotranslator" / "ui" / "desktop" / "assets"
     cmd.extend(["--add-data", f"{assets}{os.pathsep}videotranslator/ui/desktop/assets"])
     if sys.platform == "win32":
@@ -125,6 +121,8 @@ def main() -> None:
             destination = "webview/lib/runtimes" if source.is_dir() else "webview/lib"
             cmd.extend(["--add-data", f"{source}{os.pathsep}{destination}"])
         cmd.extend(["--hidden-import", "clr", "--collect-all", "pythonnet", "--collect-all", "clr_loader"])
+    for package in MT_ONLY:
+        cmd.extend(["--exclude-module", package])
     for package in COLLECT_ALL:
         cmd.extend(["--collect-all", package])
     if sys.platform == "win32":

@@ -42,7 +42,7 @@ def open_dir(path):
 
 
 class Desktop(Window, Samples):
-    scripts = ("ui", "main", "media", "home", "queue", "editor", "library", "models", "more", "events")
+    scripts = ("ui", "main", "media", "home", "queue", "editor", "library", "models", "more", "exchange", "events")
 
     def __init__(self, app):
         self.media = Media()
@@ -296,6 +296,18 @@ class Desktop(Window, Samples):
             self.media.request(obj, player=command == "player")
         elif command == "subtitles":
             open_dir(str(get_translated_texts_dir()))
+        elif command == "speechModels":
+            from ..speech_models import MODELS, show
+            show(a, obj if isinstance(obj, str) and obj in MODELS else None)
+        elif command == "exchange":
+            panel = getattr(a, "_qwen", None)
+            if panel and panel.win.winfo_exists():
+                panel.command(obj)
+        elif command == "qwen":
+            from ..qwen import show
+            show(a)
+        elif command == "pickFolder":
+            a.add_files(folder=True)
         elif command == "launch":
             self.launch()
         elif command == "task":

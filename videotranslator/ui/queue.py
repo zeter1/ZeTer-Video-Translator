@@ -10,13 +10,21 @@ import tkinter as tk
 class UIQueueMixin:
     """Behavior-preserving methods extracted from the legacy monolith."""
 
-    def add_files(self):
-        paths = filedialog.askopenfilenames(
-            filetypes=[
-                ("Видео", "*.mp4 *.mkv *.avi *.mov *.webm *.ts *.flv"),
-                ("Все", "*.*"),
-            ]
-        )
+    def add_files(self, *, folder=False):
+        if folder:
+            from pathlib import Path
+            directory = filedialog.askdirectory(parent=self.root)
+            if not directory:
+                return
+            paths = sorted(str(p) for p in Path(directory).iterdir() if p.is_file()
+                           and p.suffix.lower() in {".mp4",".mkv",".avi",".mov",".webm",".ts",".flv"})
+        else:
+            paths = filedialog.askopenfilenames(
+                filetypes=[
+                    ("Видео", "*.mp4 *.mkv *.avi *.mov *.webm *.ts *.flv"),
+                    ("Все", "*.*"),
+                ]
+            )
         existing = {os.path.normcase(os.path.abspath(p)) for p in self.video_files}
         for path in paths:
             normalized = os.path.normcase(os.path.abspath(path))

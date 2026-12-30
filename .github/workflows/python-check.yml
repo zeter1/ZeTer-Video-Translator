@@ -179,7 +179,7 @@ jobs:
           if (Test-Path $env:ZETER_SELF_TEST_REPORT) { Get-Content $env:ZETER_SELF_TEST_REPORT -Encoding UTF8 }
           if ($process.ExitCode -ne 0) { throw "Packaged self-test failed with exit code $($process.ExitCode)" }
           $report = Get-Content $env:ZETER_SELF_TEST_REPORT -Raw -Encoding UTF8 | ConvertFrom-Json
-          if (-not $report.frozen -or $report.modules.'argostranslate.package' -ne $true -or $report.modules.'argostranslate.translate' -ne $true -or $report.model_download -ne $true) {
+          if (-not $report.frozen -or $report.modules.'videotranslator.translation.exchange' -ne $true -or $report.modules.'videotranslator.ui.qwen' -ne $true -or $report.modules.whisper -ne $true -or $report.modules.piper -ne $true -or $report.model_download -ne $true -or $report.whisper_audio -ne $true -or $report.pause_sync -ne $true -or $report.pause_sync_evidence.late_audio_verified -ne $true -or $report.tools.'ffmpeg.exe'.returncode -ne 0 -or $report.tools.'ffprobe.exe'.returncode -ne 0) {
             throw 'Packaged self-test report lacks functional import evidence'
           }
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -200,7 +200,7 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "Packaged model installation/inference failed with exit code $($process.ExitCode)" }
           $report = Get-Content $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
           if (-not $report.frozen) { throw 'Model test must run inside frozen EXE' }
-          foreach ($name in @('argos-en-ru','marian-en-ru','piper-dmitri-ru','piper-denis-ru','piper-irina-ru','piper-ruslan-ru')) {
+          foreach ($name in @('piper-dmitri-ru','piper-denis-ru','piper-irina-ru','piper-ruslan-ru')) {
             if ($report.checks.$name.status -ne 'PASS') { throw "Missing or failed model check: $name" }
           }
 

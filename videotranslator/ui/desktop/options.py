@@ -123,13 +123,20 @@ def read_catalog(a):
     tree = a.ai_models_tree
     items=[]
     for row in get_catalog():
+        if row.get("type") == "translation":
+            continue
         k=row["id"]
         vals=tree.item(k,"values") if tree.exists(k) else ()
         status=vals[5] if len(vals)>5 else "Недоступно"
         items.append(dict(id=k,name=row["name"],kind=row["type"],status=status,
-            available=status=="Установлено",size=row.get("size_note") or f"{row.get('size_download_mb',0):g} МБ",
+            update=k in getattr(a,"_model_updates",{}), available=status in ("Установлено","Есть обновление"),size=row.get("size_note") or f"{row.get('size_download_mb',0):g} МБ",
             disk=row.get("size_disk_mb",0),quality=row.get("quality",""),license=row.get("license_note","")))
-    return {"items":items,"path":str(a.runtime_model_manager.root)}
+    from ..speech_models import catalog
+    speech = catalog(a._node_release) if hasattr(a, "_node_release") else catalog()
+    for model in speech:
+        model["update"] = (model["newer"] if model["id"] == "node"
+                           else model["id"] in getattr(a, "_asr_updates", {}))
+    return {"items":items,"speech":speech,"path":str(a.runtime_model_manager.root)}
 
 
 def model_action(a, data):
@@ -137,7 +144,7 @@ def model_action(a, data):
         raise ValueError("model")
     op,k=data
     rows={r["id"]:r for r in get_catalog()}
-    if k not in rows or not a.ai_models_tree.exists(k) or op not in ("verify","remove","install","update","unplan"):
+    if k not in rows or rows[k]["type"] == "translation" or not a.ai_models_tree.exists(k) or op not in ("verify","remove","install","update","unplan"):
         raise ValueError("catalog")
     pending=a.__dict__.setdefault("_requested_model_installs",[])
     if op=="unplan":

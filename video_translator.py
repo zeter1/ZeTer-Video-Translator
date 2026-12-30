@@ -43,10 +43,9 @@ from videotranslator.bootstrap import main
 def _run_packaged_self_test() -> int:
     """Check bundled imports and media tools without starting the GUI or a model."""
     module_names = (
-        "numpy", "torch", "whisper", "edge_tts", "gtts", "deep_translator",
-        "moviepy", "argostranslate", "argostranslate.package", "argostranslate.translate",
-        "argostranslate.tokenizer", "ctranslate2", "stanza", "minisbd", "spacy",
-        "sacremoses", "transformers", "sentencepiece", "sentencepiece._sentencepiece",
+        "numpy", "torch", "whisper", "edge_tts", "gtts",
+        "moviepy", "ctranslate2", "sentencepiece", "sentencepiece._sentencepiece",
+        "videotranslator.translation.exchange", "videotranslator.ui.qwen",
         "huggingface_hub", "piper", "onnxruntime",
     )
     modules = {}

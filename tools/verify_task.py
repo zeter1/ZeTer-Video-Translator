@@ -17,6 +17,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
+# Match unittest discovery for tests that share a neighbouring test harness.
+if str(TESTS_DIR) not in sys.path:
+    sys.path.append(str(TESTS_DIR))
 
 from task_catalog import best_card
 

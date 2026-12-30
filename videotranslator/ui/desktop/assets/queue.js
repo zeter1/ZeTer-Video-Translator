@@ -1,10 +1,10 @@
-const phases=['Распознавание','Перевод','Озвучка','Сборка'],statuses={run:['В работе','violet','AudioLines'],wait:['В очереди','muted','Clock3'],review:['Нужна проверка','warn','PencilLine'],done:['Готово','good','CircleCheck'],error:['Ошибка','bad','CircleAlert'],stop:['Отменено','muted','CircleStop'],resume:['Прервано','warn','History']}
+const phases=['Распознавание','Перевод','Озвучка','Сборка'],statuses={qwen:['Нужен перевод','warn','Languages'],run:['В работе','violet','AudioLines'],wait:['В очереди','muted','Clock3'],review:['Нужна проверка','warn','PencilLine'],done:['Готово','good','CircleCheck'],error:['Ошибка','bad','CircleAlert'],stop:['Отменено','muted','CircleStop'],resume:['Прервано','warn','History']}
 function status(t){return tag(...statuses[t.state])}
 function meter(t){return `<div class="meter ${t.state}" role="progressbar" data-progress="${esc(t.id)}" aria-label="Прогресс этапа" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${t.pct}"><i style="width:${t.pct}%"></i></div>`}
 
 function makeJob(t,i){
  const row=t.rows.find(r=>r.is_current)||t.rows[Math.max(0,t.file_index-1)]||t.rows[0]
- const mode={running:'run',queued:'wait',interrupted:'resume',completed:'done',failed:'error',cancelled:'stop'}
+ const mode={WAITING_EXTERNAL_TRANSLATION:'qwen',running:'run',queued:'wait',interrupted:'resume',completed:'done',failed:'error',cancelled:'stop'}
  return {...t,id:t.task_id,num:i+1,row,state:review&&review.task===t.task_id?'review':mode[t.status]||'error',
   err:t.rows.find(r=>r.last_error)?.last_error||t.status_text,pct:t.progress,
   stage:t.progress>=88?3:t.progress>=53?2:t.progress>=30?1:0}
@@ -24,12 +24,13 @@ function currentJob(t){
 }
 function jobButton(t){
  let id=t.id
+ if(t.state==='qwen')return btn('qwen','Перевод с ИИ','Languages','','primary smallbtn')
  return t.state==='done'?btn('openFolder','Открыть папку','FolderOpen',id,'smallbtn'):t.state==='review'?btn('reviewJob','К тексту','PencilLine',id,'primary smallbtn'):t.state==='error'||t.state==='stop'?btn('retry','Повторить','RotateCcw',id,'smallbtn'):t.state==='resume'?btn('resume','Продолжить','Play',id,'primary smallbtn'):''
 }
 function jobRow(t){return `<div class="jobrow">${art(t.row?.id||'','thumb')}<button class="nameblock stack-sm gap4" ${act('details',t.id)}><strong class="jobname">${titleOf(t)}</strong><span class="desc">№${t.num} · ${t.files_total} видео · ${esc(t.language)} · ${esc(t.created_at)}</span>${t.state==='error'?`<small class="bad">${esc(t.err)}</small>`:t.state==='resume'?`<small class="warn">${phases[t.stage]} · ${t.pct}% · прогресс сохранён</small>`:''}</button>${status(t)}<div class="actions">${jobButton(t)}${ib('details','Подробности задачи №'+t.num,'ChevronRight',t.id)}</div></div>`}
 function queue(){
- const t=active(),rest=s.jobs.filter(x=>x!==t).sort((a,b)=>{let ap=['wait','resume'].includes(a.state),bp=['wait','resume'].includes(b.state);return ap&&bp?a.num-b.num:bp-ap}),items=rest.filter(x=>s.jobFilter==='all'||(s.jobFilter==='attention'?['error','stop','resume'].includes(x.state):x.state===s.jobFilter))
- return `<div class="stack-lg"><div class="subhead"><span class="muted small inline">${ic('ListOrdered',17)}Задачи выполняются по одной, в порядке добавления.</span>${btn('go','Новый перевод','Languages','home',t?'':'primary')}</div>
+ const t=active(),rest=s.jobs.filter(x=>x!==t).sort((a,b)=>{let ap=['wait','resume'].includes(a.state),bp=['wait','resume'].includes(b.state);return ap&&bp?a.num-b.num:bp-ap}),items=rest.filter(x=>s.jobFilter==='all'||(s.jobFilter==='attention'?['error','stop','resume','qwen'].includes(x.state):x.state===s.jobFilter))
+ return `<div class="stack-lg"><div class="subhead"><span class="muted small inline">${ic('ListOrdered',17)}После распознавания откроется окно перевода. Пока вы работаете с текстом, очередь продолжится.</span>${btn('go','Новый перевод','Languages','home',t?'':'primary')}</div>
  ${t?currentJob(t):''}<div class="between small muted"><span>${esc(state.message)}</span>${!t&&s.jobs.some(x=>x.state==="wait")?link("resume","Запустить очередь","Play"):""}</div>
  <section class="stack"><div class="toolbar">${chips('filterJobs',[['all','Все'],['wait','В очереди'],['attention','Требуют внимания'],['done','Готовые']],s.jobFilter)}${s.jobs.some(x=>["error","stop","done"].includes(x.state))?link("clearDone","Очистить историю","Archive","","muted"):""}</div>
  <div class="panel">${items.map(jobRow).join('')||empty('Inbox',s.jobs.length?'Здесь пока нет задач':'Очередь пуста',s.jobFilter==='all'?'Добавьте видео на экране перевода.':'Попробуйте другой фильтр.',s.jobFilter==='all'?btn('go','К переводу','Languages','home'):btn('filterJobs','Все задачи','','all'))}</div></section></div>`
@@ -58,6 +59,7 @@ function updateJobs(rows){
  updateNav()
  if(view==='queue')render()
  if(view==='home'){
+   const h=$('.helper');if(h)h.outerHTML=guide()
    const b=$('.launch');if(b)b.outerHTML=new DOMParser().parseFromString(options(),'text/html').querySelector('.launch').outerHTML
  }
  if(opened==='details'){

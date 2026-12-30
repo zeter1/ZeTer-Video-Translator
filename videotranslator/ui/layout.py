@@ -45,7 +45,7 @@ class UILayoutMixin:
         self.notebook.add(main_tab, text="Перевод видео")
         self.notebook.add(self.tasks_tab, text="Задачи")
         self.notebook.add(self.log_tab, text="Журнал")
-        self.notebook.add(models_tab, text="Переводчики и голоса")
+        self.notebook.add(models_tab, text="Модели и голоса")
         self._build_tasks_panel(self.tasks_tab)
 
         # Reserve the primary action bar before packing the long form. Pack's
@@ -55,11 +55,16 @@ class UILayoutMixin:
         action_frame.pack(side="bottom", fill="x", padx=10, pady=8)
         self.btn_start = ttk.Button(
             action_frame,
-            text="Переводить",
+            text="Распознать речь",
             style="Start.TButton",
             command=self.start,
         )
         self.btn_start.pack(side="left", fill="x", expand=True, ipady=12, padx=(0, 8))
+        from .qwen import show
+        ttk.Button(action_frame, text="Перевод с ИИ", command=lambda: show(self)).pack(
+            side="left", ipady=12, padx=(0, 8))
+        ttk.Button(action_frame, text="Добавить папку", command=lambda: self.add_files(folder=True)).pack(
+            side="left", ipady=12, padx=(0, 8))
         self.btn_cancel = ttk.Button(
             action_frame,
             text="⏹ Отмена",
@@ -77,12 +82,12 @@ class UILayoutMixin:
         style.configure("Mode.Toolbutton", padding=(14, 7), font=("Segoe UI", 10))
         style.map("Mode.Toolbutton", background=[("selected", "#22536c")],
                   foreground=[("selected", "white")])
-        for label, automatic in (("Автоматически на русский", True), ("Ручная настройка", False)):
+        for label, automatic in (("На русский · Авто", True), ("Ручная настройка", False)):
             ttk.Radiobutton(mode_bar, text=label, variable=self.var_auto_ru, value=automatic,
                             style="Mode.Toolbutton", command=lambda: self._show_translation_mode(True)).pack(side="left")
         self.auto_summary = ttk.Label(main_tab, foreground="#29546b", wraplength=630,
-            text="Программа определит язык речи, подберёт модель, голос и темп. "
-                 "Если локального перевода недостаточно, текст может обрабатываться онлайн.")
+            text="Выберите видео и нажмите «Распознать речь». Затем откроется окно перевода. "
+                 "Сохраните задание для Qwen или ChatGPT/CODEX, загрузите ответ и проверьте текст.")
         files_frame = self.files_frame = ttk.LabelFrame(main_tab, text="1. Видео для перевода", padding=10)
         files_frame.pack(fill="both", expand=True, **pad)
 

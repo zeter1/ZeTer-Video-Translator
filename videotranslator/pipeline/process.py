@@ -16,6 +16,7 @@ import traceback
 import secrets
 from videotranslator.config import DEFAULT_TARGET_LANGUAGE, EDGE_TTS_MAX_TIMEOUT_SEC, EDGE_TTS_MIN_TIMEOUT_SEC, EDGE_VOICE_PRESERVE_SEC, EDGE_VOICE_PROBE_INTERVAL_SEC, NETWORK_CONNECT_TIMEOUT_SEC, NETWORK_READ_TIMEOUT_SEC, TOTAL_MAX_SPEECH_SPEED, TRANSLATION_BATCH_MAX_CHARS, TRANSLATION_BATCH_MAX_SEGMENTS, TRANSLATION_CHECKPOINT_EVERY, TRANSLATION_PROGRESS_EVERY, TRANSLATION_PROVIDER_FAILURE_STREAK_LIMIT, TRANSLATION_PROVIDER_RETRY_COOLDOWN_SEC, TRANSLATION_RATE_LIMIT_COOLDOWN_SEC, TTS_CACHE_MAX_BYTES, TTS_CACHE_ORPHAN_RETENTION_HOURS, TTS_CACHE_PREPARED_RETENTION_HOURS, TTS_CACHE_RECOVERY_RETENTION_DAYS, TTS_CACHE_SCHEMA_VERSION, TTS_CACHE_TARGET_BYTES, TTS_PREPARED_CACHE_SCHEMA_VERSION, get_target_language, normalize_audio_settings
 from videotranslator.core.cancel import CancelledError
+from videotranslator.translation.workflow import Job, WAITING, Outcome
 from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain, redact_diagnostic_text
 from videotranslator.core.timefmt import fmt_time
 from videotranslator.core.paths import get_translation_glossary_path, get_translation_checkpoints_dir
@@ -189,7 +190,7 @@ class ProcessMixin:
     def process(self, input_path: str, output_path: str, voice: str, model_size: str,
                 keep_original: bool, orig_vol_pct: int, target_info: dict | None = None,
                 review_before_tts: bool = False, audio_settings: dict | None = None, *,
-                mix_preview=None, mix_preview_state=None) -> bool:
+                mix_preview=None, mix_preview_state=None, external=False) -> bool | Outcome:
         video = None
         tts_clip = None
         final_audio = None
@@ -208,11 +209,18 @@ class ProcessMixin:
         try:
             self.target_info = dict(target_info or get_target_language(DEFAULT_TARGET_LANGUAGE))
             self.audio_settings = normalize_audio_settings(audio_settings)
+            job = None
+            self.external_guard = None
+            if external:
+                self.audio_settings.update(auto_ru=False, voice_mode="piper",
+                                           local_piper_fallback=True, mix_preview=False)
+                mix_preview = mix_preview_state = None
             automatic = self.audio_settings.get("auto_ru") is True and self.target_info.get("code") == "ru"
+            auto_asr = external and model_size == "auto"
             if model_size == "auto":
                 from videotranslator.speech.whisper import automatic_whisper_model
                 model_size = automatic_whisper_model(is_cuda_available())
-                self.log(f"   Автоматический выбор распознавания — Whisper {model_size}")
+                self.log(f"   Автовыбор распознавания · базовая модель Whisper {model_size}")
             if automatic:
                 review_before_tts = False
             translation_quality = self.audio_settings.get("translation_quality", "fast")
@@ -382,18 +390,22 @@ class ProcessMixin:
             target_code = str(self.target_info.get("code") or "ru").lower().split("-")[0]
             extract_timeout = calc_audio_work_timeout(video_dur, min_timeout=600, factor=0.55, extra=300)
             audio_stream_index = select_audio_stream(self.ffprobe, input_path, log=self.log, cancel_event=self.cancel)
+            if external:
+                job = Job(get_translation_checkpoints_dir(), input_path,
+                          self.target_info["code"], audio_stream_index, self.cancel.is_set)
             try:
                 stage_recovery = StageRecovery(
-                    get_translation_checkpoints_dir() / "stage-recovery-v1",
+                    get_translation_checkpoints_dir() / ("external-stages"/Path(job.sha[7:])
+                                                         if job else "stage-recovery-v1"),
                     input_path, {"model": model_size, "target": target_code,
                                  "prompt": glossary_prompt, "audio_stream": audio_stream_index},
                     self.cancel,
                 )
-                cached_asr = stage_recovery.load_asr()
+                cached_asr = (job.cached() if job else None) or stage_recovery.load_asr()
             except CancelledError:
                 raise
             except Exception as exc:
-                cached_asr = None
+                cached_asr = job.cached() if job else None
                 self.log(f"   ⚠️ Контрольная точка распознавания недоступна: {exc}")
             if cached_asr is None:
                 if not extract_audio_for_whisper(
@@ -431,7 +443,7 @@ class ProcessMixin:
                 model=model_size,
                 cuda=is_cuda_available(),
             )
-            self.set_progress(12, "Загрузка Whisper...")
+            self.set_progress(12, "Подготовка распознавания…")
             self.log(f"\n🧠 Шаг 2/5: Распознавание (модель: {model_size})...")
             if cached_asr is not None:
                 result, whisper_features = cached_asr
@@ -439,52 +451,67 @@ class ProcessMixin:
                 self._problem("asr_checkpoint_restored", message="Распознавание восстановлено из контрольной точки.")
             else:
                 use_cuda = is_cuda_available()
-                with ActivityHeartbeat(
-                    self.log,
-                    "Загрузка модели Whisper",
-                    interval=60,
-                    event_cb=self._problem,
-                    stage_number=2,
-                ):
-                    def model_event(event, **details):
-                        level = details.pop("level", "info")
-                        self._problem(event, level=level, message=event, stage_number=2, **details)
-                        if event == "whisper_model_download_progress":
-                            received = details.get("bytes_received", 0)
-                            total = details.get("bytes_total")
-                            speed = details.get("bytes_per_sec", 0)
-                            status = f"Whisper: {received/1048576:.1f} MB"
-                            if total:
-                                status += f" / {total/1048576:.1f} MB ({received/total:.0%})"
-                            status += f", {speed/1048576:.2f} MB/s"
-                            self.log("   " + status)
-                            self.set_progress(12 + (min(5, int(5*received/total)) if total else 0), status)
-                        elif event == "whisper_model_initializing":
-                            self.set_progress(17, "Инициализация Whisper…")
-                        elif level != "info":
-                            self.log(f"   {event}: {details.get('error', '')}")
-                    model = get_whisper_model(model_size, cancel_event=self.cancel, event_cb=model_event)
-                self._check_cancel()
+                candidate = None
+                if auto_asr:
+                    from videotranslator.speech.local_asr import available, try_tiny
+                    if not use_cuda or video_dur <= 60 or not available(model_size):
+                        self.set_progress(14, "Определение языка · TinyASR / Whisper")
+                        candidate = try_tiny(tmp_wav, self.cancel, self.log)
+                if candidate is not None:
+                    result, whisper_features = candidate
+                else:
+                    self.log(f"   Распознавание · Whisper {model_size}")
+                    with ActivityHeartbeat(
+                        self.log,
+                        "Загрузка модели Whisper",
+                        interval=60,
+                        event_cb=self._problem,
+                        stage_number=2,
+                    ):
+                        def model_event(event, **details):
+                            level = details.pop("level", "info")
+                            self._problem(event, level=level, message=event, stage_number=2, **details)
+                            if event == "whisper_model_download_progress":
+                                received = details.get("bytes_received", 0)
+                                total = details.get("bytes_total")
+                                speed = details.get("bytes_per_sec", 0)
+                                status = f"Whisper: {received/1048576:.1f} MB"
+                                if total:
+                                    status += f" / {total/1048576:.1f} MB ({received/total:.0%})"
+                                status += f", {speed/1048576:.2f} MB/s"
+                                self.log("   " + status)
+                                self.set_progress(12 + (min(5, int(5*received/total)) if total else 0), status)
+                            elif event == "whisper_model_initializing":
+                                self.set_progress(17, "Инициализация Whisper…")
+                            elif level != "info":
+                                self.log(f"   {event}: {details.get('error', '')}")
+                        model = get_whisper_model(model_size, cancel_event=self.cancel, event_cb=model_event,
+                                                  **({"local_only": True} if external else {}))
+                    self._check_cancel()
 
-                self.set_progress(18, "Распознавание речи...")
-                with ActivityHeartbeat(
-                    self.log,
-                    "Распознавание речи",
-                    interval=60,
-                    event_cb=self._problem,
-                    stage_number=2,
-                ):
-                    result, whisper_features = transcribe_video(
-                        model,
-                        tmp_wav,
-                        use_cuda=use_cuda,
-                        initial_prompt=glossary_prompt,
-                        cancel_event=self.cancel,
-                        stop_after_detected_languages={"ru"} if target_code == "ru" else None,
-                    )
+                    self.set_progress(18, "Распознавание речи...")
+                    with ActivityHeartbeat(
+                        self.log,
+                        "Распознавание речи",
+                        interval=60,
+                        event_cb=self._problem,
+                        stage_number=2,
+                    ):
+                        result, whisper_features = transcribe_video(
+                            model,
+                            tmp_wav,
+                            use_cuda=use_cuda,
+                            initial_prompt=glossary_prompt,
+                            cancel_event=self.cancel,
+                            stop_after_detected_languages={"ru"} if not external and target_code == "ru" else None,
+                        )
                 self._check_cancel()
                 if stage_recovery is not None:
                     try:
+                        if job:
+                            from videotranslator.translation.external_store import fingerprint
+                            if fingerprint(input_path, self.cancel.is_set) != job.sha:
+                                raise RuntimeError("Источник изменился при распознавании")
                         stage_recovery.save_asr(result, whisper_features)
                     except CancelledError:
                         raise
@@ -508,7 +535,7 @@ class ProcessMixin:
                 )
             self._problem(
                 "whisper_quality_summary",
-                message="Сводка качества и таймингов Whisper.",
+                message="Сводка качества и таймингов распознавания.",
                 precision=whisper_features.get("precision"),
                 fp16=bool(whisper_features.get("fp16")),
                 word_timestamps=bool(whisper_features.get("word_timestamps")),
@@ -536,7 +563,7 @@ class ProcessMixin:
 
             self.log(f"   🌐 Язык: {lang} | Сегментов: {len(segs_raw)}")
             if (
-                self.source_language == "ru"
+                not external and self.source_language == "ru"
                 and target_code == "ru"
                 and looks_like_russian_text(full_text)
                 and not result.get("uncertain_language")
@@ -581,7 +608,7 @@ class ProcessMixin:
                 pipeline_succeeded = True
                 return True
 
-            segs = merge_short_segments(segs_raw, min_dur=1.5)
+            segs = segs_raw if external else merge_short_segments(segs_raw, min_dur=1.5)
             self.log(f"   🔀 После слияния: {len(segs)} сегментов")
             self._problem(
                 "stage_finished",
@@ -594,589 +621,591 @@ class ProcessMixin:
                 text_length=len(full_text),
             )
 
+            if job:
+                snapshot = job.capture(lang, segs, video_dur, translation_checkpoint_path(input_path, job.target))
+                self.external_job_id = snapshot.manifest.job_id
+                self.external_guard = job.guard
+                if not snapshot.confirmed:
+                    self.set_progress(30, "Ожидает перевода")
+                    return WAITING
+                job.require_voice(self)
+                translated = job.guard()
+                subtitle_groups = {}  # external rows use the original ASR windows
+            else:
 # CODEX-PHASE VT3 TRANSLATION — checkpoint restore + batch translation + retry
-            # Шаг 3: перевод
-            self.current_stage = "translation"
-            stage_started_at = time.monotonic()
-            self.set_progress(30, "Перевод...")
-            self.log(f"\n🌍 Шаг 3/5: Перевод {len(segs)} сегментов...")
-            self._problem(
-                "stage_started",
-                message="Перевод распознанных сегментов.",
-                stage_number=3,
-                segments_total=len(segs),
-                target_language=self.target_info.get("code"),
-            )
+                # Шаг 3: перевод
+                self.current_stage = "translation"
+                stage_started_at = time.monotonic()
+                self.set_progress(30, "Перевод...")
+                self.log(f"\n🌍 Шаг 3/5: Перевод {len(segs)} сегментов...")
+                self._problem(
+                    "stage_started",
+                    message="Перевод распознанных сегментов.",
+                    stage_number=3,
+                    segments_total=len(segs),
+                    target_language=self.target_info.get("code"),
+                )
 
 # CODEX-PHASE VT3A CHECKPOINT_PLAN — restore cached segment translations and build pending plan
-            checkpoint_path = translation_checkpoint_path(input_path, self.target_info.get("code") or "target")
-            annotations = {}
-            try:
-                checkpoint_cache = load_translation_checkpoint(checkpoint_path, annotations=annotations)
-            except Exception as exc:
-                checkpoint_cache = {}
-                self.log(f"   ⚠️ Не удалось прочитать контрольную точку перевода: {compact_exception(exc)}")
+                checkpoint_path = translation_checkpoint_path(input_path, self.target_info.get("code") or "target")
+                annotations = {}
+                try:
+                    checkpoint_cache = load_translation_checkpoint(checkpoint_path, annotations=annotations)
+                except Exception as exc:
+                    checkpoint_cache = {}
+                    self.log(f"   ⚠️ Не удалось прочитать контрольную точку перевода: {compact_exception(exc)}")
+                    self._problem(
+                        "translation_checkpoint_load_failed",
+                        level="warning",
+                        message="Повреждённая или недоступная контрольная точка проигнорирована.",
+                        checkpoint_path=str(checkpoint_path),
+                        exception={
+                            "type": type(exc).__name__,
+                            "category": classify_exception(exc),
+                            "message": compact_exception(exc, max_len=1000),
+                        },
+                    )
+
+                self.course_topic = ""
+                self._local_backends = ()
+                self._alternate_offered = False
+                self.translation_profile = "general"
+                if translation_quality != "fast":
+                    requested_profile = self.audio_settings.get("translation_profile", "auto")
+                    self.translation_profile = resolve_topic_profile(full_text, self.source_language, requested_profile)
+                    self.course_topic = legacy_topic_for_profile(self.translation_profile, self.source_language, target_code)
+                    self._problem("translation_profile_selected", requested_profile=requested_profile,
+                                  resolved_profile=self.translation_profile,
+                                  source_language=self.source_language, target_language=target_code)
+                if self.source_language == "en" and target_code == "ru":
+                    if translation_quality == "fast":
+                        self.course_topic = detect_topic(full_text)
+                    segs = join_sentences(segs, translation_segment_key, checkpoint_cache)
+                    self.log(f"   Смысловых групп {len(segs)}. Тема — {self.course_topic or 'общая'}.")
+                subtitle_groups = {(s["start"],s["end"]): s["_pieces"] for s in segs if s.get("_pieces")}
+                context_metadata = (context_window_metadata(segs, segs_raw)
+                                    if translation_quality in ("smart", "max") else None)
+                translated = []
+                failed_records = []
+                pending_records = []
+                cache_hits = 0
+                rejected_checkpoint_entries = 0
+                new_translations = 0
+                total_segments = len(segs)
+                for idx, seg in enumerate(segs, 1):
+                    self._check_cancel()
+                    source_text = (seg.get("text") or "").strip()
+                    if not source_text:
+                        continue
+                    record = {
+                        "start": float(seg.get("start", 0.0)),
+                        "end": float(seg.get("end", 0.0)),
+                        "source": source_text,
+                        "translated": "",
+                    }
+                    key = translation_segment_key(record["start"], record["end"], source_text)
+                    cached_text = checkpoint_cache.get(key, "")
+                    if not cached_text and target_code == "ru" and seg.get("_language") == "ru" and looks_like_russian_text(source_text):
+                        record["translated"] = source_text
+                    elif cached_text:
+                        cached_inspection = inspect_translation_response(cached_text, source_text=source_text)
+                        if cached_inspection.get("valid"):
+                            record["translated"] = cached_text
+                            record.update(annotations.get(key, {}))
+                            cache_hits += 1
+                        else:
+                            rejected_checkpoint_entries += 1
+                            pending_records.append((idx, record))
+                            self._problem(
+                                "translation_checkpoint_entry_rejected",
+                                level="warning",
+                                message=(
+                                    "Контрольная точка содержит ответ сервиса вместо перевода; "
+                                    "сегмент будет переведён заново."
+                                ),
+                                failure_kind="invalid_cached_translation",
+                                impact="cache_entry_ignored_before_tts",
+                                recovery_action="retranslate_segment",
+                                segment_index=idx,
+                                checkpoint_path=str(checkpoint_path),
+                                source_length=len(source_text),
+                                source_sha256=hashlib.sha256(
+                                    source_text.encode("utf-8", errors="replace")
+                                ).hexdigest(),
+                                source_preview=" ".join(source_text.split())[:320],
+                                response_validation=cached_inspection,
+                            )
+                    else:
+                        pending_records.append((idx, record))
+                    translated.append(record)
+
+                # Enable interruption saving only after the complete cached plan exists.
+                # Cancelling during plan construction must not truncate an old checkpoint.
+                checkpoint_segments = translated
+                # Keep stable checkpoint IDs and timing. Context windows only change
+                # request grouping, never the translated/subtitle row boundaries.
+                batches = (split_translation_batches(pending_records, context_segments=context_metadata)
+                           if translation_quality in ("smart", "max")
+                           else split_translation_batches(pending_records))
+                self.log(
+                    f"   📦 Новых запросов: {len(pending_records)} сегм. в {len(batches)} пачках "
+                    f"по ≤{TRANSLATION_BATCH_MAX_SEGMENTS}; кэш: {cache_hits}; "
+                    f"отброшено плохих записей кэша: {rejected_checkpoint_entries}"
+                )
                 self._problem(
-                    "translation_checkpoint_load_failed",
-                    level="warning",
-                    message="Повреждённая или недоступная контрольная точка проигнорирована.",
-                    checkpoint_path=str(checkpoint_path),
-                    exception={
-                        "type": type(exc).__name__,
-                        "category": classify_exception(exc),
-                        "message": compact_exception(exc, max_len=1000),
-                    },
+                    "translation_batch_plan",
+                    message="Сформирован безопасный план пакетного перевода.",
+                    pending_segments=len(pending_records),
+                    checkpoint_hits=cache_hits,
+                    rejected_checkpoint_entries=rejected_checkpoint_entries,
+                    batches=len(batches),
+                    max_segments_per_batch=TRANSLATION_BATCH_MAX_SEGMENTS,
+                    max_request_chars=TRANSLATION_BATCH_MAX_CHARS,
                 )
 
-            self.course_topic = ""
-            self._local_backends = ()
-            self._alternate_offered = False
-            self.translation_profile = "general"
-            if translation_quality != "fast":
-                requested_profile = self.audio_settings.get("translation_profile", "auto")
-                self.translation_profile = resolve_topic_profile(full_text, self.source_language, requested_profile)
-                self.course_topic = legacy_topic_for_profile(self.translation_profile, self.source_language, target_code)
-                self._problem("translation_profile_selected", requested_profile=requested_profile,
-                              resolved_profile=self.translation_profile,
-                              source_language=self.source_language, target_language=target_code)
-            if self.source_language == "en" and target_code == "ru":
-                if translation_quality == "fast":
-                    self.course_topic = detect_topic(full_text)
-                segs = join_sentences(segs, translation_segment_key, checkpoint_cache)
-                self.log(f"   Смысловых групп {len(segs)}. Тема — {self.course_topic or 'общая'}.")
-            subtitle_groups = {(s["start"],s["end"]): s["_pieces"] for s in segs if s.get("_pieces")}
-            context_metadata = (context_window_metadata(segs, segs_raw)
-                                if translation_quality in ("smart", "max") else None)
-            translated = []
-            failed_records = []
-            pending_records = []
-            cache_hits = 0
-            rejected_checkpoint_entries = 0
-            new_translations = 0
-            total_segments = len(segs)
-            for idx, seg in enumerate(segs, 1):
-                self._check_cancel()
-                source_text = (seg.get("text") or "").strip()
-                if not source_text:
-                    continue
-                record = {
-                    "start": float(seg.get("start", 0.0)),
-                    "end": float(seg.get("end", 0.0)),
-                    "source": source_text,
-                    "translated": "",
-                }
-                key = translation_segment_key(record["start"], record["end"], source_text)
-                cached_text = checkpoint_cache.get(key, "")
-                if not cached_text and target_code == "ru" and seg.get("_language") == "ru" and looks_like_russian_text(source_text):
-                    record["translated"] = source_text
-                elif cached_text:
-                    cached_inspection = inspect_translation_response(cached_text, source_text=source_text)
-                    if cached_inspection.get("valid"):
-                        record["translated"] = cached_text
-                        record.update(annotations.get(key, {}))
-                        cache_hits += 1
-                    else:
-                        rejected_checkpoint_entries += 1
-                        pending_records.append((idx, record))
+                # A fully validated checkpoint needs no translation backend or model imports.
+                if pending_records and self.hybrid_translation_settings.get("local_first") and self.source_language and self.source_language != target_code:
+                    try:
+                        manager = self._get_local_translation_manager()
+                        has_route = manager.has_local_route(self.source_language, target_code)
+                        # A missing route is not permission to download a model.
+                        self._local_translation_route_available = bool(has_route)
+                        backends = manager.available_backends(self.source_language, target_code) if has_route else []
+                        self._local_backends = tuple(backends)
+                        if target_code == "ru" and self.source_language == "en" and "marian" not in backends:
+                            self._problem("local_model_suggested", message="Есть локальная модель EN→RU.",
+                                          model_id="marian-en-ru")
+                        elif target_code == "ru" and not has_route:
+                            self._problem("local_model_suggested", message="Есть возможность проверить маршрут Argos.",
+                                          model_id="argos-route", language=self.source_language)
+                        if has_route:
+                            self.log(
+                                "   Локальный перевод текста; онлайн-перевод запрещён." if translation_quality == "offline"
+                                else "   Hybrid AI: сравнение локального и онлайн-перевода." if translation_quality == "max"
+                                else "   🧠 Hybrid AI: основной перевод локальный; Google будет вызван только для подозрительных фрагментов."
+                            )
+                            self._problem(
+                                "local_translation_route_ready",
+                                message="Локальный маршрут перевода готов.",
+                                source_language=self.source_language,
+                                target_language=target_code,
+                                backends=backends,
+                            )
+                        else:
+                            self.log("   ⚠️ Локальный маршрут не найден." if translation_quality == "offline" else "   ⚠️ Локального маршрута нет; для этого видео используется Google Translate.")
+                    except Exception as exc:
+                        self._local_translation_route_available = False
+                        self.log(f"   ⚠️ Подготовка локального перевода не удалась: {compact_exception(exc)}")
                         self._problem(
-                            "translation_checkpoint_entry_rejected",
+                            "local_translation_setup_failed",
                             level="warning",
-                            message=(
-                                "Контрольная точка содержит ответ сервиса вместо перевода; "
-                                "сегмент будет переведён заново."
-                            ),
-                            failure_kind="invalid_cached_translation",
-                            impact="cache_entry_ignored_before_tts",
-                            recovery_action="retranslate_segment",
-                            segment_index=idx,
-                            checkpoint_path=str(checkpoint_path),
-                            source_length=len(source_text),
-                            source_sha256=hashlib.sha256(
-                                source_text.encode("utf-8", errors="replace")
-                            ).hexdigest(),
-                            source_preview=" ".join(source_text.split())[:320],
-                            response_validation=cached_inspection,
-                        )
-                else:
-                    pending_records.append((idx, record))
-                translated.append(record)
-
-            # Enable interruption saving only after the complete cached plan exists.
-            # Cancelling during plan construction must not truncate an old checkpoint.
-            checkpoint_segments = translated
-            # Keep stable checkpoint IDs and timing. Context windows only change
-            # request grouping, never the translated/subtitle row boundaries.
-            batches = (split_translation_batches(pending_records, context_segments=context_metadata)
-                       if translation_quality in ("smart", "max")
-                       else split_translation_batches(pending_records))
-            self.log(
-                f"   📦 Новых запросов: {len(pending_records)} сегм. в {len(batches)} пачках "
-                f"по ≤{TRANSLATION_BATCH_MAX_SEGMENTS}; кэш: {cache_hits}; "
-                f"отброшено плохих записей кэша: {rejected_checkpoint_entries}"
-            )
-            self._problem(
-                "translation_batch_plan",
-                message="Сформирован безопасный план пакетного перевода.",
-                pending_segments=len(pending_records),
-                checkpoint_hits=cache_hits,
-                rejected_checkpoint_entries=rejected_checkpoint_entries,
-                batches=len(batches),
-                max_segments_per_batch=TRANSLATION_BATCH_MAX_SEGMENTS,
-                max_request_chars=TRANSLATION_BATCH_MAX_CHARS,
-            )
-
-            # A fully validated checkpoint needs no translation backend or model imports.
-            if pending_records and self.hybrid_translation_settings.get("local_first") and self.source_language and self.source_language != target_code:
-                try:
-                    manager = self._get_local_translation_manager()
-                    has_route = manager.has_local_route(self.source_language, target_code)
-                    if not has_route and self.hybrid_translation_settings.get("auto_install_argos_pairs"):
-                        self.log(
-                            f"   📦 Локальный пакет {self.source_language}→{target_code} не найден; "
-                            "пытаюсь установить Argos автоматически…"
-                        )
-                        has_route = manager.ensure_pair(
-                            self.source_language,
-                            target_code,
-                            progress_cb=lambda message: self.log(f"      {message}"),
-                        )
-                    self._local_translation_route_available = bool(has_route)
-                    backends = manager.available_backends(self.source_language, target_code) if has_route else []
-                    self._local_backends = tuple(backends)
-                    if target_code == "ru" and self.source_language == "en" and "marian" not in backends:
-                        self._problem("local_model_suggested", message="Есть локальная модель EN→RU.",
-                                      model_id="marian-en-ru")
-                    elif target_code == "ru" and not has_route:
-                        self._problem("local_model_suggested", message="Есть возможность проверить маршрут Argos.",
-                                      model_id="argos-route", language=self.source_language)
-                    if has_route:
-                        self.log(
-                            "   Локальный перевод текста; онлайн-перевод запрещён." if translation_quality == "offline"
-                            else "   Hybrid AI: сравнение локального и онлайн-перевода." if translation_quality == "max"
-                            else "   🧠 Hybrid AI: основной перевод локальный; Google будет вызван только для подозрительных фрагментов."
-                        )
-                        self._problem(
-                            "local_translation_route_ready",
-                            message="Локальный маршрут перевода готов.",
+                            message="Локальный перевод недоступен." if translation_quality == "offline" else "Локальный перевод недоступен; сохранён online fallback.",
                             source_language=self.source_language,
                             target_language=target_code,
-                            backends=backends,
+                            exception={
+                                "type": type(exc).__name__,
+                                "category": classify_exception(exc),
+                                "message": compact_exception(exc, max_len=1000),
+                                "chain": exception_chain(exc),
+                            },
                         )
-                    else:
-                        self.log("   ⚠️ Локальный маршрут не найден." if translation_quality == "offline" else "   ⚠️ Локального маршрута нет; для этого видео используется Google Translate.")
-                except Exception as exc:
-                    self._local_translation_route_available = False
-                    self.log(f"   ⚠️ Подготовка локального перевода не удалась: {compact_exception(exc)}")
-                    self._problem(
-                        "local_translation_setup_failed",
-                        level="warning",
-                        message="Локальный перевод недоступен." if translation_quality == "offline" else "Локальный перевод недоступен; сохранён online fallback.",
-                        source_language=self.source_language,
-                        target_language=target_code,
-                        exception={
-                            "type": type(exc).__name__,
-                            "category": classify_exception(exc),
-                            "message": compact_exception(exc, max_len=1000),
-                            "chain": exception_chain(exc),
-                        },
-                    )
 
-            if (translation_quality == "offline" and pending_records and self.source_language != target_code
-                    and not self._local_translation_route_available):
-                raise RuntimeError("Локальный режим: установите модель перевода для выбранной языковой пары. Текст не отправлен онлайн.")
+                if (translation_quality == "offline" and pending_records and self.source_language != target_code
+                        and not self._local_translation_route_available):
+                    raise RuntimeError("Локальный режим: установите модель перевода для выбранной языковой пары. Текст не отправлен онлайн.")
 
 # CODEX-PHASE VT3B BATCH_TRANSLATE — execute bounded translation batches and periodic checkpoints
-            processed = cache_hits
-            saved_translation_count = 0
-            provider_failure_streak = 0
-            provider_circuit_opened = False
-            for batch_no, batch in enumerate(batches, 1):
-                self._check_cancel()
-                first_index = batch[0][0]
-                last_index = batch[-1][0]
-                self.set_progress(
-                    30 + int(processed / max(1, total_segments) * 22),
-                    f"Перевод пачки {batch_no}/{len(batches)} (сегменты {first_index}-{last_index})...",
-                )
-                if context_online_consent:
-                    results, batch_failures = self.translate_records_batch(batch, attempts=2, context_window=True)
-                else:
-                    results, batch_failures = self.translate_records_batch(batch, attempts=2)
-                for idx, record in batch:
-                    value = (results.get(idx) or "").strip()
-                    if value:
-                        record["translated"] = value
-                        new_translations += 1
-                for idx, record, exc in batch_failures:
-                    failed_records.append((idx, record, exc))
-                    source_text = record.get("source") or ""
-                    self._problem(
-                        "translation_segment_deferred",
-                        level="warning",
-                        message="Сегмент отложен до второго прохода; остальной перевод продолжается.",
-                        segment_index=idx,
-                        source_length=len(source_text),
-                        source_sha256=hashlib.sha256(source_text.encode("utf-8", errors="replace")).hexdigest(),
-                        exception={
-                            "type": type(exc).__name__,
-                            "category": classify_exception(exc),
-                            "message": compact_exception(exc, max_len=1000),
-                            "chain": exception_chain(exc),
-                        },
-                    )
-
-                provider_categories = {
-                    classify_exception(exc) for _idx, _record, exc in batch_failures
-                }
-                provider_unavailable = bool(batch_failures) and not results and provider_categories and provider_categories.issubset(
-                    self._TEMPORARY_PROVIDER_CATEGORIES
-                )
-                if provider_unavailable:
-                    provider_failure_streak += 1
-                else:
-                    provider_failure_streak = 0
-
-                processed += len(batch)
-
-                if provider_failure_streak >= TRANSLATION_PROVIDER_FAILURE_STREAK_LIMIT:
-                    provider_circuit_opened = True
-                    representative_exc = batch_failures[0][2]
-                    remaining_batches = batches[batch_no:]
-                    skipped_records = [item for remaining_batch in remaining_batches for item in remaining_batch]
-                    for idx, record in skipped_records:
-                        failed_records.append((idx, record, representative_exc))
-                    processed += len(skipped_records)
-                    self.log(
-                        "   🛑 Google Translate временно недоступен: останавливаю новые запросы "
-                        f"после {provider_failure_streak} неудачных пачек; отложено ещё "
-                        f"{len(skipped_records)} сегментов без сетевых запросов."
-                    )
-                    self._problem(
-                        "translation_provider_circuit_opened",
-                        level="warning",
-                        message=(
-                            "Защита остановила новые запросы к временно недоступному провайдеру, "
-                            "чтобы не растягивать перевод на часы и не усиливать rate-limit."
-                        ),
-                        service="google_translate",
-                        failure_streak=provider_failure_streak,
-                        deferred_without_requests=len(skipped_records),
-                        failure_categories=sorted(provider_categories),
-                        failure_kind="provider_circuit_open",
-                        impact="network_requests_paused_checkpoint_preserved",
-                        recovery_action="cooldown_then_single_batch_probe",
-                    )
-                    self._save_checkpoint(checkpoint_path, input_path, lang, translated)
-                    break
-                if new_translations - saved_translation_count >= TRANSLATION_CHECKPOINT_EVERY:
-                    self._save_checkpoint(checkpoint_path, input_path, lang, translated)
-                    saved_translation_count = new_translations
-
-                if processed % TRANSLATION_PROGRESS_EVERY < len(batch) or batch_no == len(batches):
-                    elapsed = max(0.001, time.monotonic() - stage_started_at)
-                    eta = int(elapsed / max(1, processed) * max(0, total_segments - processed))
-                    self.log(
-                        f"   ⏳ Перевод: {processed}/{total_segments} | из контрольной точки: {cache_hits} | "
-                        f"отложено: {len(failed_records)} | примерно осталось: {fmt_time(eta)}"
-                    )
-                    self._problem(
-                        "translation_progress",
-                        message="Промежуточный прогресс перевода.",
-                        processed=processed,
-                        total=total_segments,
-                        cache_hits=cache_hits,
-                        deferred=len(failed_records),
-                        elapsed_sec=round(elapsed, 3),
-                        eta_sec=eta,
-                        checkpoint_path=str(checkpoint_path),
-                    )
-
-            self._save_checkpoint(checkpoint_path, input_path, lang, translated)
-
-            if cache_hits:
-                self.log(f"   ♻️ Восстановлено из контрольной точки: {cache_hits} сегментов")
-
-# CODEX-PHASE VT3C DEFERRED_RETRY — second pass for network-deferred translation segments
-            if failed_records and translation_quality != "offline":
-                failed_records = list({
-                    idx: (idx, record, exc) for idx, record, exc in failed_records
-                }.values())
-                failed_records.sort(key=lambda item: item[0])
-                failed_categories = {classify_exception(exc) for _idx, _record, exc in failed_records}
-                rate_limited = "rate_limit" in failed_categories
-                cooldown_sec = (
-                    TRANSLATION_RATE_LIMIT_COOLDOWN_SEC
-                    if rate_limited or provider_circuit_opened
-                    else TRANSLATION_PROVIDER_RETRY_COOLDOWN_SEC
-                )
-                self.log(
-                    f"   🔁 Второй проход: {len(failed_records)} отложенных сегментов. "
-                    f"Сначала передышка {cooldown_sec:.0f}с, затем один пакет-проба."
-                )
-                self._problem(
-                    "translation_deferred_retry_started",
-                    level="warning",
-                    message=(
-                        "Начат второй проход по отложенным сегментам: после cooldown сначала "
-                        "проверяется один пакет, а не сотни отдельных запросов."
-                    ),
-                    deferred_segments=len(failed_records),
-                    cooldown_sec=cooldown_sec,
-                    categories=sorted(failed_categories),
-                    retry_strategy="batch_probe_then_continue",
-                )
-                self._save_checkpoint(checkpoint_path, input_path, lang, translated)
-                self._sleep_or_cancel(float(cooldown_sec))
-                self._close_translation_client()
-                try:
-                    self.translation_network_guard.request_probe_now()
-                except Exception:
-                    pass
-
-                retry_records = [(idx, record) for idx, record, _exc in failed_records]
-                retry_batches = (split_translation_batches(retry_records, context_segments=context_metadata)
-                                 if translation_quality in ("smart", "max")
-                                 else split_translation_batches(retry_records))
-                still_failed = []
-                retry_provider_failure_streak = 0
-                for retry_batch_no, retry_batch in enumerate(retry_batches, 1):
+                processed = cache_hits
+                saved_translation_count = 0
+                provider_failure_streak = 0
+                provider_circuit_opened = False
+                for batch_no, batch in enumerate(batches, 1):
                     self._check_cancel()
-                    first_index = retry_batch[0][0]
-                    last_index = retry_batch[-1][0]
+                    first_index = batch[0][0]
+                    last_index = batch[-1][0]
                     self.set_progress(
-                        51,
-                        f"Повтор перевода пачки {retry_batch_no}/{len(retry_batches)} "
-                        f"(сегменты {first_index}-{last_index})...",
+                        30 + int(processed / max(1, total_segments) * 22),
+                        f"Перевод пачки {batch_no}/{len(batches)} (сегменты {first_index}-{last_index})...",
                     )
                     if context_online_consent:
-                        results, retry_failures = self.translate_records_batch(retry_batch, attempts=2, context_window=True)
+                        results, batch_failures = self.translate_records_batch(batch, attempts=2, context_window=True)
                     else:
-                        results, retry_failures = self.translate_records_batch(retry_batch, attempts=2)
-                    for idx, record in retry_batch:
+                        results, batch_failures = self.translate_records_batch(batch, attempts=2)
+                    for idx, record in batch:
                         value = (results.get(idx) or "").strip()
                         if value:
                             record["translated"] = value
-                    retry_categories = {
-                        classify_exception(exc) for _idx, _record, exc in retry_failures
+                            new_translations += 1
+                    for idx, record, exc in batch_failures:
+                        failed_records.append((idx, record, exc))
+                        source_text = record.get("source") or ""
+                        self._problem(
+                            "translation_segment_deferred",
+                            level="warning",
+                            message="Сегмент отложен до второго прохода; остальной перевод продолжается.",
+                            segment_index=idx,
+                            source_length=len(source_text),
+                            source_sha256=hashlib.sha256(source_text.encode("utf-8", errors="replace")).hexdigest(),
+                            exception={
+                                "type": type(exc).__name__,
+                                "category": classify_exception(exc),
+                                "message": compact_exception(exc, max_len=1000),
+                                "chain": exception_chain(exc),
+                            },
+                        )
+
+                    provider_categories = {
+                        classify_exception(exc) for _idx, _record, exc in batch_failures
                     }
-                    retry_provider_unavailable = bool(retry_failures) and not results and retry_categories and retry_categories.issubset(
+                    provider_unavailable = bool(batch_failures) and not results and provider_categories and provider_categories.issubset(
                         self._TEMPORARY_PROVIDER_CATEGORIES
                     )
-                    if retry_provider_unavailable:
-                        retry_provider_failure_streak += 1
+                    if provider_unavailable:
+                        provider_failure_streak += 1
                     else:
-                        retry_provider_failure_streak = 0
-                    still_failed.extend(retry_failures)
+                        provider_failure_streak = 0
 
-                    if retry_provider_failure_streak >= 1:
-                        # После полноценного cooldown один провалившийся пакет-проба достаточен:
-                        # продолжать ещё 60+ запросов бессмысленно. Сохраняем прогресс и завершаем
-                        # этап ясной ошибкой, чтобы пользователь мог повторить запуск позже.
-                        representative_exc = retry_failures[0][2]
-                        remaining_retry_batches = retry_batches[retry_batch_no:]
-                        for remaining_batch in remaining_retry_batches:
-                            for idx, record in remaining_batch:
-                                still_failed.append((idx, record, representative_exc))
+                    processed += len(batch)
+
+                    if provider_failure_streak >= TRANSLATION_PROVIDER_FAILURE_STREAK_LIMIT:
+                        provider_circuit_opened = True
+                        representative_exc = batch_failures[0][2]
+                        remaining_batches = batches[batch_no:]
+                        skipped_records = [item for remaining_batch in remaining_batches for item in remaining_batch]
+                        for idx, record in skipped_records:
+                            failed_records.append((idx, record, representative_exc))
+                        processed += len(skipped_records)
                         self.log(
-                            "   ⛔ После передышки Google Translate всё ещё недоступен. "
-                            "Останавливаю сетевые запросы; прогресс сохранён для следующего запуска."
+                            "   🛑 Google Translate временно недоступен: останавливаю новые запросы "
+                            f"после {provider_failure_streak} неудачных пачек; отложено ещё "
+                            f"{len(skipped_records)} сегментов без сетевых запросов."
                         )
                         self._problem(
-                            "translation_provider_probe_failed",
-                            level="error",
+                            "translation_provider_circuit_opened",
+                            level="warning",
                             message=(
-                                "Проверочный пакет после cooldown снова получил сетевой/rate-limit сбой; "
-                                "дальнейшие запросы остановлены, checkpoint сохранён."
+                                "Защита остановила новые запросы к временно недоступному провайдеру, "
+                                "чтобы не растягивать перевод на часы и не усиливать rate-limit."
                             ),
                             service="google_translate",
-                            failure_categories=sorted(retry_categories),
-                            remaining_segments=sum(len(item) for item in remaining_retry_batches),
-                            failure_kind="provider_still_unavailable_after_cooldown",
-                            impact="translation_stopped_without_corrupt_output",
-                            recovery_action="automatic_routes_exhausted_retry_later",
+                            failure_streak=provider_failure_streak,
+                            deferred_without_requests=len(skipped_records),
+                            failure_categories=sorted(provider_categories),
+                            failure_kind="provider_circuit_open",
+                            impact="network_requests_paused_checkpoint_preserved",
+                            recovery_action="cooldown_then_single_batch_probe",
                         )
-                        break
-
-                    if retry_batch_no % 3 == 0 or retry_batch_no == len(retry_batches):
                         self._save_checkpoint(checkpoint_path, input_path, lang, translated)
+                        break
+                    if new_translations - saved_translation_count >= TRANSLATION_CHECKPOINT_EVERY:
+                        self._save_checkpoint(checkpoint_path, input_path, lang, translated)
+                        saved_translation_count = new_translations
 
-                failed_records = still_failed
+                    if processed % TRANSLATION_PROGRESS_EVERY < len(batch) or batch_no == len(batches):
+                        elapsed = max(0.001, time.monotonic() - stage_started_at)
+                        eta = int(elapsed / max(1, processed) * max(0, total_segments - processed))
+                        self.log(
+                            f"   ⏳ Перевод: {processed}/{total_segments} | из контрольной точки: {cache_hits} | "
+                            f"отложено: {len(failed_records)} | примерно осталось: {fmt_time(eta)}"
+                        )
+                        self._problem(
+                            "translation_progress",
+                            message="Промежуточный прогресс перевода.",
+                            processed=processed,
+                            total=total_segments,
+                            cache_hits=cache_hits,
+                            deferred=len(failed_records),
+                            elapsed_sec=round(elapsed, 3),
+                            eta_sec=eta,
+                            checkpoint_path=str(checkpoint_path),
+                        )
+
                 self._save_checkpoint(checkpoint_path, input_path, lang, translated)
 
-# CODEX-PHASE VT3D TRANSLATION_INTEGRITY — reject incomplete translation before TTS
-            failed_indices = [idx for idx, _record, _exc in failed_records]
-            if failed_indices:
-                preview = ", ".join(str(idx) for idx in failed_indices[:20])
-                if len(failed_indices) > 20:
-                    preview += ", ..."
-                self._problem(
-                    "translation_segments_failed",
-                    level="error",
-                    message=("Часть сегментов не переведена локально; неполный текст не будет передан в озвучку." if translation_quality == "offline"
-                             else "Часть сегментов не переведена после двух проходов; неполный текст не будет передан в озвучку."),
-                    failed_count=len(failed_indices),
-                    allowed_missing=0,
-                    failed_indices=failed_indices,
-                    checkpoint_path=str(checkpoint_path),
-                )
-                raise RuntimeError(
-                    f"Сервис перевода временно недоступен для {len(failed_indices)} сегментов ({preview}). "
-                    f"Чтобы не потерять текст, неполное видео не создаётся. Готовый прогресс сохранён: "
-                    f"{checkpoint_path}. Повторите запуск позже — уже переведённые сегменты восстановятся автоматически."
-                )
+                if cache_hits:
+                    self.log(f"   ♻️ Восстановлено из контрольной точки: {cache_hits} сегментов")
 
-            translated_count = sum(1 for item in translated if (item.get("translated") or "").strip())
-            if not translated or translated_count == 0:
-                raise RuntimeError("Не удалось получить ни одного сегмента перевода.")
-
-            self.log(f"   ✅ Переведено: {translated_count}/{len(translated)} сегментов")
-            self._problem(
-                "stage_finished",
-                message="Этап перевода завершён.",
-                stage_number=3,
-                elapsed_sec=round(time.monotonic() - stage_started_at, 3),
-                segments_total=len(translated),
-                translated=translated_count,
-                cache_hits=cache_hits,
-                failed=len(failed_indices),
-                checkpoint_path=str(checkpoint_path),
-            )
-            self._close_translation_client()
-            self._check_cancel()
-
-            # Cached rows may have been manually approved in earlier versions.
-            # Never silently change those, including a resumed voice master.
-            polished = 0
-            for row in translated:
-                if translation_segment_key(row["start"], row["end"], row["source"]) not in checkpoint_cache:
-                    corrected = polish_course(row["source"], row["translated"], self.course_topic,
-                                              strict=translation_quality != "fast")
-                    if corrected != row["translated"]:
-                        row["translated"] = corrected
-                        polished += 1
-            if polished:
-                self._save_checkpoint(checkpoint_path, input_path, lang, translated)
-            glossary_replacements = 0
-            glossary_segments = 0
-            if glossary.items:
-                for segment in translated:
-                    if segment.get("manual"):
-                        continue
-                    source_text = str(segment.get("source") or "")
-                    translated_text = str(segment.get("translated") or "")
-                    cleaned_text, replacement_count = glossary.apply(
-                        translated_text, source_text=source_text, return_count=True
+# CODEX-PHASE VT3C DEFERRED_RETRY — second pass for network-deferred translation segments
+                if failed_records and translation_quality != "offline":
+                    failed_records = list({
+                        idx: (idx, record, exc) for idx, record, exc in failed_records
+                    }.values())
+                    failed_records.sort(key=lambda item: item[0])
+                    failed_categories = {classify_exception(exc) for _idx, _record, exc in failed_records}
+                    rate_limited = "rate_limit" in failed_categories
+                    cooldown_sec = (
+                        TRANSLATION_RATE_LIMIT_COOLDOWN_SEC
+                        if rate_limited or provider_circuit_opened
+                        else TRANSLATION_PROVIDER_RETRY_COOLDOWN_SEC
                     )
-                    if replacement_count:
-                        segment["translated"] = cleaned_text
-                        glossary_replacements += replacement_count
-                        glossary_segments += 1
-                if glossary_replacements:
-                    self._save_checkpoint(checkpoint_path, input_path, lang, translated)
                     self.log(
-                        f"   📚 Словарь исправил {glossary_replacements} оставшихся без перевода "
-                        f"терминов в {glossary_segments} сегмент(ах)."
+                        f"   🔁 Второй проход: {len(failed_records)} отложенных сегментов. "
+                        f"Сначала передышка {cooldown_sec:.0f}с, затем один пакет-проба."
                     )
                     self._problem(
-                        "translation_glossary_applied",
-                        message="Словарь исправил термины, которые переводчик оставил в исходном виде.",
-                        replacements=glossary_replacements,
-                        segments=glossary_segments,
+                        "translation_deferred_retry_started",
+                        level="warning",
+                        message=(
+                            "Начат второй проход по отложенным сегментам: после cooldown сначала "
+                            "проверяется один пакет, а не сотни отдельных запросов."
+                        ),
+                        deferred_segments=len(failed_records),
+                        cooldown_sec=cooldown_sec,
+                        categories=sorted(failed_categories),
+                        retry_strategy="batch_probe_then_continue",
+                    )
+                    self._save_checkpoint(checkpoint_path, input_path, lang, translated)
+                    self._sleep_or_cancel(float(cooldown_sec))
+                    self._close_translation_client()
+                    try:
+                        self.translation_network_guard.request_probe_now()
+                    except Exception:
+                        pass
+
+                    retry_records = [(idx, record) for idx, record, _exc in failed_records]
+                    retry_batches = (split_translation_batches(retry_records, context_segments=context_metadata)
+                                     if translation_quality in ("smart", "max")
+                                     else split_translation_batches(retry_records))
+                    still_failed = []
+                    retry_provider_failure_streak = 0
+                    for retry_batch_no, retry_batch in enumerate(retry_batches, 1):
+                        self._check_cancel()
+                        first_index = retry_batch[0][0]
+                        last_index = retry_batch[-1][0]
+                        self.set_progress(
+                            51,
+                            f"Повтор перевода пачки {retry_batch_no}/{len(retry_batches)} "
+                            f"(сегменты {first_index}-{last_index})...",
+                        )
+                        if context_online_consent:
+                            results, retry_failures = self.translate_records_batch(retry_batch, attempts=2, context_window=True)
+                        else:
+                            results, retry_failures = self.translate_records_batch(retry_batch, attempts=2)
+                        for idx, record in retry_batch:
+                            value = (results.get(idx) or "").strip()
+                            if value:
+                                record["translated"] = value
+                        retry_categories = {
+                            classify_exception(exc) for _idx, _record, exc in retry_failures
+                        }
+                        retry_provider_unavailable = bool(retry_failures) and not results and retry_categories and retry_categories.issubset(
+                            self._TEMPORARY_PROVIDER_CATEGORIES
+                        )
+                        if retry_provider_unavailable:
+                            retry_provider_failure_streak += 1
+                        else:
+                            retry_provider_failure_streak = 0
+                        still_failed.extend(retry_failures)
+
+                        if retry_provider_failure_streak >= 1:
+                            # После полноценного cooldown один провалившийся пакет-проба достаточен:
+                            # продолжать ещё 60+ запросов бессмысленно. Сохраняем прогресс и завершаем
+                            # этап ясной ошибкой, чтобы пользователь мог повторить запуск позже.
+                            representative_exc = retry_failures[0][2]
+                            remaining_retry_batches = retry_batches[retry_batch_no:]
+                            for remaining_batch in remaining_retry_batches:
+                                for idx, record in remaining_batch:
+                                    still_failed.append((idx, record, representative_exc))
+                            self.log(
+                                "   ⛔ После передышки Google Translate всё ещё недоступен. "
+                                "Останавливаю сетевые запросы; прогресс сохранён для следующего запуска."
+                            )
+                            self._problem(
+                                "translation_provider_probe_failed",
+                                level="error",
+                                message=(
+                                    "Проверочный пакет после cooldown снова получил сетевой/rate-limit сбой; "
+                                    "дальнейшие запросы остановлены, checkpoint сохранён."
+                                ),
+                                service="google_translate",
+                                failure_categories=sorted(retry_categories),
+                                remaining_segments=sum(len(item) for item in remaining_retry_batches),
+                                failure_kind="provider_still_unavailable_after_cooldown",
+                                impact="translation_stopped_without_corrupt_output",
+                                recovery_action="automatic_routes_exhausted_retry_later",
+                            )
+                            break
+
+                        if retry_batch_no % 3 == 0 or retry_batch_no == len(retry_batches):
+                            self._save_checkpoint(checkpoint_path, input_path, lang, translated)
+
+                    failed_records = still_failed
+                    self._save_checkpoint(checkpoint_path, input_path, lang, translated)
+
+# CODEX-PHASE VT3D TRANSLATION_INTEGRITY — reject incomplete translation before TTS
+                failed_indices = [idx for idx, _record, _exc in failed_records]
+                if failed_indices:
+                    preview = ", ".join(str(idx) for idx in failed_indices[:20])
+                    if len(failed_indices) > 20:
+                        preview += ", ..."
+                    self._problem(
+                        "translation_segments_failed",
+                        level="error",
+                        message=("Часть сегментов не переведена локально; неполный текст не будет передан в озвучку." if translation_quality == "offline"
+                                 else "Часть сегментов не переведена после двух проходов; неполный текст не будет передан в озвучку."),
+                        failed_count=len(failed_indices),
+                        allowed_missing=0,
+                        failed_indices=failed_indices,
+                        checkpoint_path=str(checkpoint_path),
+                    )
+                    raise RuntimeError(
+                        f"Сервис перевода временно недоступен для {len(failed_indices)} сегментов ({preview}). "
+                        f"Чтобы не потерять текст, неполное видео не создаётся. Готовый прогресс сохранён: "
+                        f"{checkpoint_path}. Повторите запуск позже — уже переведённые сегменты восстановятся автоматически."
                     )
 
-            warnings = [i for i, row in enumerate(translated, 1)
-                        if review_flags(row["source"], row["translated"], self.source_language, target_code)]
-            if warnings:
-                self.log(f"   Проверить перевод — {len(warnings)} фраз. Номера первых: {warnings[:12]}")
-                self._problem("translation_review_suggested", message="Есть фразы для проверки",
-                              count=len(warnings), indices=warnings[:30])
-# CODEX-PHASE VT4 MANUAL_REVIEW — optional user correction before TTS
-            if review_before_tts and self.review_callback:
-                self.current_stage = "manual_review"
-                review_started_at = time.monotonic()
-                self.set_progress(52, "Проверка перевода...")
-                self.log("   ✍️ Открываю окно ручной проверки перевода перед озвучкой...")
-                self.log("   ⏸️ Обработка ждёт кнопку «Применить и продолжить» в отдельном окне.")
+                translated_count = sum(1 for item in translated if (item.get("translated") or "").strip())
+                if not translated or translated_count == 0:
+                    raise RuntimeError("Не удалось получить ни одного сегмента перевода.")
+
+                self.log(f"   ✅ Переведено: {translated_count}/{len(translated)} сегментов")
                 self._problem(
-                    "manual_review_wait_started",
-                    message="Обработка штатно приостановлена и ждёт действия пользователя в окне проверки.",
-                    segments=len(translated),
+                    "stage_finished",
+                    message="Этап перевода завершён.",
+                    stage_number=3,
+                    elapsed_sec=round(time.monotonic() - stage_started_at, 3),
+                    segments_total=len(translated),
+                    translated=translated_count,
+                    cache_hits=cache_hits,
+                    failed=len(failed_indices),
+                    checkpoint_path=str(checkpoint_path),
                 )
-                reviewed = self.review_callback(translated, input_path, lang, self.target_info)  # explicit review
+                self._close_translation_client()
                 self._check_cancel()
-                if reviewed is None:
-                    raise CancelledError()
-                translated = reviewed
-                checkpoint_segments = translated
-                self.log("   ✅ Правки перевода применены.")
-                self._save_checkpoint(checkpoint_path, input_path, lang, translated)
-                self._problem(
-                    "manual_review_wait_finished",
-                    message="Пользователь применил правки и продолжил обработку.",
-                    elapsed_sec=round(time.monotonic() - review_started_at, 3),
-                )
 
-            invalid_translation_outputs = []
-            for index, segment in enumerate(translated, 1):
-                source_text = (segment.get("source") or "").strip()
-                translated_text = (segment.get("translated") or "").strip()
-                if not source_text or not translated_text:
-                    continue
-                inspection = inspect_translation_response(translated_text, source_text=source_text)
-                if not inspection.get("valid"):
-                    invalid_translation_outputs.append({
-                        "segment_index": index,
-                        "reason": inspection.get("reason"),
-                        "response_length": inspection.get("response_length"),
-                        "response_sha256": inspection.get("response_sha256"),
-                        "response_preview": inspection.get("preview"),
-                        "source_preview": " ".join(source_text.split())[:240],
-                    })
-                    # Never persist a known provider error as completed progress.
-                    segment["translated"] = ""
+                # Cached rows may have been manually approved in earlier versions.
+                # Never silently change those, including a resumed voice master.
+                polished = 0
+                for row in translated:
+                    if translation_segment_key(row["start"], row["end"], row["source"]) not in checkpoint_cache:
+                        corrected = polish_course(row["source"], row["translated"], self.course_topic,
+                                                  strict=translation_quality != "fast")
+                        if corrected != row["translated"]:
+                            row["translated"] = corrected
+                            polished += 1
+                if polished:
+                    self._save_checkpoint(checkpoint_path, input_path, lang, translated)
+                glossary_replacements = 0
+                glossary_segments = 0
+                if glossary.items:
+                    for segment in translated:
+                        if segment.get("manual"):
+                            continue
+                        source_text = str(segment.get("source") or "")
+                        translated_text = str(segment.get("translated") or "")
+                        cleaned_text, replacement_count = glossary.apply(
+                            translated_text, source_text=source_text, return_count=True
+                        )
+                        if replacement_count:
+                            segment["translated"] = cleaned_text
+                            glossary_replacements += replacement_count
+                            glossary_segments += 1
+                    if glossary_replacements:
+                        self._save_checkpoint(checkpoint_path, input_path, lang, translated)
+                        self.log(
+                            f"   📚 Словарь исправил {glossary_replacements} оставшихся без перевода "
+                            f"терминов в {glossary_segments} сегмент(ах)."
+                        )
+                        self._problem(
+                            "translation_glossary_applied",
+                            message="Словарь исправил термины, которые переводчик оставил в исходном виде.",
+                            replacements=glossary_replacements,
+                            segments=glossary_segments,
+                        )
 
-            if invalid_translation_outputs:
-                self._save_checkpoint(checkpoint_path, input_path, lang, translated)
-                self._problem(
-                    "translation_integrity_invalid_provider_response",
-                    level="error",
-                    message=(
-                        "Перед TTS обнаружены ответы сервиса перевода вместо перевода. "
-                        "Озвучка заблокирована, плохие записи удалены из контрольной точки."
-                    ),
-                    failure_kind="invalid_translation_output",
-                    impact="tts_blocked_to_prevent_spoken_server_errors",
-                    recovery_action="rerun_translation_from_clean_checkpoint",
-                    invalid_count=len(invalid_translation_outputs),
-                    invalid_samples=invalid_translation_outputs[:20],
-                    checkpoint_path=str(checkpoint_path),
-                )
-                raise RuntimeError(
-                    f"Обнаружено {len(invalid_translation_outputs)} ответов сервиса вместо перевода. "
-                    "Озвучка не запущена; повреждённые записи удалены из контрольной точки и "
-                    "будут переведены заново при следующем запуске."
-                )
+                warnings = [i for i, row in enumerate(translated, 1)
+                            if review_flags(row["source"], row["translated"], self.source_language, target_code)]
+                if warnings:
+                    self.log(f"   Проверить перевод — {len(warnings)} фраз. Номера первых: {warnings[:12]}")
+                    self._problem("translation_review_suggested", message="Есть фразы для проверки",
+                                  count=len(warnings), indices=warnings[:30])
+# CODEX-PHASE VT4 MANUAL_REVIEW — optional user correction before TTS
+                if review_before_tts and self.review_callback:
+                    self.current_stage = "manual_review"
+                    review_started_at = time.monotonic()
+                    self.set_progress(52, "Проверка перевода...")
+                    self.log("   ✍️ Открываю окно ручной проверки перевода перед озвучкой...")
+                    self.log("   ⏸️ Обработка ждёт кнопку «Применить и продолжить» в отдельном окне.")
+                    self._problem(
+                        "manual_review_wait_started",
+                        message="Обработка штатно приостановлена и ждёт действия пользователя в окне проверки.",
+                        segments=len(translated),
+                    )
+                    reviewed = self.review_callback(translated, input_path, lang, self.target_info)  # explicit review
+                    self._check_cancel()
+                    if reviewed is None:
+                        raise CancelledError()
+                    translated = reviewed
+                    checkpoint_segments = translated
+                    self.log("   ✅ Правки перевода применены.")
+                    self._save_checkpoint(checkpoint_path, input_path, lang, translated)
+                    self._problem(
+                        "manual_review_wait_finished",
+                        message="Пользователь применил правки и продолжил обработку.",
+                        elapsed_sec=round(time.monotonic() - review_started_at, 3),
+                    )
 
-            missing_translation_indices = [
-                index
-                for index, segment in enumerate(translated, 1)
-                if (segment.get("source") or "").strip() and not (segment.get("translated") or "").strip()
-            ]
-            if missing_translation_indices:
-                self._save_checkpoint(checkpoint_path, input_path, lang, translated)
-                self._problem(
-                    "translation_integrity_failed",
-                    level="error",
-                    message="Проверка полноты не пройдена: непереведённый текст не будет передан в озвучку.",
-                    failed_indices=missing_translation_indices,
-                    checkpoint_path=str(checkpoint_path),
-                )
-                raise RuntimeError(
-                    f"Проверка полноты нашла {len(missing_translation_indices)} пустых переводов. "
-                    "Озвучка не запущена, чтобы не потерять текст. Исправьте их в контрольной точке или повторите перевод."
-                )
+                invalid_translation_outputs = []
+                for index, segment in enumerate(translated, 1):
+                    source_text = (segment.get("source") or "").strip()
+                    translated_text = (segment.get("translated") or "").strip()
+                    if not source_text or not translated_text:
+                        continue
+                    inspection = inspect_translation_response(translated_text, source_text=source_text)
+                    if not inspection.get("valid"):
+                        invalid_translation_outputs.append({
+                            "segment_index": index,
+                            "reason": inspection.get("reason"),
+                            "response_length": inspection.get("response_length"),
+                            "response_sha256": inspection.get("response_sha256"),
+                            "response_preview": inspection.get("preview"),
+                            "source_preview": " ".join(source_text.split())[:240],
+                        })
+                        # Never persist a known provider error as completed progress.
+                        segment["translated"] = ""
 
-            write_translated_text_file(output_path, translated, lang, self.target_info, log=self.log)
+                if invalid_translation_outputs:
+                    self._save_checkpoint(checkpoint_path, input_path, lang, translated)
+                    self._problem(
+                        "translation_integrity_invalid_provider_response",
+                        level="error",
+                        message=(
+                            "Перед TTS обнаружены ответы сервиса перевода вместо перевода. "
+                            "Озвучка заблокирована, плохие записи удалены из контрольной точки."
+                        ),
+                        failure_kind="invalid_translation_output",
+                        impact="tts_blocked_to_prevent_spoken_server_errors",
+                        recovery_action="rerun_translation_from_clean_checkpoint",
+                        invalid_count=len(invalid_translation_outputs),
+                        invalid_samples=invalid_translation_outputs[:20],
+                        checkpoint_path=str(checkpoint_path),
+                    )
+                    raise RuntimeError(
+                        f"Обнаружено {len(invalid_translation_outputs)} ответов сервиса вместо перевода. "
+                        "Озвучка не запущена; повреждённые записи удалены из контрольной точки и "
+                        "будут переведены заново при следующем запуске."
+                    )
+
+                missing_translation_indices = [
+                    index
+                    for index, segment in enumerate(translated, 1)
+                    if (segment.get("source") or "").strip() and not (segment.get("translated") or "").strip()
+                ]
+                if missing_translation_indices:
+                    self._save_checkpoint(checkpoint_path, input_path, lang, translated)
+                    self._problem(
+                        "translation_integrity_failed",
+                        level="error",
+                        message="Проверка полноты не пройдена: непереведённый текст не будет передан в озвучку.",
+                        failed_indices=missing_translation_indices,
+                        checkpoint_path=str(checkpoint_path),
+                    )
+                    raise RuntimeError(
+                        f"Проверка полноты нашла {len(missing_translation_indices)} пустых переводов. "
+                        "Озвучка не запущена, чтобы не потерять текст. Исправьте их в контрольной точке или повторите перевод."
+                    )
+
+                write_translated_text_file(output_path, translated, lang, self.target_info, log=self.log)
 
 # CODEX-PHASE VT5 TTS_TIMELINE — speech generation + Pause Sync timeline
             # Шаг 4: TTS + таймлайн
@@ -1225,6 +1254,9 @@ class ProcessMixin:
             )
             self._check_cancel()
 
+            if job and job.adaptation(pause_plan):
+                self.set_progress(87, "Длинные паузы. Проверьте задание на адаптацию.")
+                return WAITING
             accepted_mix_plan = None
             if should_review_mix(self.audio_settings, mix_preview):
                 self.current_stage = "mix_preview"
@@ -1341,6 +1373,8 @@ class ProcessMixin:
                     self.set_progress(attempt_percent, status)
                 self._problem(event, **details)
 
+            if job:
+                job.guard()
             final_path = _assemble_with_mixer_settings(
                 self.audio_settings,
                 self.ffmpeg,

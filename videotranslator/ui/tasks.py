@@ -26,6 +26,7 @@ from videotranslator.ui.task_details import TaskDetailsWindow
 
 _STATUS_LABELS = {
     "queued": "В очереди",
+    "WAITING_EXTERNAL_TRANSLATION": "Ожидает перевода",
     "running": "Переводится",
     "interrupted": "Продолжение",
     "completed": "Готово",
@@ -449,6 +450,9 @@ class UITasksMixin:
             if successful == total:
                 task["status"] = "completed"
                 task["finished_at"] = _now_iso()
+            elif batch_state.get("status") == "WAITING_EXTERNAL_TRANSLATION" and not cancelled:
+                task["status"] = batch_state["status"]
+                task["finished_at"] = ""
             elif self._closing:
                 task["status"] = "interrupted"
                 task["finished_at"] = ""
@@ -486,6 +490,14 @@ class UITasksMixin:
                 if is_current:
                     self.lbl_tasks_status.config(text="Задача завершена — проверяю следующую в очереди")
                 show_topmost_notification(self.root, title, text, output_dir=output_dir)
+            elif batch_state.get("status") == "WAITING_EXTERNAL_TRANSLATION" and not cancelled:
+                if is_current:
+                    self.lbl_tasks_status.config(text="Распознавание завершено. Откройте «Перевод с ИИ».")
+                    from .qwen import show
+                    jobs = [e["external_job"] for e in batch_state["files"]
+                            if e.get("status") == task["status"] and e.get("external_job")]
+                    if jobs:
+                        self._safe_after(0, show, self, jobs)
             elif cancelled:
                 if is_current:
                     self.lbl_tasks_status.config(text="Текущая задача отменена")
@@ -612,8 +624,8 @@ class UITasksMixin:
         if isinstance(windows, dict):
             windows.pop(str(task_id or ""), None)
 
-    def _retry_selected_task(self):
-        task_id = self._selected_task_id()
+    def _retry_selected_task(self, task_id=None):
+        task_id = task_id or self._selected_task_id()
         if not task_id:
             return
         already_completed = False

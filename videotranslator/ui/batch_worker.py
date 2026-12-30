@@ -18,6 +18,7 @@ from pathlib import Path
 from videotranslator.media.process import find_ffmpeg as _legacy_find_ffmpeg, find_ffprobe as _legacy_find_ffprobe
 from videotranslator.media.video import output_has_video_and_audio as _legacy_output_has_video_and_audio
 from videotranslator.network.translation_circuit import SharedTranslationCircuit
+from videotranslator.translation.workflow import WAITING
 from videotranslator.pipeline.translator import VideoTranslator as _legacy_VideoTranslator
 from videotranslator.recovery.batch import get_batch_recovery_state_path as _legacy_get_batch_recovery_state_path, input_file_signature, save_batch_recovery_state
 from videotranslator.reports.output import make_unique_output_path
@@ -340,6 +341,8 @@ class UIBatchWorkerMixin:
                 source_identity = _identity(Path(file_path))
 
                 def record_publication(candidate, destination, kind):
+                    if batch_state.get("external") is True and getattr(translator, "external_guard", None):
+                        translator.external_guard()
                     receipt = make_receipt(task_id, idx, current_input, receipt_settings,
                                            source_identity, candidate, destination, kind, self._cancel_event)
                     previous_output = entry["output_path"]
@@ -363,6 +366,8 @@ class UIBatchWorkerMixin:
                             and audio_settings.get("auto_ru") is not True):
                         mix_kwargs = dict(mix_preview=self.review_mix,
                             mix_preview_state=MixTaskSnapshot(task_id, idx, entry, save_state_safely))
+                    if batch_state.get("external") is True:
+                        mix_kwargs = {"external": True}
                     file_ok = translator.process(
                         file_path,
                         output_path,
@@ -376,7 +381,10 @@ class UIBatchWorkerMixin:
                         **mix_kwargs,
                     )
                     effective_output_path = str(getattr(translator, "completed_output_path", "") or output_path)
-                    if file_ok:
+                    if file_ok is WAITING:
+                        entry.update(status=WAITING.value, external_job=translator.external_job_id,
+                                     output_path="", last_error="")
+                    elif file_ok:
                         successful += 1
                         output_path = effective_output_path
                         entry.update({
@@ -393,7 +401,7 @@ class UIBatchWorkerMixin:
                     entry["elapsed_sec"] = round(time.monotonic() - file_started_at, 3)
                     self._problem(
                         "batch_file_finished",
-                        level="info" if file_ok else "warning",
+                        level="info" if file_ok or file_ok is WAITING else "warning",
                         message="Обработка файла закончена.",
                         file_index=idx,
                         files_total=total,
@@ -475,8 +483,10 @@ class UIBatchWorkerMixin:
                 or str(entry.get("status") or "") in {"failed", "missing"}
                 for entry in entries
             )
+            waiting = sum(isinstance(e, dict) and e.get("status") == WAITING.value for e in entries)
             batch_state["status"] = (
-                "completed" if successful == total else ("cancelled" if cancelled else "incomplete")
+                "completed" if successful == total else "cancelled" if cancelled
+                else WAITING.value if waiting == pending else "incomplete"
             )
             save_state_safely()
             self._resume_batch_state = None if successful == total else batch_state
@@ -501,8 +511,10 @@ class UIBatchWorkerMixin:
                 output_dir=os.path.abspath(out_folder),
                 normal_log=log_path,
             )
-            has_errors = successful < total and not cancelled
+            has_errors = successful + waiting < total and not cancelled
             status_text = "Отменено" if cancelled else ("Завершено с ошибками" if has_errors else "Завершено")
+            if batch_state["status"] == WAITING.value:
+                status_text = "Ожидает перевода"
             if queue_owned and hasattr(self, "_set_progress_for_task"):
                 self._safe_after(0, self._set_progress_for_task, task_id, 0, status_text)
             else:
@@ -525,7 +537,10 @@ class UIBatchWorkerMixin:
                     if cancelled else
                     f"Обработано: {successful}/{total}\n📁 {out_folder}\n🧾 Лог: {log_path}"
                 )
-                if successful < total:
+                if batch_state["status"] == WAITING.value:
+                    dialog_title = "Ожидает перевода"
+                    dialog_message = "Откройте «Перевод с ИИ», чтобы скачать задания."
+                elif successful < total:
                     dialog_message += "\n\nНезавершённые файлы сохранены. Их можно продолжить при следующем запуске."
                 self._safe_after(0, messagebox.showinfo, dialog_title, dialog_message)
         except Exception as exc:

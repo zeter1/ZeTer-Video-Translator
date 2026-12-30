@@ -1,8 +1,5 @@
-# Optional local Hybrid AI runtime. Model/voice DATA is downloaded separately
-# from the "Переводчики и голоса" tab. build_exe.bat installs these before
-# freezing so the finished EXE can import the engines without external Python.
-argostranslate==1.11.0
-transformers>=4,<6
+# Local speech runtime. Keep shared CTranslate2 for ASR.
+ctranslate2
 sentencepiece
 safetensors
 huggingface_hub

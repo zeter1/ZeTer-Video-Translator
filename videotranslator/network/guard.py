@@ -330,6 +330,47 @@ class ReusableGoogleTranslator:
         except Exception:
             self.google_module = None
 
+    @classmethod
+    def for_scoped_job(cls, target, *, guard, scope, transport_factory):
+        """Bounded JSON adapter pilot; injected trusted test transport only.
+
+        Not the production job factory and not atomic HTTP revocation.
+        No default HTTP transport, mobile fallback or global requests proxy.
+        """
+        provider = 'google-json-gtx'
+        generation = guard.check_online_admission(scope, provider, 'construct', frozenset())
+        self = cls.__new__(cls)
+        self._scoped_guard = guard
+        self._scoped_scope = scope
+        self._scoped_generation = generation
+        self._scoped_closed = False
+        self.target = str(target or 'ru')
+        self._pace_lock = threading.Lock()
+        self._last_request_at = 0.0
+        self._min_request_interval = max(0.0, float(TRANSLATION_MIN_REQUEST_INTERVAL_SEC))
+        self._preferred_backend = self.BACKEND_JSON
+        self._route_event = None
+        self.google_module = self.original_requests = self.proxy = None
+        self.requests_module = self.translator = None
+        self.session = transport_factory()
+        try:
+            guard.check_online_admission(scope, provider, 'construct', frozenset(),
+                                         generation=generation)
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def _check_scoped_request(self, operation):
+        guard = getattr(self, '_scoped_guard', None)
+        if guard is None:
+            return
+        if self._scoped_closed or operation not in ('translate', 'repair'):
+            raise PermissionError('Scoped Google operation denied')
+        guard.check_online_admission(
+            self._scoped_scope, 'google-json-gtx', operation, frozenset({'target_text'}),
+            generation=self._scoped_generation)
+
     def _pace(self):
         with self._pace_lock:
             now = time.monotonic()
@@ -338,12 +379,17 @@ class ReusableGoogleTranslator:
                 time.sleep(remaining)
             self._last_request_at = time.monotonic()
 
-    def _translate_json(self, text: str) -> str:
+    def _translate_json(self, text: str, *, operation='translate') -> str:
+        self._check_scoped_request(operation)
+        scoped = getattr(self, '_scoped_guard', None) is not None
         if self.session is None:
             raise RuntimeError("requests session unavailable for google json endpoint")
         self._pace()
+        self._check_scoped_request(operation)
+        options = {'allow_redirects': False} if scoped else {}
+        endpoint = 'https://translate.googleapis.com/translate_a/single' if scoped else self.JSON_ENDPOINT
         response = self.session.get(
-            self.JSON_ENDPOINT,
+            endpoint,
             params={
                 "client": "gtx",
                 "sl": "auto",
@@ -352,7 +398,11 @@ class ReusableGoogleTranslator:
                 "q": text,
             },
             timeout=(NETWORK_CONNECT_TIMEOUT_SEC, NETWORK_READ_TIMEOUT_SEC),
+            **options,
         )
+        self._check_scoped_request(operation)
+        if scoped and 300 <= response.status_code < 400:
+            raise RuntimeError('Scoped Google redirects forbidden')
         response.raise_for_status()
         payload = response.json()
         chunks = payload[0] if isinstance(payload, list) and payload else None
@@ -365,9 +415,12 @@ class ReusableGoogleTranslator:
         ).strip()
         if not translated:
             raise RuntimeError("Google JSON endpoint returned empty translation")
+        self._check_scoped_request(operation)
         return translated
 
     def _translate_mobile(self, text: str) -> str:
+        if getattr(self, '_scoped_guard', None) is not None:
+            raise PermissionError('Scoped Google mobile fallback denied')
         self._pace()
         return self.translator.translate(text)
 
@@ -376,7 +429,12 @@ class ReusableGoogleTranslator:
             return (self.BACKEND_MOBILE, self.BACKEND_JSON)
         return (self.BACKEND_JSON, self.BACKEND_MOBILE)
 
-    def translate(self, text: str) -> str:
+    def translate(self, text: str, *, operation='translate') -> str:
+        if getattr(self, '_scoped_guard', None) is not None:
+            # Never widen endpoint or silently retry a scoped request.
+            return self._translate_json(text, operation=operation)
+        if operation != 'translate':
+            raise ValueError('Explicit operation requires scoped Google client')
         failures = []
         first_backend = self._backend_order()[0]
         for backend in self._backend_order():
@@ -418,6 +476,10 @@ class ReusableGoogleTranslator:
         return self._preferred_backend
 
     def close(self):
+        if getattr(self, '_scoped_guard', None) is not None:
+            if self._scoped_closed:
+                return
+            self._scoped_closed = True
         try:
             if self.google_module is not None and getattr(self.google_module, "requests", None) is self.proxy:
                 self.google_module.requests = self.original_requests
