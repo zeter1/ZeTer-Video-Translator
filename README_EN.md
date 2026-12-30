@@ -11,7 +11,8 @@
 </p>
 
 <h1 align="center">ZeTer Video Translator</h1>
-<p align="center"><strong>Translate video transcripts into your language and create Russian narration.</strong></p>
+<p align="center"><strong>AI-assisted video translation and dubbing</strong></p>
+<p align="center">Watch foreign-language tutorials, courses, lectures and interviews with Russian narration.</p>
 <p align="center"><a href="https://github.com/zeter1/ZeTer-Video-Translator/releases"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-Download_EXE-167D56?style=for-the-badge&amp;logo=windows&amp;logoColor=white"></a></p>
 <p align="center"><a href="CHANGELOG.md">Changelog</a> · <a href="https://dkoles.com">Author website</a> · <a href="https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101">Development services</a></p>
 
@@ -19,7 +20,19 @@ ZeTer Video Translator is a Windows application that turns local recordings into
 
 > **Current workflow:** the new user-facing workflow does not require a built-in machine translation engine. You manually send the exported task to ChatGPT, Codex or Qwen and import the response. Access to or a subscription for external services is not included in the EXE.
 
-[Features](#features) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Updates](#updates) · [Models and requirements](#models-and-requirements) · [FAQ](#faq)
+[Download](https://github.com/zeter1/ZeTer-Video-Translator/releases) · [Quick start](#quick-start) · [Features](#features) · [How it works](#how-it-works) · [Interface](#interface) · [Languages](#supported-languages) · [Models](#models-and-requirements) · [Updates](#updates) · [FAQ](#faq)
+
+## Who is it for?
+
+| Use case | Example |
+|---|---|
+| Learning | Foreign-language courses, lectures and workshops |
+| Developers and IT | Programming tutorials, technical demonstrations and conferences |
+| Marketing and business | Training on advertising, sales and digital tools |
+| Language learners | Compare original speech, translation and subtitles |
+| Content creators | Localize your own videos and materials you have permission to use |
+
+**What makes ZeTer Video Translator different:** choose an external AI service, review translated text before narration, and create synchronized MP4 output. The manual task exchange does not require configuring an API key in the application.
 
 ## Features
 
@@ -36,6 +49,10 @@ ZeTer Video Translator is a Windows application that turns local recordings into
 
 ## How it works
 
+**Video → Speech recognition → External AI translation → Translation review → Narration → Finished MP4**
+
+The diagram below shows the full workflow, including file exchange with the AI service.
+
 ~~~mermaid
 flowchart TD
     A["1. Add video"] --> B["2. Choose settings and ASR model"]
@@ -51,6 +68,10 @@ flowchart TD
 ### Why Pause Sync?
 
 A translated sentence may be longer than the original. Simply replacing the audio can cause explanations to lag behind the screen. Pause Sync uses natural pauses first, then limited speech acceleration and, when needed, temporarily freezes the video until narration finishes. The output duration may change.
+
+### Synchronization example
+
+Imagine a source segment lasting 4 seconds and a Russian narration lasting 6 seconds. Without synchronization, the translation could overlap the next segment. Pause Sync accounts for available pauses and allowed speech acceleration, and holds a frame if needed. This is an illustration, not a measured benchmark.
 
 ## Quick start
 
@@ -196,6 +217,17 @@ Use Limits and terminology («Лимиты и термины») to adjust part s
 
 If the problem persists, report the app version, failing stage and sanitized logs in [Issues](https://github.com/zeter1/ZeTer-Video-Translator/issues/new/choose).
 
+## Processing multiple videos
+
+1. Add files or a folder, select the output directory and start recognition.
+2. Track each video's progress in Tasks («Задачи»).
+3. In AI translation («Перевод с ИИ»), export a task for each required video. Do not mix responses from different tasks.
+4. Import completed responses; for long videos, retry only missing parts.
+5. Review the completeness and quality of each translation, then narrate and assemble the ready jobs.
+6. Check the output files. If processing is interrupted, keep the working data and check available recovery options.
+
+Before starting a large queue, process one short sample with the same settings. This helps you choose the voice and recognition model without reprocessing the whole folder.
+
 ## Interface
 
 These screenshots predate the external translation workflow update and may not reflect the current interface.
@@ -204,17 +236,36 @@ These screenshots predate the external translation workflow update and may not r
 
 <a href="docs/screenshots/home.png"><img src="docs/screenshots/home.png" alt="Main window" width="100%"></a>
 
+Main window: choose source files and processing settings.
+
 ### Translation editor
 
 <a href="docs/screenshots/editor.png"><img src="docs/screenshots/editor.png" alt="Translation editor" width="100%"></a>
+
+Editor: compare original text and translation before narration.
 
 ### Voices
 
 <a href="docs/screenshots/voices.png"><img src="docs/screenshots/voices.png" alt="Voices" width="100%"></a>
 
+Voices: choose the narration method.
+
 ### Light theme
 
 <a href="docs/screenshots/light.png"><img src="docs/screenshots/light.png" alt="Light theme" width="100%"></a>
+
+Alternative light interface theme.
+
+## Supported languages
+
+| Stage | Support |
+|---|---|
+| Whisper recognition | Multilingual; depends on the installed model |
+| TinyASR recognition | English, Russian and Ukrainian |
+| Text translation | Target languages available in the interface; quality depends on the external AI |
+| Video narration | Russian in the current interface |
+
+Text translation into other languages does not imply narration support for those languages. Choose Whisper for source languages outside TinyASR's supported list.
 
 ## Models and requirements
 
@@ -232,6 +283,25 @@ These screenshots predate the external translation workflow update and may not r
 - Internet access is required for model downloads, external translation, online voices and update checks.
 
 Fixed minimum and recommended RAM/VRAM requirements have not been established here; performance depends on the recording, model and hardware. Verify each model and voice license before commercial use.
+
+### Choosing recognition and narration models
+
+| Option | When to choose it |
+|---|---|
+| Auto | Start here if you are unsure which installed model suits your PC |
+| Whisper Base | When moderate resource requirements are important |
+| Whisper Small | When a larger model is desired and your PC can handle the load |
+| TinyASR | As an alternative to Whisper for supported languages |
+
+| Voice | Processing location | When to choose it |
+|---|---|---|
+| Silero | Local PC | For local Russian narration |
+| Piper | Local PC | For local narration with a compatible voice and engine |
+| Edge TTS | External service | When internet access and sending text to the provider are acceptable |
+
+On a lower-powered PC, start with a short sample, Auto or a lighter installed model. Close resource-intensive applications and check available disk space. Evaluate the result on your own recording before starting a large queue.
+
+Processing speed depends on hardware, video length, engines and settings. Comparative benchmarks and guaranteed processing times have not been published.
 
 ## Updates
 
@@ -258,6 +328,14 @@ Recognition and local voices run on the PC. Manual external AI translation sends
 
 ## FAQ
 
+**Do I need to upload my original video to ChatGPT or Qwen?** No. In the described workflow, you submit the exported text task; the video itself is processed locally.
+
+**Can I use the application entirely offline?** Local recognition and voices can work with installed models, but manual translation through an external online service requires access to that service.
+
+**Why might the finished MP4 be longer than the original?** Pause Sync may hold the video to avoid cutting off translated narration.
+
+**How can I improve translation quality for technical videos?** Supply terminology before exporting, then review names, commands, numbers and units in the editor after importing.
+
 **Do I need an API key?** The manual external AI file-exchange workflow does not require configuring an API key inside the app. Access conditions for the external service depend on its provider.
 
 **What if the AI returns an incomplete translation?** Retry missing parts following the exported instructions and preserve the identifiers. The app checks response completeness and format.
@@ -267,6 +345,17 @@ Recognition and local voices run on the PC. Manual external AI translation sends
 **Can I translate long videos?** Tasks are split into parts; resource usage and service limits depend on length and model. Start with a short sample.
 
 **What if a job fails?** Keep recovery data. See [support](SUPPORT.md) or [open an issue](https://github.com/zeter1/ZeTer-Video-Translator/issues/new/choose) with version, failing stage and sanitized logs.
+
+## Known limitations
+
+- Narration in the current interface is limited to Russian.
+- External translation is manual; limits, availability and usage terms depend on the service.
+- Automatic structural validation does not guarantee semantic translation accuracy.
+- MP4 duration may change because of Pause Sync.
+- Recovery depends on saved data and compatible checkpoints.
+- Check rights to source materials and the terms of models, voices and external services before commercial use.
+
+[Suggest an improvement or report a bug](https://github.com/zeter1/ZeTer-Video-Translator/issues/new/choose)
 
 ## Development and verification
 
