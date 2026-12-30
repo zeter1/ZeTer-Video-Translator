@@ -75,17 +75,23 @@ For ChatGPT/Codex, upload the archive to a conversation and ask the service to f
 
 ## Interface
 
-<details>
-<summary>Historical interface screenshots (before the external translation workflow update)</summary>
+These screenshots predate the external translation workflow update and may not reflect the current interface.
 
-| Main window | Editor |
-|---|---|
-| [![Main window](docs/screenshots/home.png)](docs/screenshots/home.png) | [![Editor](docs/screenshots/editor.png)](docs/screenshots/editor.png) |
-| Voices | Light theme |
-| [![Voices](docs/screenshots/voices.png)](docs/screenshots/voices.png) | [![Light theme](docs/screenshots/light.png)](docs/screenshots/light.png) |
+### Main window
 
-These screenshots are retained for reference and may not reflect the current interface. Follow the quick-start instructions above for the current workflow.
-</details>
+<a href="docs/screenshots/home.png"><img src="docs/screenshots/home.png" alt="Main window" width="100%"></a>
+
+### Translation editor
+
+<a href="docs/screenshots/editor.png"><img src="docs/screenshots/editor.png" alt="Translation editor" width="100%"></a>
+
+### Voices
+
+<a href="docs/screenshots/voices.png"><img src="docs/screenshots/voices.png" alt="Voices" width="100%"></a>
+
+### Light theme
+
+<a href="docs/screenshots/light.png"><img src="docs/screenshots/light.png" alt="Light theme" width="100%"></a>
 
 ## Models and requirements
 

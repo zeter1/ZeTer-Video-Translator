@@ -75,17 +75,23 @@ flowchart TD
 
 ## Интерфейс
 
-<details>
-<summary>Исторические снимки интерфейса (до обновления сценария внешнего перевода)</summary>
+Снимки сделаны до обновления сценария внешнего перевода и могут не совпадать с текущим интерфейсом.
 
-| Главное окно | Редактор |
-|---|---|
-| [![Главное окно](docs/screenshots/home.png)](docs/screenshots/home.png) | [![Редактор](docs/screenshots/editor.png)](docs/screenshots/editor.png) |
-| Голоса | Светлая тема |
-| [![Голоса](docs/screenshots/voices.png)](docs/screenshots/voices.png) | [![Светлая тема](docs/screenshots/light.png)](docs/screenshots/light.png) |
+### Главное окно
 
-Снимки сохранены для справки и могут не совпадать с текущим интерфейсом. Для актуального порядка действий используйте инструкцию выше.
-</details>
+<a href="docs/screenshots/home.png"><img src="docs/screenshots/home.png" alt="Главное окно" width="100%"></a>
+
+### Редактор перевода
+
+<a href="docs/screenshots/editor.png"><img src="docs/screenshots/editor.png" alt="Редактор перевода" width="100%"></a>
+
+### Голоса
+
+<a href="docs/screenshots/voices.png"><img src="docs/screenshots/voices.png" alt="Голоса" width="100%"></a>
+
+### Светлая тема
+
+<a href="docs/screenshots/light.png"><img src="docs/screenshots/light.png" alt="Светлая тема" width="100%"></a>
 
 ## Модели и требования
 
