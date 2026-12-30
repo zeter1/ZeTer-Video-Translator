@@ -1,4 +1,4 @@
-let s={jobs:[],files:[],current:'',jobFilter:'all',library:'voices',voiceTab:'all',sample:'Добрый день! Так будет звучать перевод вашего видео.',sampleSpeed:'1.00',term:'',logTask:'all',level:'all',events:[],only:false,find:'',phrase:0,editError:''},opened='',opener='',snackTimeout,seq=0,view='home'
+let s={jobs:[],files:[],current:'',jobFilter:'all',library:'voices',voiceTab:'all',sample:'Добрый день. Это проверка русского голоса.',sampleSpeed:'1.00',term:'',logTask:'all',level:'all',events:[],only:false,find:'',phrase:0,editError:''},opened='',opener='',snackTimeout,seq=0,view='home'
 const send=(command,obj=null)=>window.chrome.webview.postMessage([channel,++seq,command,obj])
 window.addEventListener('error',()=>send('uiError'))
 let state={},catalog={items:[]},review=null,voicePlaying='',notices=[],unread=false
@@ -55,11 +55,10 @@ function go(k){
 function showState(p){
  Object.assign(s,p.form,{files:p.files,events:p.logs,jobs:p.tasks.map(makeJob)})
  s.current=s.files[0]?.id||''
- state=p.status;catalog=p.catalog;notices=p.notices
+ state=p.status;catalog=p.catalog;notices=p.notices;unread=!!notices.length
  render(true);document.body.classList.add('ready');send('paint')
 }
 function settingsChanged(form){
- const prevMixer={bg:s.bg,dub:s.dub}
  Object.assign(s,form)
  theme()
  if(view==='home'){
@@ -67,7 +66,6 @@ function settingsChanged(form){
    $('.setup').outerHTML=options()
    if(key&&!opened)$(key,$('#shell'))?.focus({preventScroll:true})
  }else if(view==='settings'||view==='models'||view==='voices'&&s.library!=='dict')render()
- if(opened==='sound'){$('input[data-k="bg"]').disabled=!s.keep;syncMixerSound(prevMixer)}
  if(dictionary===s.pron)pronError=''
  if($('#words')){
    $('#wordError').textContent=pronError
@@ -81,6 +79,7 @@ function refreshStatus(p){
  if(view==='home'&&(p.blocked!==before.blocked||p.running!==before.running))$('.setup').outerHTML=options()
  if(view==='models')render()
  if(view==='queue'&&(p.cancel!==before.cancel||p.message!==before.message))render()
+ if(view==='about'&&(p.releaseStatus!==before.releaseStatus||p.checkingRelease!==before.checkingRelease))render()
  if(view==='settings'&&p.saveError!==before.saveError)render()
 }
 Object.assign(actions,{

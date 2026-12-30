@@ -18,7 +18,7 @@ function editor(){
  <div class="field"><div class="between"><label for="translation" class="slabel">Перевод</label>${ib('revertLine','Вернуть исходный перевод','Undo2','','',17)}</div>
  <textarea data-k="translation" class="editorText" id="translation" rows="2" placeholder="Введите перевод">${esc(l.text)}</textarea><div id="editError" role="alert" class="bad small" ${!s.editError?'hidden':''}>${esc(s.editError)}</div></div>
  <div class="subhead"><label class="checkrow small"><input data-k="skip" type="checkbox" ${l.skip?'checked':''}>Только субтитры, без озвучки</label><div class="flex gap4">${ib('prevLine','Предыдущая фраза','ChevronLeft','','',19,n===0)}${ib('nextLine','Следующая фраза','ChevronRight','','',19,n===d.lines.length-1)}</div></div>
- ${d.ru?`<div class="flex wrap gap8">${btn("sampleLine","Слушать Piper","Play","piper","smallbtn flat")}${btn("sampleLine","Слушать Edge","Play","edge","smallbtn flat")}<small class="dim" data-sound></small></div>`:""}<div class="subhead bottomline">${t?link('cancel','Отменить задачу','',t.id,'muted'):link('go','К переводу','ArrowLeft','home','muted')}
+ ${d.ru?`<div class="flex wrap gap8">${btn("sampleLine","Слушать локально","Play","piper","smallbtn flat")}${btn("sampleLine","Слушать Edge","Play","edge","smallbtn flat")}<small class="dim" data-sound></small></div>`:""}<div class="subhead bottomline">${t?link('cancel','Отменить задачу','',t.id,'muted'):link('go','К переводу','ArrowLeft','home','muted')}
  ${btn('applyText','Применить и озвучить','AudioLines','','primary')}</div>
  </div></section></div></div>`
 }

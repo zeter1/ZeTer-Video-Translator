@@ -141,15 +141,28 @@ class Job:
         return True
 
     def require_voice(self, translator):
-        from videotranslator.models.catalog import get_model
+        from videotranslator.models.catalog import voice_model
         _require(self.target == "ru", "Для этого языка пока нет проверенного локального голоса")
+        if translator.audio_settings.get("voice_mode") == "edge":
+            from videotranslator.config import get_voice_options
+            voice = translator.selected_voice
+            _require(voice in get_voice_options("Русский").values(), "Этот голос Edge недоступен")
+            confirm = getattr(translator, "confirm_edge", None)
+            _require(callable(confirm) and confirm(self.video.name, voice) is True,
+                     "Отправка текста в Microsoft не разрешена. Озвучка остановлена.")
+            return
         voice = translator.audio_settings["preferred_piper_voice"]
-        _require(voice in ("piper-denis-ru", "piper-dmitri-ru"), "Выберите Дениса или Дмитрия")
-        item = get_model(voice)
+        item = voice_model(voice)
+        _require(item is not None, "Выберите русский голос из раздела «Модели»")
         translator._locked_piper = voice
         identity = translator._resolve_piper_cache_identity(report_substitution=False)
-        _require(identity["resolved_voice_id"] == voice, "Установленный голос Piper не найден")
+        _require(identity["resolved_voice_id"] == voice, "Выбранный голос не найден. Установите его в разделе «Модели».")
         path = Path(identity["model_path"])
+        if item["engine"] == "silero":
+            digest = fingerprint(path, self.store.cancel)[7:]
+            _require(digest == item["sha256"], "Неизвестная версия Silero")
+            translator.audio_settings["external_voice_sha"] = digest
+            return
         pair = tuple(fingerprint(p, self.store.cancel)[7:] for p in (path, str(path)+".json"))
         # Earlier official rhasspy/piper-voices revision 3b9e4ab00c008a19c894f97bddf7f67b9b3ba6c3
         previous = {
@@ -158,6 +171,6 @@ class Job:
             "piper-dmitri-ru": ("f073356ebc4bd0f80c5af58df2953a5988bd5bdab1eb38635ce960b071fbefcb",
                                 "667ef3117bc642c2892dff7690d8bdc8ca4228aeaa783b2dc1416df632855e0d"),
         }
-        _require(pair in (previous[voice], (item["sha256"], item["config_sha256"])),
+        _require(pair in (previous.get(voice), (item["sha256"], item["config_sha256"])),
                  "Неизвестная версия голоса Piper")
         translator.audio_settings["external_voice_sha"] = pair[0]

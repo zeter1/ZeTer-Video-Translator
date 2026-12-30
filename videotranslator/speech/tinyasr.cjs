@@ -65,11 +65,18 @@ if (['en','ru','uk'].includes(result.lang) && result.prob>=0.50) {
       result.groups.push(JSON.parse(text))
     }
   }
+  let lastProgress=-Infinity
   for(let i=0;i<+count;i+=160000) {
     const size=Math.min(160000,+count-i), p=pcm(i,size)
     x.tinyasr_file_push(f,p,size)
     x.tinyasr_dealloc(p,size*4)
     drain()
+    // Actual audio submitted and drained; never mix telemetry into result JSON.
+    const done=i+size, now=performance.now()
+    if(now-lastProgress>=1000 || done===+count) {
+      fs.writeSync(2,'TINYASR_PROGRESS '+done+' '+count+'\n')
+      lastProgress=now
+    }
   }
   x.tinyasr_file_finish(f)
   drain()

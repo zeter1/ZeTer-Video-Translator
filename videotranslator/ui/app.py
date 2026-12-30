@@ -10,6 +10,7 @@ import sys
 import tkinter as tk
 from videotranslator.core.diagnostics import classify_exception, compact_exception, redact_diagnostic_text
 from videotranslator.diagnostics.problem_logger import ProblemLogger
+from videotranslator.ui.app_updates import check_for_updates
 from videotranslator.ui.layout import UILayoutMixin
 from videotranslator.ui.network import UINetworkMixin
 from videotranslator.ui.queue import UIQueueMixin
@@ -90,6 +91,7 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
             titlebar(self.root, light=self.light_theme)
         self._safe_after(250, self._offer_batch_recovery)
         self._safe_after(900, self.schedule_model_maintenance)
+        self._safe_after(1200, check_for_updates, self)
         self._safe_after(1800, self._dispatch_next_task)
 
 

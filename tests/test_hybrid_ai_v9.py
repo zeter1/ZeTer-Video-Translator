@@ -772,8 +772,8 @@ class ModelManagerReliabilityTests(unittest.TestCase):
             staging = manager._transaction_staging_path(item)
             path.mkdir(parents=True, exist_ok=True)
             staging.mkdir(parents=True, exist_ok=True)
-            (path / "active.bin").write_bytes(b"active")
-            (staging / "partial.bin.part").write_bytes(b"partial")
+            (path / item["filename"]).write_bytes(b"active")
+            (staging / (item["filename"] + ".part")).write_bytes(b"partial")
 
             removed = manager.remove(item["id"])
 

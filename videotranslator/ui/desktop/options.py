@@ -7,7 +7,7 @@ from tkinter import messagebox
 
 from videotranslator.config import (MODELS_MAP, SPEECH_SPEED_LIMITS, get_voice_options,
                                     get_language_labels, APP_DIAGNOSTIC_VERSION)
-from videotranslator.models.catalog import get_catalog
+from videotranslator.models.catalog import get_catalog, voice_choices
 from videotranslator.translation.context import TOPIC_PROFILES
 from videotranslator.tts.pronunciation import parse_pronunciation, russian_speech
 from videotranslator.sync.pause import normalize_tts_text
@@ -129,6 +129,8 @@ def read_catalog(a):
         vals=tree.item(k,"values") if tree.exists(k) else ()
         status=vals[5] if len(vals)>5 else "Недоступно"
         items.append(dict(id=k,name=row["name"],kind=row["type"],status=status,
+            engine=row["engine"],choices=voice_choices(row),
+            removable=row["type"]=="voice" and status not in ("Не установлено","Недоступно"),
             update=k in getattr(a,"_model_updates",{}), available=status in ("Установлено","Есть обновление"),size=row.get("size_note") or f"{row.get('size_download_mb',0):g} МБ",
             disk=row.get("size_disk_mb",0),quality=row.get("quality",""),license=row.get("license_note","")))
     from ..speech_models import catalog

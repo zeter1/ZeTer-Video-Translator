@@ -156,12 +156,12 @@ class CompletionNotifications:
         # Opening Explorer (including an error) never dismisses the notice.
 
 
-def show_topmost_notification(root, title: str, message: str, *, output_dir: str = "", action=None) -> None:
-    """Called by task completion on the GUI thread, never by the batch worker."""
+def show_topmost_notification(root, title: str, message: str, *, output_dir: str = "", action=None, kind=None) -> None:
+    """Show a notice on the GUI thread, never from a background worker."""
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("Уведомление должно создаваться в главном потоке Tkinter.")
     view = getattr(root, "_vt_desktop", None)
-    kind = ("info" if action else "warning" if "ошиб" in title.lower() else "success")
+    kind = kind or ("info" if action else "warning" if "ошиб" in title.lower() else "success")
     notice_id = ""
     if view and not view.closed:
         notice_id, action = view.notify(title, message, output_dir, kind, action)

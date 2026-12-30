@@ -18,9 +18,9 @@ from videotranslator.sync.pause import normalize_tts_text
 from videotranslator.tts.pronunciation import parse_pronunciation, russian_speech
 
 
-_MODES = {"Автоматически, с резервным голосом": "auto",
+_MODES = {"Локальный голос по умолчанию": "auto",
           "Только выбранный Edge": "edge",
-          "Только выбранный Piper": "piper"}
+          "Только выбранный локальный голос": "piper"}
 _playing = threading.Lock()
 
 
@@ -32,10 +32,14 @@ def render_sample(directory, text, engine, voice, settings, speed, stop):
     if engine == "piper":
         from videotranslator.models.manager_v8 import RuntimeModelManager
         from videotranslator.tts.piper import PiperVoice
-        models = dict(RuntimeModelManager().installed_piper_voices(voice, language="ru"))
+        models = dict(RuntimeModelManager().installed_local_voices(voice, language="ru"))
         if voice not in models:
-            raise FileNotFoundError("Piper")
-        PiperVoice().synthesize(text, models[voice], raw)
+            raise FileNotFoundError("Локальный голос")
+        if voice.startswith("silero-"):
+            from videotranslator.tts.silero import SileroVoice
+            SileroVoice().synthesize(text, models[voice], raw, voice)
+        else:
+            PiperVoice().synthesize(text, models[voice], raw)
     elif engine == "edge" and voice.startswith("ru-"):
         import edge_tts
         raw = raw.with_suffix(".mp3")
@@ -80,8 +84,13 @@ def _play(reply, stop, *params):
     except CancelledError:
         reply.put("Остановлено")
     except Exception as exc:
-        hint = "Проверьте установку голоса Piper" if params[1] == "piper" else "Проверьте доступ к Edge"
-        reply.put(f"{hint} и звук ({type(exc).__name__})")
+        hint = "Проверьте установку голоса в разделе «Модели»" if params[1] == "piper" else "Проверьте доступ к Edge"
+        if params[1] == "edge" and getattr(exc, "status", None) == 403:
+            reply.put("Microsoft отклонил запрос (403). Обновите edge-tts или выберите локальный голос.")
+        elif params[1] == "edge" and type(exc).__name__ in {"ConnectionClosedBeforeAudio", "IncompleteAudio", "NoAudioReceived"}:
+            reply.put("Edge не передал полный звук. Проверьте подключение или выберите локальный голос.")
+        else:
+            reply.put(f"{hint} и звук ({type(exc).__name__})")
     finally:
         _playing.release()
 
@@ -135,7 +144,7 @@ def preview_bar(parent, text_fn, edge, settings_fn, speed_fn=lambda: 1.0):
             if pending is not None:
                 frame.after_cancel(pending)
 
-    local_btn = ttk.Button(frame, text="Слушать Piper", command=lambda: start("piper"))
+    local_btn = ttk.Button(frame, text="Слушать локально", command=lambda: start("piper"))
     online_btn = ttk.Button(frame, text="Отправить в Edge и слушать", command=lambda: start("edge"),
                             state="normal" if edge.startswith("ru-") else "disabled")
     cancel = ttk.Button(frame, text="Стоп", state="disabled", command=stop.set)
@@ -158,7 +167,7 @@ def voice_dialog(app):
     mode = ttk.Combobox(panel, state="readonly", values=list(_MODES))
     mode.pack(fill="x", pady=6)
     mode.current(list(_MODES.values()).index(getattr(app, "voice_mode", "auto")))
-    ttk.Label(panel, text="При автоматическом переводе программа сначала проверяет установленный Piper. "
+    ttk.Label(panel, text="При автоматическом переводе программа сначала проверяет локальный голос. "
               "В режиме «Только» при недоступности голоса обработка остановится. "
               "Готовые реплики сохранятся. Выбор не меняет задания в очереди.",
               wraplength=480).pack(anchor="w")
@@ -166,7 +175,7 @@ def voice_dialog(app):
     words = tk.Text(panel, height=5, width=62, wrap="word", undo=True)
     words.insert("1.0", getattr(app, "pronunciation", ""))
     words.pack(fill="both", expand=True)
-    ttk.Label(panel, text="Пример для сравнения · Edge работает онлайн, Piper на компьютере").pack(
+    ttk.Label(panel, text="Пример для сравнения · Edge работает онлайн, Silero и Piper на компьютере").pack(
         anchor="w", pady=(12, 4))
     sample = tk.Text(panel, height=3, width=62, wrap="word", undo=True)
     sample.insert("1.0", "Сравните KPI двух кампаний. Бюджет — 20–30 долларов, рост — 15%.")

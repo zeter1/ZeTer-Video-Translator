@@ -147,10 +147,10 @@ class TimelineBuildMixin:
                 if provider == "piper":
                     self._voice_mode = "piper"
                     self._locked_piper = first[2].get("actual_voice", "")
-                    self.log(f"   Диктор для всего видео — Piper, {self._locked_piper}")
-                    self.set_progress(55, f"Озвучка всего видео через Piper — {self._locked_piper}")
+                    self.log(f"   Диктор для всего видео — {self._locked_piper}")
+                    self.set_progress(55, f"Озвучка всего видео — {self._locked_piper}")
             elif self._voice_mode != "auto":
-                raise RuntimeError("Закреплённый голос недоступен. Проверьте голос во вкладке «Переводчики и голоса».")
+                raise RuntimeError("Закреплённый голос недоступен. Проверьте голос во вкладке «Модели».")
             else:
                 preparation_failures.append(i)
         with ThreadPoolExecutor(max_workers=TTS_PREPARE_WORKERS, thread_name_prefix="tts-prepare") as executor:

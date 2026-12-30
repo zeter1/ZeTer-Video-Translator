@@ -200,7 +200,7 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "Packaged model installation/inference failed with exit code $($process.ExitCode)" }
           $report = Get-Content $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
           if (-not $report.frozen) { throw 'Model test must run inside frozen EXE' }
-          foreach ($name in @('piper-dmitri-ru','piper-denis-ru','piper-irina-ru','piper-ruslan-ru')) {
+          foreach ($name in @('piper-dmitri-ru','piper-denis-ru','piper-irina-ru','piper-ruslan-ru','piper-natasha-ru','piper-valya-ru','piper-berkut-ru','silero-v5-6-ru')) {
             if ($report.checks.$name.status -ne 'PASS') { throw "Missing or failed model check: $name" }
           }
 
@@ -281,7 +281,9 @@ jobs:
           set -euo pipefail
           short_sha="${GITHUB_SHA::7}"
           tag="build-$short_sha"
-          title="ZeTer Video Translator — Windows-сборка $short_sha"
+          version=$(sed -nE 's/^APP_DIAGNOSTIC_VERSION = "([0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+)"[[:space:]]*$/\1/p' videotranslator/config.py)
+          [[ -n "$version" && "$version" != *$'\n'* ]] || { echo "Invalid APP_DIAGNOSTIC_VERSION"; exit 1; }
+          title="ZeTer Video Translator $version — Windows-сборка $short_sha"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$title" --notes-file RELEASE_NOTES_RU.md
             gh release upload "$tag" release/ZeTer-Video-Translator.exe release/ZeTer-Video-Translator.sha256.txt --repo "$GITHUB_REPOSITORY" --clobber

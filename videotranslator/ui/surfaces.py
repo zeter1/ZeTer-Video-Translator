@@ -44,7 +44,7 @@ def badge(parent, p, kind):
     c.create_oval(3, 3, 21, 21, outline=color, width=2)
     if kind == "success":
         c.create_line(8, 12, 11, 15, 16, 9, fill=color, width=2, joinstyle="round", capstyle="round")
-    elif kind == "info":
+    elif kind in ("info", "update"):
         c.create_line(12, 11, 12, 16, fill=color, width=2, capstyle="round")
         c.create_oval(11, 7, 13, 9, fill=color, outline=color)
     else:

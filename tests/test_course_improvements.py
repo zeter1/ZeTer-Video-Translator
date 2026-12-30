@@ -422,7 +422,7 @@ class AutomaticWindowTests(unittest.TestCase):
         voice_dialog(self.app)
         self.root.update()
         dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
-        self.assertTrue(button(dialog, "Слушать Piper").winfo_ismapped())
+        self.assertTrue(button(dialog, "Слушать локально").winfo_ismapped())
         button(dialog, "Отмена").invoke()
         done, result = threading.Event(), {}
         rows = [dict(start=0, end=2, source="Welcome.", translated="Добро пожаловать."),

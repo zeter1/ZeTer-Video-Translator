@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import ttk
 from videotranslator.ui import dialogs as messagebox
 
-from videotranslator.models.catalog import get_catalog
+from videotranslator.models.catalog import get_catalog, voice_choices
 from videotranslator.models.manager_v8 import RuntimeModelManager
 
 
@@ -123,7 +123,7 @@ class UIModelsMixin:
                    command=lambda: show(self)).pack(anchor="w", pady=4)
         ttk.Checkbutton(
             options,
-            text="При запуске проверять установленные модели/голоса и предлагать обновление или восстановление",
+            text="При запуске проверять версию программы на GitHub, модели и голоса",
             variable=self.var_auto_update_local_ai,
             command=self.save_settings,
         ).pack(anchor="w")
@@ -137,15 +137,19 @@ class UIModelsMixin:
         voice_row = ttk.Frame(intro)
         voice_row.pack(fill="x", pady=(6, 0))
         ttk.Label(voice_row, text="Предпочитаемый локальный голос:").pack(side="left")
-        voice_rows = [row for row in get_catalog() if row.get("type") == "voice"]
-        self._piper_voice_label_to_id = {row["name"]: row["id"] for row in voice_rows}
+        self._piper_voice_label_to_id = {
+            label: key for row in get_catalog() for key, label in voice_choices(row).items()
+        }
         self.combo_local_voice = ttk.Combobox(
             voice_row, values=list(self._piper_voice_label_to_id), state="readonly", width=42
         )
-        if voice_rows:
-            self.combo_local_voice.set(voice_rows[0]["name"])
+        if self._piper_voice_label_to_id:
+            self.combo_local_voice.current(0)
         self.combo_local_voice.pack(side="left", padx=8)
-        self.combo_local_voice.bind("<<ComboboxSelected>>", lambda _event: self.save_settings())
+        def choose_local(_event):
+            self.voice_mode = "piper"
+            self.save_settings()
+        self.combo_local_voice.bind("<<ComboboxSelected>>", choose_local)
         from videotranslator.ui.voice_preview import voice_dialog
         ttk.Button(voice_row, text="Голос и произношение…",
                    command=lambda: voice_dialog(self)).pack(side="left")
@@ -418,11 +422,18 @@ class UIModelsMixin:
         except Exception as exc:
             self.lbl_model_action.config(text=f"Не удалось прочитать состояние моделей: {type(exc).__name__}: {exc}")
             return
+        if hasattr(self, "combo_local_voice"):
+            engine_ready = any(r["id"] == "piper-engine" and r["installed"] for r in rows)
+            self.combo_local_voice.configure(values=[
+                label for row in rows if row["installed"] and row["integrity"] == "ok"
+                and (row["engine"] != "piper" or engine_ready)
+                for label in voice_choices(row).values()
+            ])
         for item in rows:
             if item.get("type") == "translation":
                 continue
             kind = {"translation": "Переводчик", "voice": "Голос", "voice_engine": "TTS движок"}.get(item.get("type"), item.get("type", ""))
-            if item.get("id") in getattr(self, "_model_updates", {}):
+            if item.get("installed") and item.get("id") in getattr(self, "_model_updates", {}):
                 status = "Есть обновление"
             elif item.get("installed"):
                 status = "Установлено" if item.get("integrity") == "ok" else f"Проблема: {item.get('integrity')}"
@@ -467,8 +478,8 @@ class UIModelsMixin:
         self._model_action_running = bool(busy)
         self._refresh_model_button_state()
 
-    def _model_action(self, action: str, *, approved=None):
-        if getattr(self, "_model_action_running", False):
+    def _model_action(self, action: str, *, approved=None, speech_key=None):
+        if getattr(self, "_model_action_running", False) or getattr(self, "_asr_installing", False):
             return
         if getattr(self, "_processing", False):
             messagebox.showinfo(
@@ -476,12 +487,17 @@ class UIModelsMixin:
                 "Дождитесь завершения обработки видео. Установка, обновление и удаление моделей во время работы отключены.",
             )
             return
-        model_id, language = approved or (self._selected_model_id(), "")
+        model_id, language = approved or (speech_key or self._selected_model_id(), "")
         if not model_id:
             messagebox.showinfo("Выберите модель", "Сначала выберите переводчик, движок или голос в таблице.")
             return
         catalog = {row["id"]: row for row in get_catalog()}
         item = catalog.get(model_id) or {}
+        if speech_key is not None:
+            from videotranslator.ui import speech_models
+            if action != "remove" or approved or speech_key not in (*speech_models.asr.WHISPER, "tiny"):
+                raise ValueError("Недопустимая операция распознавания")
+            item = {"name": speech_models.MODELS[speech_key][0], "engine": "asr"}
         if getattr(self, "_external_only", False) and (model_id == "argos-route" or item.get("type") == "translation"):
             return
         if model_id == "argos-route" and approved:
@@ -497,8 +513,19 @@ class UIModelsMixin:
                 "Большие файлы будут скачаны только после этого подтверждения.",
             ):
                 return
-        if action == "remove" and not messagebox.askyesno("Удаление", f"Удалить «{item.get('name', model_id)}»?"):
-            return
+        if action == "remove":
+            if item.get("type") == "voice_engine":
+                messagebox.showinfo("Движок Piper", "Удалять можно отдельные голоса. Движок используется всеми голосами Piper.")
+                return
+            note = ""
+            if speech_key and speech_key != "tiny":
+                note = "\nФайл Whisper находится в общем кэше. Другим программам понадобится скачать его заново."
+            elif item.get("engine") == "silero":
+                note = "\nВсе пять голосов Silero будут удалены вместе."
+            if not messagebox.askyesno("Удаление модели", f"Удалить «{item['name']}»?{note}\nМодель можно скачать снова. Видео и переводы сохранятся."):
+                return
+            if any(getattr(self, flag, False) for flag in ("_processing", "_model_action_running", "_asr_installing", "_closing")):
+                return
 
         self._set_model_buttons_busy(True)
         self.lbl_model_action.config(text=f"{item.get('name', model_id)}: {action}…")
@@ -510,7 +537,10 @@ class UIModelsMixin:
             if getattr(self, "_closing", False):
                 return
             if success and action in ("install", "update", "remove"):
-                getattr(self, "_model_updates", {}).pop(model_id, None)
+                getattr(self, "_asr_updates" if speech_key else "_model_updates", {}).pop(model_id, None)
+                if action == "remove":
+                    pending = getattr(self, "_requested_model_installs", [])
+                    pending[:] = [p for p in pending if p[0] != model_id]
             self.lbl_model_action.config(text=message)
             self._set_model_buttons_busy(False)
             if approved:
@@ -520,6 +550,9 @@ class UIModelsMixin:
             elif not success:
                 messagebox.showerror("Менеджер моделей", message)
             self.refresh_ai_models()
+            window = getattr(self, "_speech_window", None)
+            if speech_key and window and window.winfo_exists():
+                window.refresh_models()
 
         def run():
             started_at = time.monotonic()
@@ -540,7 +573,8 @@ class UIModelsMixin:
                     status = self.runtime_model_manager.update(model_id, progress_cb=progress)
                     message = f"Обновлено и проверено: {item.get('name', model_id)}."
                 elif action == "remove":
-                    removed = self.runtime_model_manager.remove(model_id)
+                    removed = (speech_models.remove(speech_key) if speech_key
+                               else self.runtime_model_manager.remove(model_id))
                     message = (
                         f"Удалено: {item.get('name', model_id)}."
                         if removed else f"Компонент уже отсутствует: {item.get('name', model_id)}."

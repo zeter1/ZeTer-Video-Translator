@@ -30,7 +30,7 @@ def configure_probe_environment():
 
 
 def run_model_probe(root):
-    from videotranslator.models.catalog import get_model
+    from videotranslator.models.catalog import SILERO_ID, iter_piper_voices, voice_choices, get_model
     from videotranslator.models.manager_v8 import RuntimeModelManager
     from videotranslator.tts.piper import PiperVoice
     report = {"frozen": bool(getattr(sys, "frozen", False)), "checks": {}}
@@ -55,18 +55,32 @@ def run_model_probe(root):
         if not status["installed"] or status["integrity"] != "ok":
             raise RuntimeError(f"Installation failed: {status}")
         return status
-    def synthesize(slug):
-        item = get_model(f"piper-{slug}-ru")
-        status = install(item["id"])
-        target = root / f"{slug}.wav"
-        PiperVoice().synthesize("Проверка русского голоса.", Path(status["path"]) / item["filename"], target)
+    def validate(target):
+        import array
         with wave.open(str(target), "rb") as wav:
             frames, rate = wav.getnframes(), wav.getframerate()
-        if frames <= 0 or rate <= 0:
+            samples = array.array("h", wav.readframes(frames))
+        if frames <= 0 or rate <= 0 or max(map(abs, samples), default=0) < 100:
             raise RuntimeError("Empty PCM audio")
         return {"frames": frames, "sample_rate": rate}
-    for slug in ("dmitri", "denis", "irina", "ruslan"):
-        check(f"piper-{slug}-ru", lambda slug=slug: synthesize(slug))
+    def synthesize(item):
+        status = install(item["id"])
+        model = Path(status["path"]) / item["filename"]
+        text = "Проверка русского голоса."
+        if item["engine"] == "silero":
+            from videotranslator.tts.silero import SileroVoice
+            engine = SileroVoice()
+            results = {}
+            for key in voice_choices(item):
+                target = root / f"{key}.wav"
+                engine.synthesize(text, model, target, key)
+                results[key] = validate(target)
+            return {"speakers": results}
+        target = root / (item["id"] + ".wav")
+        PiperVoice().synthesize(text, model, target)
+        return validate(target)
+    for item in [*iter_piper_voices(), get_model(SILERO_ID)]:
+        check(item["id"], lambda item=item: synthesize(item))
     return 0 if all(row["status"] == "PASS" for row in report["checks"].values()) else 1
 
 

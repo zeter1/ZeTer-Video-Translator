@@ -10,6 +10,7 @@ from videotranslator.core.cancel import CancelledError
 from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain, redact_diagnostic_text
 from videotranslator.config import NETWORK_CONNECT_TIMEOUT_SEC, NETWORK_READ_TIMEOUT_SEC
 from videotranslator.models.manager_v8 import RuntimeModelManager
+from videotranslator.models.catalog import SILERO_ID
 from videotranslator.tts.piper import PiperVoice
 from videotranslator.network.http import edge_tts_timeout_for_text, install_requests_default_timeout, progressive_retry_delay
 from videotranslator.sync.pause import normalize_tts_text
@@ -38,7 +39,9 @@ class TTSGenerateMixin:
         manager = getattr(self, "_piper_manager", None)
         if manager is None:
             manager = self._piper_manager = RuntimeModelManager()
-        list_method = getattr(manager, "installed_piper_voices", None)
+        list_method = getattr(manager, "installed_local_voices", None)
+        if not callable(list_method):
+            list_method = getattr(manager, "installed_piper_voices", None)
         if callable(list_method):
             resolved = list(list_method(preferred_id, language="ru"))
         else:  # Compatibility with older test doubles/extensions.
@@ -59,7 +62,7 @@ class TTSGenerateMixin:
             self._problem(
                 "tts_piper_voice_substituted",
                 level="warning",
-                message="Предпочитаемый локальный Piper-голос не установлен; выбран другой установленный локальный голос.",
+                message="Предпочитаемый локальный голос не установлен; выбран другой установленный локальный голос.",
                 preferred_piper_voice=preferred_id,
                 actual_piper_voice=identities[0]["resolved_voice_id"],
             )
@@ -247,8 +250,8 @@ class TTSGenerateMixin:
 
             if not identities and not piper_errors and not getattr(self, "_piper_offer_sent", False):
                 self._piper_offer_sent = True
-                self._problem("local_model_suggested", message="Не найден голос Piper.",
-                              model_id=preferred_id)
+                self._problem("local_model_suggested", message="Не найден локальный голос.",
+                              model_id=(SILERO_ID if preferred_id.startswith("silero-") else preferred_id))
             for identity in identities:
                 preferred_id = identity["requested_voice_id"]
                 resolved_voice_id = identity["resolved_voice_id"]
@@ -268,9 +271,14 @@ class TTSGenerateMixin:
                             return "piper"
                         if os.path.exists(path):
                             os.remove(path)
-                        if getattr(self, "_piper_voice_engine", None) is None:
-                            self._piper_voice_engine = PiperVoice()
-                        self._piper_voice_engine.synthesize(text, model_path, path)
+                        if resolved_voice_id.startswith("silero-"):
+                            from videotranslator.tts.silero import SileroVoice
+                            engine = self.__dict__.setdefault("_silero_voice_engine", SileroVoice())
+                            engine.synthesize(text, model_path, path, resolved_voice_id)
+                        else:
+                            if getattr(self, "_piper_voice_engine", None) is None:
+                                self._piper_voice_engine = PiperVoice()
+                            self._piper_voice_engine.synthesize(text, model_path, path)
                         if os.path.exists(path) and os.path.getsize(path) > 1000:
                             self.tts_cache.store(
                                 piper_key,
@@ -290,20 +298,20 @@ class TTSGenerateMixin:
                             count = self._increment_tts_stat("piper_created")
                             if count <= 3 or count % 50 == 0:
                                 self.log(
-                                    f"        📴 [{segment_index}] Piper локально ({resolved_voice_id}); "
+                                    f"        📴 [{segment_index}] Локальная озвучка ({resolved_voice_id}); "
                                     f"сегментов: {count}"
                                 )
                             self._set_final_tts_provider(segment_index, "piper")
                             return "piper"
-                        raise RuntimeError("Piper создал пустой WAV")
+                        raise RuntimeError("Пустой WAV при локальной озвучке")
                 except Exception as exc:
                     piper_errors.append((resolved_voice_id, exc))
                     self._increment_tts_stat("piper_failures")
                     self._problem(
                         "tts_piper_voice_failed_trying_next",
                         level="warning",
-                        message=("Закреплённый голос Piper не сработал." if getattr(self, "_locked_piper", "")
-                                 else "Локальный голос Piper не сработал. Проверяем оставшиеся голоса."),
+                        message=("Закреплённый голос не сработал." if getattr(self, "_locked_piper", "")
+                                 else "Локальный голос не сработал. Проверяем оставшиеся голоса."),
                         tts_segment_index=segment_index,
                         preferred_piper_voice=preferred_id,
                         failed_piper_voice=resolved_voice_id,
@@ -319,15 +327,15 @@ class TTSGenerateMixin:
                 last_voice, last_exc = piper_errors[-1]
                 if (not getattr(self, "_piper_offer_sent", False)
                         and isinstance(last_exc, (RuntimeError, ImportError))
-                        and not PiperVoice().available()):
+                        and not last_voice.startswith("silero-") and not PiperVoice().available()):
                     self._piper_offer_sent = True
                     self._problem("local_model_suggested", message="Недоступен движок Piper.",
                                   model_id="piper-engine")
                 self._problem(
                     "tts_piper_fallback_failed",
                     level="warning",
-                    message=("Закреплённый голос Piper недоступен. Другой голос не подставлен."
-                             if getattr(self, "_locked_piper", "") else "Не удалось озвучить фразу через Piper."),
+                    message=("Закреплённый голос недоступен. Другой голос не подставлен."
+                             if getattr(self, "_locked_piper", "") else "Не удалось озвучить фразу локально."),
                     tts_segment_index=segment_index,
                     preferred_piper_voice=preferred_id,
                     attempted_piper_voices=[voice_id for voice_id, _exc in piper_errors],

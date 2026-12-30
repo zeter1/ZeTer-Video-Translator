@@ -35,9 +35,26 @@ Recovery: `recovery/tasks.py` owns the durable multi-task FIFO queue, `recovery/
 
 `pipeline/timeline_mix.py` can stream compatible ordered PCM segments. Other formats and overlaps retain the FFmpeg path. `media/fragment_render.py` and `media/fragment_assembly.py` validate long CFR timelines with bounded probe output. Keep the cumulative pause rounding in `sync/pause.py` consistent with `recovery/fragment_plan.py`.
 
+## Russian voices
+
+The Models tab installs one catalog item per Piper voice and a single Silero package.
+`models/catalog.py:voice_choices` maps each installation to stable speaker IDs. The legacy
+`preferred_piper_voice` field and `piper` mode also carry local Silero selections so saved
+queues keep their format. The speaker ID separates audio cache entries. `translation/workflow.py`
+checks the selected model before assembly. `tts/silero.py` must authenticate the exact bytes
+against the pinned SHA-256 before importing the executable Torch package. Never load arbitrary
+checkpoints or fetch code through Torch Hub.
+
+For Russian Edge jobs the saved choice is not consent. The worker asks through the GUI queue
+for each confirmed video before synthesis. A refusal, stale request or missing callback blocks
+transmission. Speech recognition removal uses `ui/speech_models.py` and only the files listed
+in `speech/local_asr.py`. Shared runtime packages are outside model removal.
+
 ## Application version
 
 `videotranslator/config.py` owns `APP_DIAGNOSTIC_VERSION`. For each delivered update set the local date and increment the last revision once using `YYYY.MM.DD.N`. Rechecks of the same update keep the same number. Record it with a local timestamp and numeric UTC offset in `CHANGELOG.md`. Verify the package `__version__`, the legacy public API and the diagnostics session and report version fields. Queue and recovery schema numbers change only for actual format changes.
+
+The Windows release workflow puts this version in the GitHub release title. The tag remains a commit identifier. When startup checks are enabled, `ui/app_updates.py` checks the latest public stable release with an uploaded `ZeTer-Video-Translator.exe`. Legacy releases use the first level-two heading of the release notes. The About screen can check manually. Installation is manual through the project's fixed Releases page.
 
 ## Facades
 

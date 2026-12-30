@@ -1,5 +1,5 @@
 openai-whisper>=20250625
-edge-tts>=7.2.8
+edge-tts>=7.4.3,<8
 gTTS>=2.5
 moviepy<2
 numpy

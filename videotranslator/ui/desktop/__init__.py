@@ -11,6 +11,7 @@ from videotranslator.core.paths import get_translated_texts_dir
 from videotranslator.ui.task_details import build_task_details_snapshot
 from videotranslator.core.diagnostics import redact_diagnostic_text
 from videotranslator.tts.pronunciation import parse_pronunciation, russian_speech
+from ..app_updates import check_for_updates, open_releases
 from .host import Window
 from .preview import Media
 from .review import Review
@@ -112,6 +113,9 @@ class Desktop(Window, Samples):
             def accept():
                 if not notice[6] or self.closed or self.app._closing:
                     return
+                if kind == "update":
+                    callback()  # The release link stays available in the notification history.
+                    return
                 notice[6] = ""
                 self.notice_actions.pop(key, None)
                 callback()
@@ -144,10 +148,12 @@ class Desktop(Window, Samples):
         a = self.app
         return dict(running=a._processing, cancel=a._processing and a._cancel_event.is_set(),
                     blocked=a.btn_start.instate(["disabled"]),
-                    busy=bool(getattr(a, "_model_action_running", False)),
+                    busy=bool(getattr(a, "_model_action_running", False) or getattr(a, "_asr_installing", False)),
                     model=str(a.lbl_model_action.cget("text")),
                     planned=[p[0] for p in getattr(a, "_requested_model_installs", [])],
                     message=str(a.lbl_tasks_status.cget("text")),
+                    checkingRelease=getattr(a, "_checking_release", False),
+                    releaseStatus=getattr(a, "_release_status", ""),
                     saveError=bool(getattr(a, "_settings_failed", False)))
 
     def form(self):
@@ -186,6 +192,8 @@ class Desktop(Window, Samples):
         return snapshots
 
     def sync(self):
+        if self.app.var_auto_ru.get() is True:
+            set_option(self.app, ["auto", False])
         self.last_form = read_form(self.app)
         self.sent_status = self.status()
         self.models_dirty = False
@@ -255,6 +263,8 @@ class Desktop(Window, Samples):
         try:
             with a._task_queue_lock:
                 ids = {x["task_id"] for x in a._task_queue_state["tasks"]}
+            if a.var_auto_ru.get() is True:
+                set_option(a, ["auto", False])
             a.start()
             with a._task_queue_lock:
                 saved = any(x["task_id"] not in ids for x in a._task_queue_state["tasks"])
@@ -296,6 +306,9 @@ class Desktop(Window, Samples):
             self.media.request(obj, player=command == "player")
         elif command == "subtitles":
             open_dir(str(get_translated_texts_dir()))
+        elif command == "removeSpeech":
+            if isinstance(obj, str) and obj in ("base", "small", "tiny"):
+                a._model_action("remove", speech_key=obj)
         elif command == "speechModels":
             from ..speech_models import MODELS, show
             show(a, obj if isinstance(obj, str) and obj in MODELS else None)
@@ -325,6 +338,10 @@ class Desktop(Window, Samples):
             self.models_dirty = True
         elif command == "scan" and not a._processing and not getattr(a, "_model_action_running", False):
             a.schedule_model_maintenance(manual=True)
+        elif command == "checkRelease":
+            check_for_updates(a, manual=True)
+        elif command == "releases":
+            open_releases(self.root)
         elif command == "refresh":
             a.refresh_ai_models()
         elif command == "sample":

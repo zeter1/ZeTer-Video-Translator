@@ -59,7 +59,7 @@ function updateJobs(rows){
  updateNav()
  if(view==='queue')render()
  if(view==='home'){
-   const h=$('.helper');if(h)h.outerHTML=guide()
+
    const b=$('.launch');if(b)b.outerHTML=new DOMParser().parseFromString(options(),'text/html').querySelector('.launch').outerHTML
  }
  if(opened==='details'){

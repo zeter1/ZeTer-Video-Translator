@@ -6,11 +6,16 @@ import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, simpledialog
 from . import dialogs as messagebox
+from .exchange_visibility import Visibility, job_states, hidden_jobs, finished_jobs
 import webbrowser
 
 from videotranslator.core.paths import get_translation_checkpoints_dir
 from videotranslator.translation.workflow import metadata, registry, WAITING
-from videotranslator.translation.exchange import Profile, defaults, prepare, preview, publish, batches, make_plan
+from videotranslator.translation.exchange import Profile, defaults, prepare, preview, publish, batches, make_plan, export_extension
+
+CHATGPT_ZIP_HELP = ("Скачайте задание в ZIP. Не распаковывайте архив: прикрепите его целиком "
+                    "в новый чат ChatGPT/CODEX и отправьте. Скачайте выданный архив с переводом "
+                    "и загрузите его в программу кнопкой «Загрузить выполненное задание» (шаг 3).")
 
 LABELS = {WAITING.value: "Нужно задание", "PARTIAL": "Частично",
           "READY_FOR_REVIEW": "Проверьте текст", "CONFIRMED": "Подтверждено"}
@@ -28,16 +33,27 @@ def show(app, jobs=None):
             panel.desktop = None
             panel.win.deiconify()
             panel.win.lift()
+        if jobs:
+            panel.history = False
+            panel.buttons["Показать завершённые"].configure(text="Показать завершённые")
+            panel.requested = jobs
         panel.refresh()
     if jobs:
         panel.requested = jobs
     return panel
 
 
-def _scan(base):
+def _scan(base, states):
     jobs = registry(base)
-    return {jid: (store, path, store.read(), metadata(store)[1])
+    data = {jid: (store, path, store.read(), metadata(store)[1])
             for jid, (store, path) in jobs.items()}
+    visibility = Visibility(base)
+    archived, completed = visibility.read()
+    new = finished_jobs(data, states, completed) - completed
+    if new:
+        visibility.completed(new)
+        completed.update(new)
+    return data, archived, completed
 
 
 def _run(out, func, args, kwargs):
@@ -62,6 +78,12 @@ class Panel:
         self.profiles = {}
         self.requested = []
         self.states = {}
+        self.scan_states = {}
+        self.archived = set()
+        self.completed = set()
+        self.finished = set()
+        self.history = False
+        self.watch_timer = None
         self.terms = None
         w = self.win = tk.Toplevel(app.root)
         if self.desktop:
@@ -79,6 +101,12 @@ class Panel:
         ttk.Label(top, text="Перевод с ИИ", font=("Segoe UI", 16, "bold")).pack(side="left")
         self.action(top, "Обновить", self.refresh, "right")
         self.action(top, "Лимиты и термины", self.limits, "right")
+        toolbar = ttk.Frame(body)
+        toolbar.pack(fill="x", pady=(8, 0))
+        self.action(toolbar, "Показать завершённые", self.toggle_history, "left")
+        self.action(toolbar, "Удалить выбранные", self.archive_selected, "left")
+        self.action(toolbar, "Вернуть в список", self.restore_selected, "left")
+        self.action(toolbar, "Очистить завершённые", self.clear_completed, "left")
         header = tk.Frame(body, bg="#ede9fe", padx=14, pady=10)
         header.pack(fill="x", pady=12)
         self.step = tk.Label(header, bg="#ede9fe", fg="#48279a", font=("Segoe UI", 12, "bold"))
@@ -125,6 +153,11 @@ class Panel:
                 row.columnconfigure(i, weight=1)
                 self.buttons[label] = ttk.Button(row, text=label, command=fn)
                 self.buttons[label].grid(row=0, column=i, padx=3, ipady=5, sticky="ew")
+        chatgpt = self.buttons["Скачать задание на перевод ChatGPT/CODEX"]
+        for event in ("<Enter>", "<FocusIn>"):
+            chatgpt.bind(event, lambda _: self.hint.config(text=CHATGPT_ZIP_HELP))
+        for event in ("<Leave>", "<FocusOut>"):
+            chatgpt.bind(event, lambda _: self.selection())
         missing = self.buttons["Скачать недостающие задания"]
         for event in ("<Enter>", "<FocusIn>"):
             missing.bind(event, self._explain_missing)
@@ -133,6 +166,7 @@ class Panel:
         ttk.Label(body, text="При загрузке задания в чат его текст получит выбранный сервис. Видео остаётся на компьютере.",
                   foreground="#555").pack(anchor="w", pady=(8,0))
         self.refresh()
+        self.watch_timer = self.win.after(1500, self.watch)
 
     def _explain_missing(self, event):
         if self.busy:
@@ -159,6 +193,7 @@ class Panel:
             self.desktop.controller.AllowExternalDrop = True
         self.desktop.post("exchange", dict(rows=rows, groups=self.groups, busy=self.busy,
             title=self.step.cget("text"), tip=self.tip.cget("text"), hint=self.hint.cget("text"),
+            history=self.history, hidden=len(self.archived | self.finished),
             disabled=[k for k,b in self.buttons.items() if b.instate(["disabled"])]))
 
     def command(self, obj):
@@ -170,7 +205,7 @@ class Panel:
         if self.busy or not self.visible or not isinstance(obj, list) or len(obj)!=2:
             return
         action, keys = obj
-        if action == "drop" and isinstance(keys, list) and 0 < len(keys) <= 500:
+        if action == "drop" and not self.history and isinstance(keys, list) and 0 < len(keys) <= 500:
             if all(isinstance(text, str) and len(text)<=2000000 for text in keys):
                 self.import_files(keys)
             return
@@ -193,6 +228,9 @@ class Panel:
         if self.timer:
             self.win.after_cancel(self.timer)
             self.timer = None
+        if self.watch_timer:
+            self.win.after_cancel(self.watch_timer)
+            self.watch_timer = None
         self.win.destroy()
 
     def _destroy(self, event):
@@ -230,18 +268,61 @@ class Panel:
         self.timer = self.win.after(10, poll)
 
     def refresh(self):
-        self.work(_scan, (self.base,), self.display)
+        if self.busy or self.stop.is_set():
+            return
+        states = job_states(self.tasks())
+        self.work(_scan, (self.base, states), lambda result: self.display(result, states))
+
+    def watch(self):
+        self.watch_timer = None
+        if self.stop.is_set():
+            return
+        if self.visible and not self.busy and job_states(self.tasks()) != self.scan_states:
+            self.refresh()
+        self.watch_timer = self.win.after(1500, self.watch)
 
     def tasks(self):
         return self.app._task_queue_state.get("tasks", [])
 
-    def display(self, data):
+    def toggle_history(self):
+        self.history = not self.history
+        self.buttons["Показать завершённые"].configure(
+            text="Показать активные" if self.history else "Показать завершённые")
+        self.refresh()
+
+    def archive_selected(self):
+        keys = [k for k in self.table.selection() if self.states.get(k) != "processing"]
+        if not keys:
+            return
+        if messagebox.askyesno("Удалить из списка", f"Убрать выбранные задания ({len(keys)}) из списка?\n"
+                                "Видео, переводы и очередь обработки сохранятся. Задания можно вернуть из истории.",
+                                parent=self.owner):
+            self.work(Visibility(self.base).archive, (keys,), lambda _: self.refresh())
+
+    def restore_selected(self):
+        keys = [k for k in self.table.selection() if k in self.archived and k not in self.finished]
+        if keys:
+            self.work(Visibility(self.base).restore, (keys,), lambda _: self.refresh())
+
+    def clear_completed(self):
+        if not self.finished:
+            return
+        # Successfully assembled jobs are already saved in history; do not delete data.
+        self.history = False
+        self.buttons["Показать завершённые"].configure(text="Показать завершённые")
+        self.refresh()
+
+    def display(self, result, states):
+        data, archived, completed = result
         selected = self.requested or self.table.selection()
         self.requested = []
-        self.rows = data
+        self.archived = archived & set(data)
+        self.completed = completed
+        self.finished = finished_jobs(data, states, completed)
+        hidden = hidden_jobs(data, states, archived, completed)
+        self.rows = data = {k: v for k, v in data.items() if (k in hidden) == self.history}
         self.table.delete(*self.table.get_children())
-        states = self.states = {e.get("external_job"): e.get("status") for t in self.tasks()
-                  for e in t["batch_state"]["files"]}
+        self.scan_states = self.states = states
         for jid, (_, path, s, info) in data.items():
             m = s.manifest
             bs = batches(s)
@@ -250,6 +331,10 @@ class Panel:
             length = int(info["duration"])
             voice = {"succeeded": "MP4 готов", "processing": "В работе", "failed": "Ошибка"}.get(
                 states.get(jid), "Ожидание" if m.target_language == "ru" else "Нет голоса")
+            if jid in self.finished:
+                voice = "MP4 готов"
+            elif jid in self.archived:
+                voice += " · Скрыто"
             self.table.insert("", "end", iid=jid, values=(path.name, f"{length//60}:{length%60:02}",
                 m.source_language+" → "+m.target_language, f"{complete} из {len(bs)}" if s.plan else "—",
                 f"{len(present)} из {len(m.segments)}", "Ожидает ответа" if s.plan and not s.translations else LABELS[s.status], voice))
@@ -282,9 +367,12 @@ class Panel:
                 tip = "Откройте «Исправить текст». Если перевод верный, выберите одно видео и нажмите «Озвучить и собрать»."
             elif s.plan:
                 step, title = (3, "Загрузите оставшиеся ответы") if s.translations else (2, "Переведите задание в "+name)
-                tip = ("Распакуйте ZIP. " if len(s.plan["parts"])>1 else "") + (
-                    "Прикрепите каждый MD в новый чат. Сохраните JSON из ответа или скопируйте код. "
-                    "Загрузите все ответы сразу на шаге 3. Если часть потерялась, скачайте недостающие задания.")
+                if service == "chatgpt":
+                    tip = CHATGPT_ZIP_HELP + " Если перевод неполный, скачайте недостающие задания."
+                else:
+                    tip = ("Распакуйте ZIP. " if len(s.plan["parts"])>1 else "") + (
+                        "Прикрепите каждый MD в новый чат. Сохраните JSON из ответа или скопируйте код. "
+                        "Загрузите все ответы сразу на шаге 3. Если часть потерялась, скачайте недостающие задания.")
             else:
                 step, title = 1, "Выберите нейросеть и сохраните задание"
                 tip = "При желании проверьте распознанный текст. Для нескольких видео выделите строки с Ctrl. Выберите одну кнопку на шаге 1."
@@ -293,6 +381,12 @@ class Panel:
             hint += " "+info["notice"]
             if s.manifest.target_language != "ru":
                 hint += " Локальная озвучка для этого языка недоступна."
+        if self.history:
+            step, title, tip = 0, "История переводов", "Готовые MP4 и скрытые задания. Возврат в список доступен для незавершённых скрытых заданий."
+            if not row:
+                hint = "История пока пуста."
+        elif not row and (self.archived or self.finished):
+            hint = "Активных заданий нет. Сохранённые переводы доступны в истории."
         self.step.config(text=(f"Шаг {step} из 4  ·  " if step else "") + title)
         self.tip.config(text=tip)
         for i, marker in enumerate(self.markers, 1):
@@ -310,6 +404,16 @@ class Panel:
                 enabled = row and len(keys)==1
             if name == "Озвучить и собрать":
                 enabled = row and len(keys) == 1 and not s.missing_ids and s.manifest.target_language == "ru" and self.states.get(keys[0]) not in ("processing","succeeded")
+            if self.history:
+                enabled = name in ("Обновить", "Показать завершённые")
+            if name == "Показать завершённые":
+                enabled = True
+            if name == "Удалить выбранные":
+                enabled = not self.history and bool(keys) and all(self.states.get(k) != "processing" for k in keys)
+            if name == "Вернуть в список":
+                enabled = self.history and any(k in self.archived and k not in self.finished for k in keys)
+            if name == "Очистить завершённые":
+                enabled = self.history and bool(self.finished)
             button.state(["!disabled" if enabled else "disabled"])
         self.post()
 
@@ -372,14 +476,19 @@ class Panel:
             return
         pending = iter(keys)
         saved = []
+        saved_services = set()
         def next_job(_=None):
             jid = next(pending, None)
             if not jid:
                 if saved:
+                    instructions = []
+                    if "chatgpt" in saved_services:
+                        instructions.append("ChatGPT/CODEX: " + CHATGPT_ZIP_HELP)
+                    if "qwen" in saved_services:
+                        instructions.append("Qwen: распакуйте ZIP, если есть. Каждый MD отправьте в новый чат. "
+                                            "Скачайте JSON и загрузите ответы на шаге 3.")
                     messagebox.showinfo("Шаг 2 · Задания сохранены",
-                        f"Файлов сохранено — {len(saved)}.\n{saved[0]}\n\n"
-                        "Распакуйте ZIP, если есть. Каждый файл MD отправьте в отдельный новый чат. "
-                        "Скачайте блок JSON или скопируйте его. Вернитесь сюда и загрузите ответы на шаге 3.",
+                        f"Файлов сохранено — {len(saved)}.\n{saved[0]}\n\n" + "\n\n".join(instructions),
                         parent=self.owner)
                 self.refresh()
                 return
@@ -393,22 +502,28 @@ class Panel:
             effective = "adapt" if adapt else mode
             subset = [k for part in old["parts"] for k in part["active"]] if adapt else None
             def save(plan):
-                ext = ".zip" if len(plan["parts"]) > 1 else ".md"
+                ext = export_extension(plan)
                 name = video.stem[:64]+"_"+jid[:8]+("_Qwen" if p.service=="qwen" else "_ChatGPT_CODEX")+ext
                 dest = Path(directory)/name if multi else filedialog.asksaveasfilename(
-                    parent=self.owner, initialfile=name, defaultextension=ext, confirmoverwrite=False)
+                    parent=self.owner, initialfile=name, defaultextension=ext, confirmoverwrite=False,
+                    filetypes=[("ZIP архив", "*.zip")] if ext == ".zip" else [("Markdown", "*.md")])
                 if not dest:
                     return
                 if Path(dest).exists():
                     messagebox.showerror("Экспорт", "Файл уже есть. Выберите другое имя.", parent=self.owner)
                     return
-                saved.append(dest)
-                self.work(_export, (store, video, s.generation, p, effective, terms, dest, self.stop.is_set, subset), next_job)
+                def published(_):
+                    saved.append(dest)
+                    saved_services.add(p.service)
+                    next_job()
+                self.work(_export, (store, video, s.generation, p, effective, terms, dest, self.stop.is_set, subset), published)
             self.work(make_plan, (s, p, effective, terms, subset), save)
         next_job()
 
     def load(self):
-        files = filedialog.askopenfilenames(parent=self.owner, title="Ответы нейросети · выберите один или несколько JSON", filetypes=[("JSON","*.json")])
+        files = filedialog.askopenfilenames(parent=self.owner,
+            title="Ответы нейросети · выберите ZIP или JSON",
+            filetypes=[("ZIP и JSON", ("*.zip", "*.json")), ("ZIP архив", "*.zip"), ("JSON", "*.json")])
         if files:
             self.import_files([Path(p) for p in files])
 
@@ -451,7 +566,7 @@ class Panel:
         self.work(pv.apply, (resolutions, self.stop.is_set), applied)
 
     def edit(self):
-        if self.busy or not self.table.selection():
+        if self.busy or self.history or not self.table.selection():
             return
         store, video, s, _ = self.current()
         win = tk.Toplevel(self.owner)
@@ -514,7 +629,7 @@ class Panel:
                                 parent=self.owner)
             return
         if messagebox.askyesno("Подтверждение перевода", f"{video.name}\nПодтвердить все реплики "
-                                "и продолжить обработку локально?", parent=self.owner):
+                                "и продолжить сборку? Для онлайн-озвучки потребуется отдельное разрешение.", parent=self.owner):
             def resume(_):
                 self.app._retry_selected_task(owner["task_id"])
                 self.visible = False

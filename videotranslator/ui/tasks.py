@@ -5,6 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime
 import os
+import logging
+import sqlite3
 from tkinter import ttk
 from videotranslator.ui import dialogs as messagebox
 
@@ -22,6 +24,14 @@ from videotranslator.recovery.tasks import (
 )
 from videotranslator.ui.notifications import show_topmost_notification
 from videotranslator.ui.task_details import TaskDetailsWindow
+from videotranslator.ui.exchange_visibility import remember_completion
+
+
+def _remember_external_completion(tasks):
+    try:
+        remember_completion(tasks)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        logging.getLogger(__name__).exception("Could not retain external job history")
 
 
 _STATUS_LABELS = {
@@ -467,6 +477,8 @@ class UITasksMixin:
             runtime["progress"] = 100 if successful == total else runtime.get("progress", 0)
             runtime["status_text"] = _STATUS_LABELS.get(task["status"], task["status"])
         persisted = self._persist_task_queue_safely()
+        if persisted:
+            _remember_external_completion([{"batch_state": batch_state}])
         if is_current:
             self._active_task_id = None
             self._resume_batch_state = None
@@ -696,6 +708,7 @@ class UITasksMixin:
             self._refresh_tasks_view(select_task_id=task_id)
             self._show_queue_save_error("удаление задачи")
             return
+        _remember_external_completion([task])
         self._refresh_tasks_view()
 
     def _clear_finished_tasks(self, only_completed=False):
@@ -715,6 +728,8 @@ class UITasksMixin:
             self._refresh_tasks_view()
             self._show_queue_save_error("очистка завершённых задач")
             return
+        _remember_external_completion([t for t in previous_state.get("tasks", [])
+                                       if str(t.get("status") or "") in statuses])
         self._refresh_tasks_view()
 
     def _refresh_tasks_view(self, select_task_id: str = ""):

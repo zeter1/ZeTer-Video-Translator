@@ -44,6 +44,7 @@ def catalog(release=node.PIN):
         if missing_runtime:
             status = "Сначала установите Node.js ниже или нажмите здесь для совместной установки."
         rows.append(dict(id=key, name=name, description=description, available=ready, status=status,
+                         removable=any(p.is_file() for p, *_ in assets),
                          size=f"{sum(f[2] for f in assets)/1e6:.1f} МБ", blocked=missing_runtime))
     return rows
 
@@ -102,6 +103,48 @@ def upgrade(key, stop, progress):
             raise
 
 
+def remove(key):
+    # Retire only this ASR model's files, never a shared Whisper cache.
+    from videotranslator.speech import whisper
+    if key not in (*asr.WHISPER, "tiny"):
+        raise ValueError("Неизвестная модель распознавания")
+    if not whisper._whisper_lock.acquire(blocking=False):
+        raise RuntimeError("Идёт загрузка модели распознавания")
+    try:
+        paths = [p for p, *_ in asr.files(key)]
+        root = paths[0].parent
+        if any(p.parent != root or p.is_symlink() or (p.exists() and not p.is_file())
+               for p in paths) or root.is_symlink() or os.path.isjunction(root):
+            raise ValueError("Нельзя удалить модель по ссылке или из другого каталога")
+        existing = [p for p in paths if p.is_file()]
+        if existing:
+            # Stage in the same directory. Restore earlier files if Windows locks a later one.
+            staging = Path(tempfile.mkdtemp(prefix=key+"-remove-", dir=root))
+            moved = []
+            try:
+                for path in existing:
+                    os.rename(path, staging/path.name)
+                    moved.append(path)
+            except OSError:
+                for path in reversed(moved):
+                    if path.exists():
+                        raise FileExistsError(f"Файлы для восстановления остались в {staging}")
+                    os.rename(staging/path.name, path)
+                staging.rmdir()
+                raise
+            for path in moved:
+                (staging/path.name).unlink()
+            staging.rmdir()
+        for cached in list(whisper._whisper_cache):
+            if cached[0] == key:
+                del whisper._whisper_cache[cached]
+        if any(p.exists() for p in paths):
+            raise OSError("Не все файлы модели удалось удалить")
+        return bool(existing)
+    finally:
+        whisper._whisper_lock.release()
+
+
 def show(app, selected=None):
     existing = getattr(app, "_speech_window", None)
     if existing is not None and existing.winfo_exists():
@@ -143,7 +186,7 @@ def show(app, selected=None):
 
     def start(key):
         nonlocal timer, busy
-        if busy or getattr(app, "_asr_installing", False) or getattr(app, "_processing", False):
+        if busy or getattr(app, "_model_action_running", False) or getattr(app, "_asr_installing", False) or getattr(app, "_processing", False):
             status.config(text="Дождитесь окончания обработки или загрузки.")
             return
         row = next(r for r in catalog(release) if r["id"] == key)
@@ -206,8 +249,7 @@ def show(app, selected=None):
                                   else "Готово. Выберите видео и нажмите «Распознать речь».")
                 else:
                     status.config(text="Не удалось завершить операцию. "+value)
-                for item in catalog(release):
-                    buttons[item["id"]].config(text=button_label(item))
+                refresh()
                 view = getattr(app.root, "_vt_desktop", None)
                 if view:
                     view.models_dirty = True
@@ -220,6 +262,15 @@ def show(app, selected=None):
         update = row.get("newer") if row["id"] == "node" else row["id"] in updates
         return "Обновить" if update else "Проверить" if row["available"] and not row["blocked"] else "Установить"
 
+    def refresh():
+        for item in catalog(release):
+            k = item["id"]
+            buttons[k].config(text=button_label(item))
+            if k in remove_buttons:
+                remove_buttons[k].config(state="normal" if item.get("removable") else "disabled")
+
+    win.refresh_models = refresh
+    remove_buttons = {}
     win.start_model = start
     for row in catalog(release):
         key = row["id"]
@@ -228,7 +279,12 @@ def show(app, selected=None):
         ttk.Label(box, text=row["description"], wraplength=475).pack(side="left", fill="x", expand=True)
         label = button_label(row)
         buttons[key] = ttk.Button(box, text=label, width=15, command=lambda k=key: start(k))
+        if key != "node":
+            remove_buttons[key] = ttk.Button(box, text="Удалить", width=10,
+                command=lambda k=key: app._model_action("remove", speech_key=k))
+            remove_buttons[key].pack(side="right", padx=(6,0), ipady=4)
         buttons[key].pack(side="right", padx=(15,0), ipady=4)
+    refresh()
     progress.pack(fill="x", pady=10)
     status.pack(anchor="w")
     ttk.Button(body, text="Закрыть", command=close).pack(anchor="e", pady=(8,0))

@@ -57,6 +57,53 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.tr.build_timeline.call_args.args[0][0]["translated"], "Слово")
         self._assemble_with_mixer_settings.assert_called_once()
 
+    def test_edge_assembly_requires_fresh_consent_for_confirmed_text(self):
+        args = (*self.args[:2], "ru-RU-SvetlanaNeural", *self.args[3:])
+        def run():
+            return self.tr.process(*args, external=True, audio_settings={"voice_mode": "edge"})
+        self.tr.confirm_edge = Mock(return_value=False)
+        self.assertIs(run(), WAITING)
+        self.tr.confirm_edge.assert_not_called()
+        store, video = next(iter(registry(self.root).values()))
+        s = store.read()
+        store.edit_translations({x.id: "Слово" for x in s.manifest.segments}, video, 0)
+        store.confirm(video, 1)
+        self.assertFalse(run())
+        self.tr.confirm_edge.assert_called_once_with(video.name, args[2])
+        self.tr.build_timeline.assert_not_called()
+        self.tr.confirm_edge.return_value = True
+        self.assertIs(run(), True, self.logs[-6:])
+        self.assertEqual(self.tr.confirm_edge.call_count, 2)
+        self.assertEqual(self.tr.audio_settings["voice_mode"], "edge")
+        self.assertFalse(self.tr.hybrid_translation_settings["local_piper_fallback"])
+        self.tr.build_timeline.assert_called_once()
+
+    def test_explicit_tinyasr_bypasses_whisper(self):
+        self.args = (*self.args[:3], "tinyasr", *self.args[4:])
+        self.tr.set_progress = Mock()
+        def recognized(*args, progress):
+            progress(16000*60, 16000*120, 15)
+            return self.transcribe_video.return_value
+        with patch("videotranslator.speech.local_asr.available", return_value=True), patch(
+                "videotranslator.speech.local_asr.node_runtime.find", return_value=("24", "node")), patch(
+                "videotranslator.speech.local_asr.recognize",
+                side_effect=recognized) as tiny:
+            self.assertIs(self.run_job(), WAITING, self.logs[-5:])
+            tiny.assert_called_once()
+            self.assertTrue(any(c.args[0] == 20 and "50%" in c.args[1]
+                                for c in self.tr.set_progress.call_args_list))
+            self.get_whisper_model.assert_not_called()
+            self.transcribe_video.assert_not_called()
+
+    def test_automatic_tinyasr_fallback_uses_selected_whisper(self):
+        self.args = (*self.args[:3], "auto", *self.args[4:])
+        with patch("videotranslator.speech.local_asr.select_automatic",
+                   return_value=(True, "base", "test selection")), patch(
+                "videotranslator.speech.local_asr.try_tiny", return_value=None) as tiny:
+            self.assertIs(self.run_job(), WAITING, self.logs[-5:])
+            tiny.assert_called_once()
+            self.assertEqual(self.get_whisper_model.call_args.args[0], "base")
+
     def test_legacy(self):
         vt.save_translation_checkpoint(self.old, str(self.source), "ru", "ru", [
             dict(start=0, end=2, source="Раз", translated="Один", manual=True, skip_tts=True)])

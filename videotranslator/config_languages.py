@@ -9,6 +9,8 @@ MODELS_MAP = {
     "base  — баланс (рекомендуется)": "base",
     "small — медленнее, лучше качество": "small",
     "medium — высокая точность (GPU желательно)": "medium",
+    "TinyASR — EN / RU / UK (CPU)": "tinyasr",
+    "Автовыбор модели — по ресурсам компьютера": "auto",
 }
 
 TARGET_LANGUAGES = {
@@ -142,7 +144,6 @@ TARGET_LANGUAGES = {
         "voices": {
             "Дмитрий (мужской)": "ru-RU-DmitryNeural",
             "Светлана (женский)": "ru-RU-SvetlanaNeural",
-            "Дарья (живой женский)": "ru-RU-DariyaNeural",
         },
     },
 }

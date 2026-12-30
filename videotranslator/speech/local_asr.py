@@ -128,7 +128,55 @@ def convert(data, duration):
             dict(engine="tinyasr", word_timestamps=True, precision="int4"))
 
 
-def recognize(wav, cancel):
+class ProgressReader:
+    """Read bounded, complete telemetry lines without touching result stdout."""
+    def __init__(self, stream, total):
+        self.stream, self.total, self.done = stream, total, 0
+        self.discard = False
+
+    def poll(self):
+        old = self.done
+        # A separate read handle never moves the child's write offset.
+        for _ in range(256):
+            pos = self.stream.tell()
+            line = self.stream.readline(256)
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                if len(line) < 256:
+                    self.stream.seek(pos)
+                    break
+                self.discard = True
+                continue
+            if self.discard:
+                self.discard = False
+                continue
+            fields = line.split()
+            if len(fields) != 3 or fields[0] != b"TINYASR_PROGRESS":
+                continue
+            if not fields[1].isdigit() or not fields[2].isdigit():
+                continue
+            done, total = int(fields[1]), int(fields[2])
+            if total == self.total and self.done < done <= total:
+                self.done = done
+        return self.done if self.done > old else None
+
+
+def progress_status(done, total, elapsed):
+    from videotranslator.core.timefmt import fmt_time
+    fraction = min(1.0, max(0.0, done / max(total, 1)))
+    percent = 14 + int(13 * fraction)
+    speed = done / 16000 / max(elapsed, .001)
+    message = (f"TinyASR · {int(100*fraction)}% · "
+               f"{fmt_time(done/16000)} / {fmt_time(total/16000)}")
+    if done >= total:
+        message += " · завершение распознавания"
+    elif elapsed >= 1 and done > 0:
+        message += f" · {speed:.1f}× · осталось ≈ {fmt_time((total-done)/16000/speed)}"
+    return percent, message
+
+
+def recognize(wav, cancel, *, progress=None):
     if cancel.is_set():
         raise CancelledError()
     with wave.open(str(wav), "rb") as audio:
@@ -152,35 +200,130 @@ def recognize(wav, cancel):
     worker = Path(__file__).with_name("tinyasr.cjs").resolve()
     cmd = [node_runtime.executable(), worker, tiny_dir().resolve(), Path(wav).resolve(), str(offset), str(frames), json.dumps(TINY)]
     env = {k:v for k,v in os.environ.items() if k.upper() in ("SYSTEMROOT","WINDIR","TEMP","TMP")}
-    deadline = time.monotonic() + 60 + frames/16000*2
-    with tempfile.TemporaryFile() as output, subprocess.Popen(
-            cmd, env=env, cwd=worker.parent, creationflags=no_console_creationflags(),
-            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL) as child:
-        try:
-            while child.poll() is None:
-                if cancel.wait(.15):
+    started = time.monotonic()
+    deadline = started + 60 + frames/16000*2
+    with tempfile.TemporaryDirectory(prefix="tinyasr-progress-") as tmp, tempfile.TemporaryFile() as output:
+        telemetry = Path(tmp)/"progress.log"
+        with telemetry.open("wb") as error, telemetry.open("rb") as reader, subprocess.Popen(
+                cmd, env=env, cwd=worker.parent, creationflags=no_console_creationflags(),
+                stdin=subprocess.DEVNULL, stdout=output, stderr=error) as child:
+            monitor = ProgressReader(reader, frames)
+
+            def report():
+                done = monitor.poll()
+                if done is not None and progress is not None:
+                    progress(done, frames, time.monotonic()-started)
+
+            try:
+                while child.poll() is None:
+                    if cancel.wait(.15):
+                        raise CancelledError()
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("истекло время распознавания")
+                    report()
+                if cancel.is_set():
                     raise CancelledError()
-                if time.monotonic() > deadline:
-                    raise TimeoutError("истекло время распознавания")
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=5)
-        if cancel.is_set():
-            raise CancelledError()
-        if child.returncode or output.tell() > 16000000:
-            raise ValueError(f"проверьте пакет TinyASR и Node.js (код {child.returncode})")
-        output.seek(0)
-        return convert(json.load(output), frames/16000)
+                report()
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+            if cancel.is_set():
+                raise CancelledError()
+            if child.returncode or output.tell() > 16000000:
+                raise ValueError(f"проверьте пакет TinyASR и Node.js (код {child.returncode})")
+            output.seek(0)
+            return convert(json.load(output), frames/16000)
 
 
-def try_tiny(wav, cancel, log):
+def try_tiny(wav, cancel, log, *, progress=None):
     if not available("tiny") or not node_runtime.find():
         return None
     try:
-        result = recognize(wav, cancel)
+        result = recognize(wav, cancel, progress=progress)
     except (OSError, ValueError, TypeError, KeyError, IndexError, wave.Error, EOFError) as exc:
         log(f"TinyASR — {exc}. Пробую Whisper.")
         return None
     log(f"TinyASR · {result[0]['language']} · реплик {len(result[0]['segments'])}")
     return result
+
+
+# The external-ASR selector is independent of the old automatic translation mode.
+# All budgets are conservative heuristics, not model benchmarks.
+GIB = 1024**3
+
+
+def choose_automatic(installed, tiny_ready, *, ram, vram, cores, cuda):
+    """Choose among installed models; return (try TinyASR, Whisper fallback, reason)."""
+    installed = set(installed)
+    # Prefer broad multilingual Whisper when it fits. TinyASR has only EN/RU/UK.
+    if cuda and vram >= 8*GIB and ram >= 3*GIB:
+        order = ("medium", "small", "base", "tiny")
+    elif cuda and vram >= 3*GIB and ram >= 2*GIB:
+        order = ("small", "base", "tiny")
+    elif cuda and vram >= int(1.5*GIB) and ram >= 2*GIB:
+        order = ("base", "tiny")
+    elif not cuda and ram >= 6*GIB and cores >= 8:
+        order = ("small", "base", "tiny")
+    elif not cuda and ram >= 2*GIB:
+        order = ("base", "tiny")
+    else:
+        order = ("tiny", "base")
+    suitable = next((name for name in order if name in installed), None)
+    # Never choose a larger installed model solely because smaller ones are absent.
+    # The local-only Whisper loader reports missing Base without downloading it.
+    fallback = suitable or "base"
+    sufficient = (ram >= 2*GIB and (not cuda or vram >= int(1.5*GIB)))
+    prefer_tiny = tiny_ready and (not sufficient or suitable is None)
+    resources = f"RAM {ram/GIB:.1f} GiB, VRAM {vram/GIB:.1f} GiB, CPU {cores}"
+    choice = f"TinyASR; fallback Whisper {fallback}" if prefer_tiny else f"Whisper {fallback}"
+    return prefer_tiny, fallback, f"{choice} ({resources})"
+
+
+def _free_ram():
+    try:
+        import psutil
+        return int(psutil.virtual_memory().available)
+    except (ImportError, OSError, AttributeError):
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                    (k, ctypes.c_ulonglong) for k in ("total", "available", "page_total",
+                    "page_available", "virtual_total", "virtual_available", "extended")]
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.available)
+        except (OSError, AttributeError):
+            pass
+    return 0
+
+
+def select_automatic(cuda):
+    """Inspect local resources at recognition time; never fetch models."""
+    from .whisper import _whisper_cache
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home()/".cache")/"whisper"
+    installed = set()
+    for name, minimum in (("tiny", 70_000_000), ("base", 140_000_000),
+                          ("small", 480_000_000), ("medium", 1_500_000_000)):
+        if (name, "cuda" if cuda else "cpu") in _whisper_cache:
+            installed.add(name)
+            continue
+        try:
+            if ((name in WHISPER and available(name))
+                    or (name not in WHISPER and (cache/(name+".pt")).stat().st_size >= minimum)):
+                installed.add(name)
+        except OSError:
+            pass
+    vram = 0
+    if cuda:
+        try:
+            import torch
+            vram = int(torch.cuda.mem_get_info()[0])
+        except (ImportError, RuntimeError, AttributeError, OSError):
+            pass
+    return choose_automatic(installed, available("tiny") and bool(node_runtime.find()),
+                            ram=_free_ram(), vram=vram, cores=os.cpu_count() or 1, cuda=cuda)

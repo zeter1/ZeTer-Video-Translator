@@ -80,3 +80,15 @@ dialog .dc:has(.player){padding-top:10px}
 #toast{pointer-events:none}
 @media (max-height:690px) and (min-width:941px){.brand,.topbar{height:66px;min-height:66px}.navitem{padding-block:8px;min-height:39px}.navgroup+.navgroup{padding-top:10px;margin-top:10px}.setup{gap:13px}.railjob{padding:9px}.navbottom{gap:8px}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+
+/* Sequential workflow: one column at every viewport. */
+.studio{grid-template-columns:minmax(0,1fr);max-width:820px;margin-inline:auto;gap:18px}
+.studio .source,.studio .setup{min-width:0;width:100%}
+.studio .setup,.studio:has(.file:nth-child(4)) .setup{position:static;align-self:start;gap:16px}
+.studio .setup h2{display:block}
+.studio .setup .field,.studio .setup .audioFields{width:100%;min-width:0}
+.studio .setup .selectwrap,.studio .setup .selectwrap select{width:100%}
+.studio .setup .audioFields{gap:16px}
+.studio .source .drop{min-height:clamp(180px,30vh,300px)}
+.studio .setup .folder{white-space:normal}
+.studio .setup .launch{width:100%}

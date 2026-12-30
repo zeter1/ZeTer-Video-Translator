@@ -11,7 +11,6 @@ from typing import Iterable
 # Immutable upstream revision; hashes independently checked against LFS metadata
 # and config bytes against Git blob IDs on 2026-12-26.
 PIPER_VOICE_REVISION = "6992629d6fdfcf57cbf19cae34e747a532a390f6"
-PIPER_VOICE_BASE = f"https://huggingface.co/rhasspy/piper-voices/resolve/{PIPER_VOICE_REVISION}"
 
 # Single source of truth for the managed Marian EN→RU directory. Both the
 # installer/integrity manager and runtime adapter import this tuple so their
@@ -73,7 +72,7 @@ MODELS = [
     },
 ]
 
-# The four maintained Russian medium Piper voices are all ~63.3 MB including
+# The original Russian medium Piper voices are all ~63.3 MB including
 # their tiny JSON config.  SHA256 values are for the ONNX model files.
 _PIPER_RU = [
     ("dmitri", "Дмитрий", "9ed9941bac7373f2ec1be36627e0e71a349a59ca5522d4363fd50701db05193a", "c3741c9c1558fc38e902fd80d39155c32a7d019d7d17e3a43eac66b7bd3fbe09"),
@@ -82,33 +81,87 @@ _PIPER_RU = [
     ("ruslan", "Руслан", "0e1ca670683224328d07a6b28d45295dd00de18f50d4b94b62882b8e39681ffa", "430d08ebafe33b6d187a7d7918517b9ab410534230d426db94452b32ebb13de1"),
 ]
 
-for slug, display, sha256, config_sha256 in _PIPER_RU:
-    filename = f"ru_RU-{slug}-medium.onnx"
-    rel = f"ru/ru_RU/{slug}/medium"
+# Sources with different releases and attribution. Model and sidecar stay paired.
+_EXTRA_PIPER = [
+    ("natasha", "Наташа", "rhasspy/piper-voices", "b35e8d70c72a6e090b48d2886a80bce91d8a9593",
+     "ru/ru_RU/natasha/medium/ru_RU-natasha-medium.onnx",
+     "e8b6fda373e043e0e45d806c92eb782aec3b92e7c04633f44eecde6cd9538b7e",
+     "f3d579337ceba34873c7ef473c522eb83d00587e09863b7991afdc886846e64c",
+     "rhasspy · SOVA TTS, Natasha · данные CC BY 4.0", "Женский голос на основе записей SOVA TTS."),
+    ("valya", "Валя", "nonamebard/valya-piper-tts", "2d96f5f6d463dd3b8cc04c8683245a3c8827cbab",
+     "ru_RU-valya-medium.onnx",
+     "3c15435c312238b0d787e1d08369c75b3950d06d39b991ee79b604e2d3ec4de7",
+     "d6d8bb703006b34d5b0bbbbcf1f4ebfde7c66494d4f4c20b355deb5d410b2179",
+     "nonamebard · MIT · основа Piper Ирина (RHVoice)", "Женский голос на основе Ирины."),
+    ("berkut", "Беркут", "Vivean/berkut-piper-tts", "b46b62d777d21defddd82f895e0401a221bb80db",
+     "ru_RU-berkut-v4.onnx",
+     "e9597a9227c7f9ad47c883f5aee01229f41a034ac6163f7c3d3fd680f81afe5b",
+     "ae735a193d3423adb00ae3d05312cd8e3c78b17112b0603553585066888b30d3",
+     "Vivean · CC BY-NC 4.0 · с указанием авторства", "Мужской голос для коротких фраз. Только некоммерческое использование."),
+]
+
+for slug, display, repo, revision, remote, sha256, config_sha256, license_note, description in [
+    (slug, name, "rhasspy/piper-voices", PIPER_VOICE_REVISION,
+     f"ru/ru_RU/{slug}/medium/ru_RU-{slug}-medium.onnx", sha, config,
+     "MIT (rhasspy/piper-voices)", f"Читает русский перевод голосом «{name}». Нужен движок Piper.")
+    for slug, name, sha, config in _PIPER_RU
+] + _EXTRA_PIPER:
+    filename = remote.rsplit("/", 1)[-1]
+    url = f"https://huggingface.co/{repo}/resolve/{revision}/{remote}"
+    size = 63.6 if slug in {"valya", "berkut"} else 63.3
     MODELS.append({
         "id": f"piper-{slug}-ru",
-        "name": f"Piper {display} — русский medium",
+        "name": f"Piper {display} — русский" if slug == "berkut" else f"Piper {display} — русский medium",
         "type": "voice",
         "engine": "piper",
-        "voice_code": f"ru_RU-{slug}-medium",
+        "voice_code": filename.removesuffix(".onnx"),
         "language": "ru",
-        "size_download_mb": 63.3,
+        "size_download_mb": size,
         "size_disk_mb": 64,
-        "size_note": "63.3 МБ голос; +34.1 МБ Piper Engine при первой установке",
+        "size_note": f"{size} МБ голос; +34.1 МБ Piper Engine при первой установке",
         "offline": True,
-        "quality": (f"Читает русский перевод голосом «{display}». Нужен движок Piper."
-                    if slug in ("dmitri", "denis") else
-                    f"Русский голос «{display}» для прослушивания образцов. Для сборки выберите Дениса или Дмитрия."),
-        "recommended": slug in {"dmitri", "irina"},
-        "license_note": "MIT (rhasspy/piper-voices)",
+        "quality": description,
+        "recommended": slug in {"dmitri", "natasha"},
+        "license_note": license_note,
         "filename": filename,
         "config_filename": f"{filename}.json",
-        "url": f"{PIPER_VOICE_BASE}/{rel}/{filename}?download=true",
-        "config_url": f"{PIPER_VOICE_BASE}/{rel}/{filename}.json?download=true",
+        "url": f"{url}?download=true",
+        "config_url": f"{url}.json?download=true",
         "sha256": sha256,
         "config_sha256": config_sha256,
-        "source_revision": PIPER_VOICE_REVISION,
+        "source_revision": revision,
     })
+
+
+SILERO_ID = "silero-v5-6-ru"
+SILERO_SPEAKERS = {
+    "aidar": "Айдар", "baya": "Бая", "kseniya": "Ксения",
+    "xenia": "Ксения (Xenia)", "eugene": "Евгений",
+}
+MODELS.append({
+    "id": SILERO_ID, "type": "voice", "engine": "silero", "language": "ru",
+    "name": "Silero 5.6 — пять русских голосов",
+    "quality": "Айдар, Бая, Ксения, Xenia и Евгений. Автоударения, 48 кГц. Только некоммерческое использование.",
+    "size_download_mb": 147.7, "size_disk_mb": 148, "offline": True, "recommended": True,
+    "size_note": "148 МБ за все пять голосов · процессор с AVX2",
+    "license_note": "Silero Team · CC BY-NC-SA 4.0 · с указанием авторства",
+    "filename": "v5_6_ru.pt", "bytes": 147664410,
+    "url": "https://models.silero.ai/models/tts/ru/v5_6_ru.pt",
+    "sha256": "04cc9b1d08ce38bcaa9d02c488d80d3e6806d17f7eaa7c95982f36a3cbf50b2e",
+})
+
+
+def voice_choices(item: dict) -> dict[str, str]:
+    """Stable selection IDs, distinct from the shared installation ID."""
+    if item["type"] != "voice":
+        return {}
+    if item["engine"] == "silero":
+        return {f"silero-{key}-ru": f"Silero · {name}" for key, name in SILERO_SPEAKERS.items()}
+    return {item["id"]: item["name"].split(" — ")[0]}
+
+
+def voice_model(voice_id: str) -> dict | None:
+    return next((row for row in get_catalog() if voice_id in voice_choices(row)), None)
 
 
 def get_catalog() -> list[dict]:
@@ -124,7 +177,7 @@ def get_model(model_id: str) -> dict:
 
 def iter_piper_voices(language: str = "ru") -> Iterable[dict]:
     for item in MODELS:
-        if item.get("type") == "voice" and item.get("language") == language:
+        if item.get("engine") == "piper" and item.get("language") == language:
             yield dict(item)
 
 

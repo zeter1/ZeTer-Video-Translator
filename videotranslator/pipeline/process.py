@@ -212,15 +212,21 @@ class ProcessMixin:
             job = None
             self.external_guard = None
             if external:
-                self.audio_settings.update(auto_ru=False, voice_mode="piper",
-                                           local_piper_fallback=True, mix_preview=False)
+                online = self.audio_settings.get("voice_mode") == "edge"
+                self.audio_settings.update(auto_ru=False, voice_mode="edge" if online else "piper",
+                                           local_piper_fallback=not online, mix_preview=False)
                 mix_preview = mix_preview_state = None
             automatic = self.audio_settings.get("auto_ru") is True and self.target_info.get("code") == "ru"
             auto_asr = external and model_size == "auto"
-            if model_size == "auto":
+            explicit_tiny = model_size == "tinyasr"
+            prefer_tiny = False
+            if auto_asr:
+                from videotranslator.speech.local_asr import select_automatic
+                prefer_tiny, model_size, reason = select_automatic(is_cuda_available())
+                self.log(f"   Автовыбор распознавания · {reason}")
+            elif model_size == "auto":
                 from videotranslator.speech.whisper import automatic_whisper_model
                 model_size = automatic_whisper_model(is_cuda_available())
-                self.log(f"   Автовыбор распознавания · базовая модель Whisper {model_size}")
             if automatic:
                 review_before_tts = False
             translation_quality = self.audio_settings.get("translation_quality", "fast")
@@ -358,7 +364,7 @@ class ProcessMixin:
             if mode != "auto":
                 self.log(f"   Закреплён голос — {mode}. Автоматическая замена выключена.")
             elif automatic and self.hybrid_translation_settings["local_piper_fallback"]:
-                self.log("   Автоматическая озвучка — сначала установленный русский голос Piper, затем сетевой резерв.")
+                self.log("   Автоматическая озвучка — сначала установленный русский голос, затем сетевой резерв.")
             else:
                 self.log("   Сначала выбранный голос Edge. При ошибке проверим доступный резерв.")
 
@@ -452,14 +458,29 @@ class ProcessMixin:
             else:
                 use_cuda = is_cuda_available()
                 candidate = None
-                if auto_asr:
-                    from videotranslator.speech.local_asr import available, try_tiny
-                    if not use_cuda or video_dur <= 60 or not available(model_size):
-                        self.set_progress(14, "Определение языка · TinyASR / Whisper")
-                        candidate = try_tiny(tmp_wav, self.cancel, self.log)
+
+                def tiny_progress(done, total, elapsed):
+                    from videotranslator.speech.local_asr import progress_status
+                    percent, message = progress_status(done, total, elapsed)
+                    self.set_progress(percent, message)
+
+                if explicit_tiny:
+                    from videotranslator.speech.local_asr import available, node_runtime, recognize
+                    if not available("tiny") or not node_runtime.find():
+                        raise ValueError("Установите TinyASR и Node.js в разделе «Модели».")
+                    self.set_progress(14, "TinyASR · загрузка модели и определение языка…")
+                    candidate = recognize(tmp_wav, self.cancel, progress=tiny_progress)
+                    self.log("   Распознавание · TinyASR")
+                elif auto_asr and prefer_tiny:
+                    from videotranslator.speech.local_asr import try_tiny
+                    self.set_progress(14, "Определение языка · TinyASR / Whisper")
+                    candidate = try_tiny(tmp_wav, self.cancel, self.log, progress=tiny_progress)
                 if candidate is not None:
                     result, whisper_features = candidate
+                    self.set_progress(28, "TinyASR · распознавание завершено, сохранение текста…")
                 else:
+                    if auto_asr and prefer_tiny:
+                        self.set_progress(18, f"TinyASR не дал результат · переход на Whisper {model_size}")
                     self.log(f"   Распознавание · Whisper {model_size}")
                     with ActivityHeartbeat(
                         self.log,

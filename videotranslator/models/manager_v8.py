@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 from videotranslator.core.settings_io import atomic_write_json, read_json
 from videotranslator.core.process_flags import no_console_creationflags
-from videotranslator.models.catalog import MARIAN_MODEL_FILES, get_catalog, get_model
+from videotranslator.models.catalog import MARIAN_MODEL_FILES, get_catalog, get_model, voice_choices
 from videotranslator.translation.consent import model_action_allowed
 
 
@@ -478,6 +478,8 @@ class RuntimeModelManager:
                 raise ModelChecksumError(config_path, item["config_sha256"], actual, url=item.get("config_url", ""))
 
     def _item_path(self, item: dict) -> Path:
+        if item.get("engine") == "silero":
+            return self.root / "silero" / item["id"]
         if item.get("type") == "voice":
             return self.root / "piper" / "voices" / item["id"]
         if item.get("id") == "piper-engine":
@@ -526,6 +528,12 @@ class RuntimeModelManager:
                 detail = f"Повреждены JSON-файлы: {', '.join(invalid_json)}"
             else:
                 integrity = "ok" if installed else ("partial" if path.exists() else "missing")
+        elif item.get("engine") == "silero":
+            model = path / item["filename"]
+            installed = model.is_file() and model.stat().st_size == item["bytes"]
+            integrity = "ok" if installed else ("partial" if path.exists() else "missing")
+            if installed and verify_checksum and self._sha256(model) != item["sha256"]:
+                integrity = "checksum_failed"
         elif item.get("type") == "voice":
             model_path = path / item["filename"]
             config_path = path / item["config_filename"]
@@ -619,13 +627,6 @@ class RuntimeModelManager:
         installed = self._installed_distribution_version("piper-tts")
         mismatch = bool(expected and installed and installed != expected)
         return installed, expected, mismatch
-
-    def _pip_uninstall(self, *packages: str):
-        cmd = self._python_command() + ["-m", "pip", "uninstall", "-y", *packages]
-        completed = subprocess.run(cmd, capture_output=True, text=True, timeout=600, creationflags=no_console_creationflags())
-        if completed.returncode != 0:
-            tail = (completed.stderr or completed.stdout or "")[-3000:]
-            raise RuntimeError(f"pip uninstall завершился с кодом {completed.returncode}: {tail}")
 
     def _download(self, url: str, target: Path, expected_sha256: str | None = None, progress_cb=None):
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -927,6 +928,21 @@ class RuntimeModelManager:
         marker = self.install_prepare(item["id"])
         (marker / "installed.txt").write_text("piper-tts installed\n", encoding="utf-8")
 
+    def _install_silero(self, item, progress_cb):
+        if not self.check_space(item["size_disk_mb"]):
+            raise OSError("Для установки Silero нужно 148 МБ.")
+
+        def build(path):
+            self._download(item["url"], path / item["filename"], item["sha256"], progress_cb)
+
+        def validate(path):
+            model = path / item["filename"]
+            actual = self._sha256(model)
+            if actual != item["sha256"] or model.stat().st_size != item["bytes"]:
+                raise ModelChecksumError(model, item["sha256"], actual, url=item["url"])
+
+        self._transactional_directory_install(item, build, validate)
+
     def _install_piper_voice(self, item: dict, progress_cb=None):
         if not self.status("piper-engine").get("installed"):
             if progress_cb:
@@ -977,6 +993,8 @@ class RuntimeModelManager:
                 )
             elif item.get("engine") == "marian":
                 self._install_marian(item, progress_cb)
+            elif item.get("engine") == "silero":
+                self._install_silero(item, progress_cb)
             elif item.get("type") == "voice":
                 self._install_piper_voice(item, progress_cb)
             else:
@@ -1188,11 +1206,35 @@ class RuntimeModelManager:
         with self._exclusive_model_operation():
             item = get_model(model_id)
             removed = False
-            if item.get("id") == "piper-engine" and importlib.util.find_spec("piper") is not None:
-                if getattr(sys, "frozen", False):
-                    raise RuntimeError("Piper встроен в этот EXE и удаляется только пересборкой программы.")
-                self._pip_uninstall("piper-tts")
-                removed = True
+            if item["id"] == "piper-engine":
+                raise ValueError("Piper — общий движок. Удалять можно его голосовые модели.")
+            if item["type"] == "voice":
+                target = self._item_path(item)
+                paths = (self._transaction_staging_path(item), self._transaction_backup_path(item), target)
+                files = {item["filename"], "install_manifest.json", ".staging_manifest.json"}
+                if item.get("config_filename"):
+                    files.add(item["config_filename"])
+                files.update(name + ".part" for name in tuple(files))
+                # Validate all locations before the first deletion. Never follow a junction.
+                for folder in (*paths, *target.parents):
+                    if folder == self.root:
+                        break
+                    if folder.is_symlink() or os.path.isjunction(folder):
+                        raise ValueError("Удаление модели по ссылке запрещено")
+                planned = []
+                for folder in paths:
+                    if folder.is_dir():
+                        entries = list(folder.iterdir())
+                        if any(f.name not in files or f.is_symlink() or not f.is_file() for f in entries):
+                            raise ValueError(f"В папке модели есть посторонние файлы: {folder}")
+                        planned.append((folder, entries))
+                for folder, entries in planned:
+                    for entry in entries:
+                        entry.unlink()
+                    folder.rmdir()
+                if any(folder.exists() for folder in paths):
+                    raise OSError("Не все файлы голоса удалось удалить")
+                return bool(planned)
             if item.get("engine") == "argos":
                 try:
                     import argostranslate.package
@@ -1209,7 +1251,7 @@ class RuntimeModelManager:
                 if path.exists():
                     raise OSError(f"Не удалось удалить локальные данные модели: {path}")
                 removed = True
-            if item.get("type") == "voice" or item.get("engine") == "marian":
+            if item.get("engine") == "marian":
                 for transient in (self._transaction_staging_path(item), self._transaction_backup_path(item)):
                     if transient.exists():
                         shutil.rmtree(transient)
@@ -1229,7 +1271,7 @@ class RuntimeModelManager:
             candidates.sort(key=lambda row: row.get("id") != preferred_id)
         installed: list[tuple[str, Path]] = []
         for item in candidates:
-            if item.get("type") != "voice" or item.get("language") != language:
+            if item.get("engine") != "piper" or item.get("language") != language:
                 continue
             path = self._item_path(item)
             model_path = path / item["filename"]
@@ -1242,6 +1284,16 @@ class RuntimeModelManager:
             ):
                 installed.append((str(item["id"]), model_path))
         return installed
+
+    def installed_local_voices(self, preferred_id=None, language="ru"):
+        voices = self.installed_piper_voices(preferred_id, language)
+        for item in get_catalog():
+            if item.get("engine") != "silero" or item.get("language") != language:
+                continue
+            model = self._item_path(item) / item["filename"]
+            if model.is_file() and model.stat().st_size == item["bytes"]:
+                voices.extend((key, model) for key in voice_choices(item))
+        return sorted(voices, key=lambda pair: pair[0] != preferred_id)
 
     def resolve_piper_voice(self, preferred_id: str | None = None, language: str = "ru") -> tuple[str, Path] | None:
         """Return the first usable installed voice id/path selected for local TTS.

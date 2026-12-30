@@ -8,6 +8,7 @@ from videotranslator.ui import dialogs as messagebox
 import os
 import time
 import traceback
+import threading
 from videotranslator.core.diagnostics import classify_exception, compact_exception
 from videotranslator.core.cancel import CancelledError
 from videotranslator.recovery.completion import (publication_hook, checkpoint_cleanup_hook,
@@ -38,6 +39,33 @@ def find_ffprobe(*args, **kwargs):
 
 def output_has_video_and_audio(*args, **kwargs):
     return call_legacy_override('output_has_video_and_audio', _legacy_output_has_video_and_audio, *args, **kwargs)
+
+def _confirm_edge(app, translator, filename, voice):
+    """One current file, after translation approval. A saved preference grants no network access."""
+    from videotranslator.config import get_voice_options
+    done = threading.Event()
+    accepted = False
+    def current():
+        return (not app._closing and not app._cancel_event.is_set()
+                and app._active_translator is translator)
+    def ask():
+        nonlocal accepted
+        try:
+            if current():
+                label = next(k for k, v in get_voice_options("Русский").items() if v == voice)
+                accepted = messagebox.askyesno("Онлайн-озвучка Edge",
+                    f"{filename}\nГолос — {label}.\n\nПередать текст перевода этого видео в Microsoft "
+                    "для озвучки? Видео и исходный звук останутся на компьютере. "
+                    "При отказе сборка остановится, перевод сохранится.", parent=app.root)
+        finally:
+            done.set()
+    if not current() or not app._safe_after(0, ask):
+        return False
+    while not done.wait(0.1):
+        if not current():
+            return False
+    return accepted is True and current()
+
 
 class UIBatchWorkerMixin:
     """Focused behavior-preserving mixin extracted for AI-local navigation."""
@@ -338,6 +366,8 @@ class UIBatchWorkerMixin:
                 )
                 translator.shared_translation_circuit = shared_translation_circuit
                 self._active_translator = translator
+                if (audio_settings or {}).get("voice_mode") == "edge":
+                    translator.confirm_edge = lambda name, code, owner=translator: _confirm_edge(self, owner, name, code)
                 source_identity = _identity(Path(file_path))
 
                 def record_publication(candidate, destination, kind):
