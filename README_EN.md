@@ -22,6 +22,10 @@ ZeTer Video Translator is a Windows application that turns local recordings into
 
 [Download](https://github.com/zeter1/ZeTer-Video-Translator/releases) · [Quick start](#quick-start) · [Features](#features) · [How it works](#how-it-works) · [Interface](#interface) · [Languages](#supported-languages) · [Models](#models-and-requirements) · [Updates](#updates) · [FAQ](#faq) · [Settings](#settings-reference) · [Multiple videos](#processing-multiple-videos)
 
+
+
+**Jump to:** [First translation](#quick-start) · [Settings by use case](#practical-scenarios) · [Learning example](#learning-example) · [Troubleshooting and recovery](#diagnostics-and-recovery) · [File locations](#where-files-are-stored)
+
 ## What you will get
 
 **Foreign-language source video → finished MP4 with Russian narration.** Choose a voice, review the translation before assembly and save the result to your folder. The original file is not replaced.
@@ -272,6 +276,54 @@ In “Задачи” (Tasks), open the finished video folder, go to the text, r
 
 See [runtime data](docs/RUNTIME_DATA.md) and [restart recovery](docs/RESTART_RECOVERY.md).
 
+## Practical scenarios
+
+Choose the closest match to your task. These settings are starting points for a short test, not benchmark-proven optimal values.
+
+| Task | Recognition | Audio and synchronization | What to check |
+|---|---|---|---|
+| Foreign-language lecture or course | Auto / Whisper | Narration only, 100% narration, 1.20× | Check numbers, names and terms; split long AI tasks into parts |
+| Programming tutorial | Auto / Whisper | Original at 15% if needed, narration at 100% | Keep commands, filenames and code intact |
+| Interview or conversation | Auto; compare models on the same excerpt | Start at 1.15× | Review each speaker's lines; do not assume automatic preservation of individual voices |
+| Video with important sound effects | Auto | Translation + original, original 15%, narration 100% | Preview the mix so source speech does not drown out narration |
+| Resource-constrained PC | Auto / Whisper Base; TinyASR for supported languages | One video and an installed compatible voice | Test a short clip before adding a large queue |
+| Dozens of videos | Auto after a short test | Reuse tested settings | Track translation completeness for each task and free disk space |
+
+**For better quality:** review the recognized text first, supply terminology in “Лимиты и термины” (Limits and terms), export the AI task, and review the meaning after importing. Only then start narration. Changing volume or voice cannot fix recognition mistakes.
+
+[Settings reference](#settings-reference) · [Multiple videos](#processing-multiple-videos) · [Back to top](#what-you-will-get)
+
+## Learning example
+
+This fictional short software tutorial illustrates the review process. It is not a quality benchmark or an importable translation file.
+
+| Original line | Poor literal Russian translation | Reviewed Russian translation |
+|---|---|---|
+| Open the Settings panel. | Откройте панель установок. | Откройте панель настроек. |
+| Click Export and save the file. | Кликните экспорт и спасите файл. | Нажмите «Экспорт» и сохраните файл. |
+| Make sure the output is 1080p. | Убедитесь, что выход 1080p. | Убедитесь, что разрешение результата — 1080p. |
+
+**Try it with your own video:**
+
+1. Choose a short clip with clear speech and on-screen actions.
+2. Run recognition. In AI translation («Перевод с ИИ»), export a task for your selected service.
+3. For ChatGPT/Codex, attach the original ZIP as a whole; for Qwen, attach the MD task to a new chat. Follow the instructions inside the task.
+4. Import the returned ZIP/JSON, not the original export. Check that every segment is translated.
+5. Review button names, terminology, numbers and meaning in the editor. Then start narration and assembly.
+6. Compare the source and result in a media player: check clarity, correspondence with on-screen actions and uninterrupted phrases.
+
+### Choosing ChatGPT, Codex or Qwen
+
+| If you prefer to… | Choose |
+|---|---|
+| Submit a single archive and receive an importable archive | ChatGPT / Codex, if the selected interface supports those files |
+| Process separate parts in new chats and receive JSON | Qwen |
+| Recover an incomplete translation | Import received parts and export only missing tasks |
+
+Limits depend on service, model and account. Do not change task identifiers, manually combine responses from different videos or submit the original MP4 instead of the task.
+
+[Detailed file-exchange guide](#step-6-translate-text-with-ai) · [Back to top](#what-you-will-get)
+
 ## Interface
 
 These screenshots predate the external translation workflow update and may not reflect the current interface.
@@ -398,6 +450,52 @@ Models are normally kept separately in ~/.video_translator_models; data location
 Recognition and local voices run on the PC. Manual external AI translation sends the exported text to your chosen provider; online voices send text to the narration provider. Review confidential recordings, tasks and diagnostics before sharing. The complete workflow is not fully offline.
 
 [Security and privacy](SECURITY.md)
+
+## Diagnostics and recovery
+
+First identify the stage where processing stopped. Progress may remain unchanged while a model loads or a long segment is processed; a static percentage alone does not prove a freeze.
+
+| Symptom | Check | Next action |
+|---|---|---|
+| Recognition appears slow | Tasks, recent log entries, CPU/GPU activity, memory and disk | If progress continues, avoid interrupting; after an error, try a lighter installed model |
+| AI returned text rather than a file | Instructions inside the exported task | Request the expected ZIP/JSON; for Qwen, use clipboard JSON import if available |
+| Import rejected | Is this the matching task response? Are identifiers intact? | Export missing parts again; do not edit service identifiers |
+| Translation exists but no MP4 | Completeness, Russian target language, voice and assembly state | Review translation and select “Озвучить и собрать” (Narrate and assemble) |
+| Assembly or saving failed | Free space, output folder access and logs | Keep runtime data; check whether retry is available |
+| Saved text is missing after restart | Active jobs, history, hidden records and runtime location | Preserve caches and checkpoints; check recovery options |
+
+**If the problem persists:** record the app version, failing stage, model name, video duration, available disk space and relevant recent log lines. Remove private data and report through [Issues](https://github.com/zeter1/ZeTer-Video-Translator/issues/new/choose). Do not publish private source files or task text.
+
+### Where files are stored
+
+| Data | Location / purpose |
+|---|---|
+| Source videos | Your selected files; the original is not replaced |
+| Completed MP4s and optional SRTs | Your selected output folder |
+| Models | Usually `%USERPROFILE%\.video_translator_models` |
+| Translations and checkpoints | `translated_texts/` in the runtime data root |
+| Narration cache | `tts_cache/` in the runtime data root |
+| Logs | `logs/` and `Логи проблем/` in the runtime data root |
+
+When the EXE folder is writable, runtime data may be stored alongside the app. A protected installation uses the per-user `%LOCALAPPDATA%\VideoTranslatorPRO` location; overrides are possible. Models use a separate store. Do not delete these directories to troubleshoot or update without backing them up.
+
+A file ending in `.partial.mp4` is not a confirmed final result. If saving fails, check logs and the [runtime recovery description](docs/RUNTIME_DATA.md).
+
+[Recovery details](docs/RESTART_RECOVERY.md) · [Updating the EXE](#updates) · [Back to top](#what-you-will-get)
+
+## Glossary
+
+| Term | Plain-language explanation |
+|---|---|
+| ASR | Speech recognition: turns source audio into text |
+| Whisper / TinyASR | Speech recognition engines |
+| TTS | Text-to-speech: converts translated text into narration |
+| Silero / Piper | Local speech synthesis options |
+| Edge TTS | Online speech synthesis |
+| Pause Sync | Aligns translated narration and video, holding a frame if needed |
+| ZIP / MD / JSON | Task archive, text instructions and structured response, respectively |
+| SRT | Subtitle text file with timestamps |
+| Checkpoint | Saved stage result usable for recovery under compatible conditions |
 
 ## FAQ
 
