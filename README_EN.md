@@ -3,7 +3,7 @@
 <p align="center"><a href="README.md">Русский</a> · English</p>
 
 <p align="center">
-  <a href="https://github.com/zeter1/ZeTer-Video-Translator/releases/latest"><img alt="Latest release tag" src="https://img.shields.io/github/v/release/zeter1/ZeTer-Video-Translator?display_name=tag&amp;style=flat-square"></a>
+  <a href="https://github.com/zeter1/ZeTer-Video-Translator/releases"><img alt="Latest release tag" src="https://img.shields.io/github/v/release/zeter1/ZeTer-Video-Translator?display_name=tag&amp;style=flat-square"></a>
   <a href="https://github.com/zeter1/ZeTer-Video-Translator/actions/workflows/python-check.yml"><img alt="Python checks" src="https://img.shields.io/github/actions/workflow/status/zeter1/ZeTer-Video-Translator/python-check.yml?branch=main&amp;style=flat-square&amp;label=checks"></a>
   <a href="https://github.com/zeter1/ZeTer-Video-Translator/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/zeter1/ZeTer-Video-Translator/total?style=flat-square"></a>
   <a href="https://github.com/zeter1/ZeTer-Video-Translator/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/zeter1/ZeTer-Video-Translator?style=flat-square"></a>
@@ -12,8 +12,8 @@
 
 <h1 align="center">ZeTer Video Translator</h1>
 <p align="center"><strong>Translate video transcripts into your language and create Russian narration.</strong></p>
-<p align="center"><a href="https://github.com/zeter1/ZeTer-Video-Translator/releases/latest"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-Download_EXE-167D56?style=for-the-badge&amp;logo=windows&amp;logoColor=white"></a></p>
-<p align="center"><a href="https://github.com/zeter1/ZeTer-Video-Translator/releases/latest/download/ZeTer-Video-Translator.exe">Direct EXE download</a> · <a href="https://github.com/zeter1/ZeTer-Video-Translator/releases/latest/download/ZeTer-Video-Translator.sha256.txt">SHA-256</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="https://dkoles.com">Author website</a> · <a href="https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101">Development services</a></p>
+<p align="center"><a href="https://github.com/zeter1/ZeTer-Video-Translator/releases"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-Download_EXE-167D56?style=for-the-badge&amp;logo=windows&amp;logoColor=white"></a></p>
+<p align="center"><a href="CHANGELOG.md">Changelog</a> · <a href="https://dkoles.com">Author website</a> · <a href="https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101">Development services</a></p>
 
 ZeTer Video Translator is a Windows application that turns local recordings into MP4 files with translated narration. Speech recognition runs on your PC, text translation takes place in an external AI service of your choice, and the application handles narration and video assembly. Use it for tutorials, courses, lectures, interviews and technical demonstrations.
 
@@ -62,8 +62,8 @@ The current interface uses Russian labels; the original button names are provide
 
 ### Step 1. Download and launch
 
-1. Open the [latest stable release](https://github.com/zeter1/ZeTer-Video-Translator/releases/latest).
-2. Download [ZeTer-Video-Translator.exe](https://github.com/zeter1/ZeTer-Video-Translator/releases/latest/download/ZeTer-Video-Translator.exe).
+1. Open the [program download page](https://github.com/zeter1/ZeTer-Video-Translator/releases).
+2. Select the latest stable release and download `ZeTer-Video-Translator.exe` from Assets.
 3. Create a separate writable folder, for example `D:\ZeTer Video Translator`, place the EXE inside and launch it.
 
 The published standalone build does not require separate Python or FFmpeg installations. Models are downloaded separately. The classic interface may open if WebView2 is unavailable. If Windows warns you, verify the file origin and SHA-256 as described in [Updates](#updates).
@@ -235,8 +235,8 @@ Fixed minimum and recommended RAM/VRAM requirements have not been established he
 
 ## Updates
 
-1. Open About and check for updates, or visit [Releases](https://github.com/zeter1/ZeTer-Video-Translator/releases/latest).
-2. Download the new EXE and SHA-256 file. In PowerShell, from the download folder:
+1. Open About and check for updates, or visit [Releases](https://github.com/zeter1/ZeTer-Video-Translator/releases).
+2. Select the latest stable release on the Releases page and download the EXE and SHA-256 file from Assets. In PowerShell, from the download folder:
 
 ~~~powershell
 Get-FileHash .\ZeTer-Video-Translator.exe -Algorithm SHA256
