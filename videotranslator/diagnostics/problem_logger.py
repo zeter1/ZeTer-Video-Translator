@@ -382,6 +382,7 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
                      "whisper_model_preparation_started", "whisper_model_download_started",
                      "whisper_model_download_verified", "whisper_model_cache_hit", "whisper_model_initializing",
                      "whisper_model_ready", "whisper_model_cancelled",
+                     "whisper_quality_summary",
                  }
             )
             try:

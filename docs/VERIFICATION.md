@@ -130,3 +130,7 @@ CI #101 on merge `2425aab5b31308ee7d2950a5a4dcb2e205f0bf4e`: offline 490 PASS / 
 ## 2026-12-31 — TinyASR / selected Edge voice reliability
 
 Synthetic regression scope: language confidence and original timestamps, worker telemetry/cancellation, selected voice retries and durable cache. Multi-window language selection is a confidence heuristic, not a standalone VAD. Live two-hour ASR, real Windows EXE and Microsoft service recovery are not established by these checks.
+
+## 2026-12-31 — ASR seams / voice quality
+
+Whisper overlap uses word-time core ownership and matching timestamp/text de-duplication, with exact-core fallback when word timing is unavailable. Quiet-boundary selection is a PCM energy heuristic, not speech detection. The local tempo cap uses Pause Sync for any remaining deficit. Rubber Band requests preserved formants; atempo remains the fallback. Quality measurements are bounded samples, not speaker verification or a listening test. Existing caches and external translation payloads are not invalidated. Real musical speech and subjective listening are not proven by synthetic tests.

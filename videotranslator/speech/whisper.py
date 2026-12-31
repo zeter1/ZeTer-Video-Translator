@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import math
 import subprocess
 from pathlib import Path
 import re
@@ -305,6 +306,7 @@ def get_whisper_model(size: str, *, cancel_event=None, event_cb=None, local_only
 
 WHISPER_SAMPLE_RATE = 16_000
 WHISPER_CANCEL_CHUNK_SECONDS = 30.0
+WHISPER_BOUNDARY_CONTEXT_SEC = 2.0
 
 
 def _load_whisper_audio(audio_path: str):
@@ -348,6 +350,89 @@ def looks_like_russian_text(text: str, *, min_cyrillic_letters: int = 6, min_rat
     return cyrillic >= int(min_cyrillic_letters) and (cyrillic / len(letters)) >= float(min_ratio)
 
 
+def _whisper_chunk_bounds(audio, chunk_samples, context_samples):
+    """Choose a quiet core boundary when possible; decode both sides as context."""
+    count = len(audio)
+    boundaries = [0]
+    if context_samples:
+        import numpy as np
+        half = WHISPER_SAMPLE_RATE // 100
+        for nominal in range(chunk_samples, count, chunk_samples):
+            radius = min(WHISPER_SAMPLE_RATE, chunk_samples // 5)
+            if nominal+radius >= count:
+                boundaries.append(nominal)
+                continue
+            levels = []
+            for pos in range(nominal-radius, nominal+radius+1, 2*half):
+                a = np.asarray(audio[pos-half:pos+half], dtype=np.float32)
+                levels.append((pos,float(np.sqrt(np.mean(a*a)))))
+            typical = float(np.median([v for _,v in levels])) if levels else 0
+            quiet = [pos for pos,rms in levels if rms <= min(.008,typical*.35)]
+            boundaries.append(min(quiet,key=lambda pos:abs(pos-nominal)) if quiet else nominal)
+    else:
+        boundaries.extend(range(chunk_samples,count,chunk_samples))
+    boundaries.append(count)
+    return [(lo,hi,max(0,lo-context_samples),min(count,hi+context_samples))
+            for lo,hi in zip(boundaries,boundaries[1:]) if hi>lo]
+
+
+def _whisper_has_word_times(result):
+    segments = result.get("segments") or []
+    if not segments:
+        return not str(result.get("text") or "").strip()
+    for segment in segments:
+        if not str(segment.get("text") or "").strip():
+            continue
+        words = segment.get("words") or []
+        if not words:
+            return False
+        for word in words:
+            try:
+                lo,hi=float(word["start"]),float(word["end"])
+                if not (math.isfinite(lo) and math.isfinite(hi) and 0<=lo<=hi):
+                    return False
+                if not isinstance(word.get("word"),str):
+                    return False
+            except (TypeError,ValueError,KeyError):
+                return False
+    return True
+
+
+def _whisper_core_segments(result, offset, core_start, core_end, last_core, previous_words):
+    """Assign words to a core by midpoint; deduplicate only matching text/time."""
+    retained=[]
+    removed=duplicates=0
+    for raw in result.get("segments") or []:
+        words=[]
+        raw_words=raw.get("words") or []
+        for original in raw_words:
+            w=dict(original)
+            lo,hi=float(w["start"])+offset,float(w["end"])+offset
+            mid=(lo+hi)/2
+            if mid<core_start or mid>core_end or (mid==core_end and not last_core):
+                removed+=1
+                continue
+            token=re.sub(r"[^\w]+","",w["word"].casefold())
+            if token and mid-core_start<1.0 and any(
+                token==re.sub(r"[^\w]+","",str(old.get("word","")).casefold())
+                and min(hi,old["end"])-max(lo,old["start"])>.04 for old in previous_words
+            ):
+                duplicates+=1
+                continue
+            w["start"],w["end"]=lo,hi
+            words.append(w)
+        if not words:
+            continue
+        segment=dict(raw)
+        segment["words"]=words
+        segment["start"],segment["end"]=words[0]["start"],words[-1]["end"]
+        segment["text"]=("".join(w["word"] for w in words).strip()
+                         if len(words)!=len(raw_words) else str(raw.get("text") or "").strip())
+        if segment["text"]:
+            retained.append(segment)
+    return retained,removed,duplicates
+
+
 def transcribe_video(
     model,
     audio_path: str,
@@ -357,6 +442,7 @@ def transcribe_video(
     cancel_event=None,
     chunk_seconds: float = WHISPER_CANCEL_CHUNK_SECONDS,
     stop_after_detected_languages=None,
+    event_cb=None,
 ) -> tuple[dict, dict]:
     """Transcribe with timing safeguards and bounded cancellation latency.
 
@@ -390,6 +476,16 @@ def transcribe_video(
             enhanced.append("hallucination_silence_threshold")
 
     disabled = []
+    boundary_context = 0.0
+    boundary_stats = {"context_words_removed": 0, "seam_duplicates_removed": 0,
+                      "word_time_fallback_chunks": 0, "quiet_boundaries": 0}
+
+    def report(event, **details):
+        if event_cb:
+            try:
+                event_cb(event, **details)
+            except Exception:
+                pass
 
     def check_cancel():
         if cancel_event is not None and cancel_event.is_set():
@@ -430,6 +526,8 @@ def transcribe_video(
             "chunk_seconds": float(chunk_seconds) if chunked else None,
             "chunks_processed": int(chunks_processed),
             "early_language_stop": bool(early_language_stop),
+            "boundary_context_sec": boundary_context,
+            **boundary_stats,
         }
 
     check_cancel()
@@ -447,6 +545,9 @@ def transcribe_video(
     check_cancel()
     sample_count = len(audio)
     chunk_samples = max(1, int(max(1.0, float(chunk_seconds)) * WHISPER_SAMPLE_RATE))
+    boundary_context = WHISPER_BOUNDARY_CONTEXT_SEC if chunk_seconds >= 10 and sample_count > chunk_samples else 0.0
+    bounds = _whisper_chunk_bounds(audio, chunk_samples, int(boundary_context * WHISPER_SAMPLE_RATE))
+    boundary_stats["quiet_boundaries"] = sum(lo != i*chunk_samples for i,(lo,_,_,_) in enumerate(bounds))
     stop_languages = {
         str(value or "").lower().split("-")[0]
         for value in (stop_after_detected_languages or ())
@@ -463,20 +564,29 @@ def transcribe_video(
     # Short synthetic/legacy callers can still opt into the original early stop.
     verify_russian = "ru" in stop_languages and sample_count > WHISPER_SAMPLE_RATE * 30
 
-    for sample_start in range(0, sample_count, chunk_samples):
+    for chunk_index, (sample_start, sample_end, decode_start, decode_end) in enumerate(bounds):
         check_cancel()
-        sample_end = min(sample_count, sample_start + chunk_samples)
-        chunk = audio[sample_start:sample_end]
+        chunk = audio[decode_start:decode_end]
         if detected_language:
             options["language"] = detected_language
 
         if mixed_source:
             options["language"] = None
-        chunk_result = sampled.pop(sample_start, None)
+        chunk_result = sampled.pop(chunk_index, None)
         if chunk_result is None:
             chunk_result = call_transcribe(chunk)
         processed_chunks += 1
         check_cancel()
+        use_context = bool(boundary_context and (decode_start != sample_start or decode_end != sample_end))
+        if use_context and not _whisper_has_word_times(chunk_result):
+            chunk_result = call_transcribe(audio[sample_start:sample_end])
+            check_cancel()
+            use_context = False
+            boundary_stats["word_time_fallback_chunks"] += 1
+            report("whisper_boundary_fallback", level="warning", stage="asr",
+                   chunk=chunk_index+1, core_start_sec=sample_start/WHISPER_SAMPLE_RATE,
+                   core_end_sec=sample_end/WHISPER_SAMPLE_RATE,
+                   message="Нет точных меток слов; повторён фрагмент без перекрытия.")
 
         chunk_text = str(chunk_result.get("text") or "").strip()
         candidate_language = str(chunk_result.get("language") or "").lower().split("-")[0]
@@ -485,6 +595,18 @@ def transcribe_video(
 
         offset = sample_start / float(WHISPER_SAMPLE_RATE)
         chunk_segments = list(chunk_result.get("segments") or [])
+        if use_context:
+            seam = sample_start / WHISPER_SAMPLE_RATE
+            previous_words = [w for seg in merged_segments[-6:] for w in seg.get("words", [])
+                              if isinstance(w, dict) and isinstance(w.get("start"), (int, float))
+                              and isinstance(w.get("end"), (int, float)) and w["end"] >= seam-1.0]
+            chunk_segments, removed, duplicates = _whisper_core_segments(
+                chunk_result, decode_start/WHISPER_SAMPLE_RATE, seam, sample_end/WHISPER_SAMPLE_RATE,
+                sample_end == sample_count, previous_words)
+            boundary_stats["context_words_removed"] += removed
+            boundary_stats["seam_duplicates_removed"] += duplicates
+            chunk_text = " ".join(str(seg.get("text") or "") for seg in chunk_segments).strip()
+            offset = 0.0
         for raw_segment in chunk_segments:
             segment = dict(raw_segment)
             if candidate_language:
@@ -513,6 +635,11 @@ def transcribe_video(
 
         if chunk_text:
             text_parts.append(chunk_text)
+        report("whisper_chunk_quality", stage="asr", chunk=chunk_index+1, chunks_total=len(bounds),
+               core_start_sec=sample_start/WHISPER_SAMPLE_RATE, core_end_sec=sample_end/WHISPER_SAMPLE_RATE,
+               decode_start_sec=decode_start/WHISPER_SAMPLE_RATE, decode_end_sec=decode_end/WHISPER_SAMPLE_RATE,
+               context_used=use_context, language=candidate_language, text_length=len(chunk_text),
+               **summarize_transcription_quality(chunk_segments))
 
         if (
             detected_language
@@ -523,17 +650,17 @@ def transcribe_video(
         ):
             if verify_russian:
                 # Probe actual speech independently. Never force Russian on the samples.
-                last = (sample_count - 1) // chunk_samples
+                last = len(bounds)-1
                 probes = sorted({last // 2, max(0, last - 1), last} - set(range(processed_chunks)))
                 confirmed = bool(probes)
                 other = ""
                 for pos in probes:
                     check_cancel()
-                    n = pos * chunk_samples
+                    _, _, probe_lo, probe_hi = bounds[pos]
                     options["language"] = None
-                    probe = call_transcribe(audio[n:n + chunk_samples])
+                    probe = call_transcribe(audio[probe_lo:probe_hi])
                     check_cancel()
-                    sampled[n] = probe
+                    sampled[pos] = probe
                     code = str(probe.get("language") or "").lower().split("-")[0]
                     phrase = str(probe.get("text") or "").strip()
                     if code != "ru" or not looks_like_russian_text(phrase) or not probe.get("segments"):

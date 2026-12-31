@@ -49,6 +49,24 @@ class ProblemSummaryMixin:
                 if event == "whisper_model_ready":
                     for key in ("failure_kind", "error", "http_status", "errno", "will_retry", "retry_delay_sec"):
                         model.pop(key, None)
+        if event == "file_pipeline_started":
+            self._summary.pop("asr_quality", None)
+            self._summary.pop("tts_phrase_quality", None)
+            self._summary.pop("tts_quality", None)
+        if event == "whisper_quality_summary":
+            self._summary.setdefault("asr_quality", {}).update(details)
+        if event == "whisper_chunk_quality":
+            quality_state = self._summary.setdefault("asr_quality", {})
+            quality_state["last_chunk"] = dict(details)
+            quality_state["chunks_seen"] = details.get("chunk")
+        if event == "tts_phrase_quality":
+            quality_state = self._summary.setdefault("tts_phrase_quality", {})
+            quality_state["last_phrase"] = dict(details)
+            quality_state["phrases_seen"] = int(quality_state.get("phrases_seen") or 0) + 1
+        if event == "tts_summary":
+            self._summary["tts_quality"] = {key: details.get(key) for key in (
+                "accelerated_phrases", "tempo_methods", "max_actual_speed", "voice_metrics_phrases",
+                "spectral_change_hints", "actual_voices", "created", "failed", "cache_hits")}
         if event == "whisper_no_speech_detected":
             self._summary["whisper_asr"] = {"status": "no_recognized_speech", "sequence": record.get("sequence"),
                                              "raw_segments": details.get("raw_segments"), "action": details.get("action")}

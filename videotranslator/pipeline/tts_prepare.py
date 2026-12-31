@@ -178,6 +178,10 @@ class TTSPrepareMixin:
             return None, 0.0, stats
 
         base_dur = current_dur
+        stats["base_duration_sec"] = base_dur
+        # Prefer natural speech for local voices; Pause Sync handles the deficit.
+        effective_limit = min(self.speech_speed_limit, 1.12) if current_provider == "piper" else self.speech_speed_limit
+        stats["effective_speed_limit"] = effective_limit
         speed_needed_total = base_dur / target_slot if target_slot > 0 else 1.0
 
         # Часть ускорения отдаём самому Edge TTS, но общий темп не должен превышать выбранный лимит.
@@ -207,7 +211,7 @@ class TTSPrepareMixin:
 
         # Оцениваем достигнутое ускорение и разрешаем post-tempo только до выбранного общего лимита.
         effective_speed = max(1.0, base_dur / current_dur) if current_dur > 0 else 1.0
-        remaining_tempo_cap = max(1.0, self.speech_speed_limit / effective_speed)
+        remaining_tempo_cap = max(1.0, effective_limit / effective_speed)
         speed_needed_now = current_dur / target_slot if target_slot > 0 else 1.0
 
         if speed_needed_now > 1.025 and remaining_tempo_cap > 1.025:
@@ -221,16 +225,16 @@ class TTSPrepareMixin:
                 if ok:
                     stretched_dur = get_audio_duration(self.ffprobe, stretched, segment_log)
                     if (math.isfinite(stretched_dur) and 0 < stretched_dur < current_dur
-                            and base_dur / stretched_dur > self.speech_speed_limit):
+                            and base_dur / stretched_dur > effective_limit):
                         # One measured correction. Do not chain two stretch operations.
-                        tempo *= stretched_dur * self.speech_speed_limit / base_dur * 0.99
+                        tempo *= stretched_dur * effective_limit / base_dur * 0.99
                         if tempo > 1.025:
                             self._check_cancel()
                             ok, method = time_stretch_audio(
                                 self.ffmpeg, current_path, stretched, tempo, log=segment_log, cancel_event=self.cancel)
                             stretched_dur = get_audio_duration(self.ffprobe, stretched, segment_log) if ok else 0
                     if (math.isfinite(stretched_dur) and 0 < stretched_dur < current_dur
-                            and base_dur / stretched_dur <= self.speech_speed_limit):
+                            and base_dur / stretched_dur <= effective_limit):
                         current_path = stretched
                         current_dur = stretched_dur
                         stats["tempo"] = tempo

@@ -297,7 +297,7 @@ def time_stretch_audio(ffmpeg: str, src: str, dst: str, tempo: float, log=None,
     if ffmpeg_has_filter(ffmpeg, "rubberband", log=log):
         candidates.append((
             "rubberband",
-            f"aresample={SAMPLE_RATE},rubberband=tempo={tempo:.5f}:pitch=1.00000,{common_tail}",
+            f"aresample={SAMPLE_RATE},rubberband=tempo={tempo:.5f}:pitch=1.00000:formant=preserved:pitchq=consistency,{common_tail}",
         ))
 
     candidates.append(("atempo", f"{build_atempo_filter(tempo)},{common_tail}"))
@@ -324,6 +324,41 @@ def time_stretch_audio(ffmpeg: str, src: str, dst: str, tempo: float, log=None,
                 log(f"      ⚠️ {method} tempo исключение: {exc}")
 
     return False, "failed"
+
+
+def sample_voice_audio_metrics(path):
+    """Bounded PCM sample measurements; spectral centroid is not a timbre score."""
+    try:
+        import numpy as np
+        with wave.open(os.fspath(path), "rb") as source:
+            rate, count, channels = source.getframerate(), source.getnframes(), source.getnchannels()
+            if source.getsampwidth() != 2 or rate <= 0 or count <= 0 or channels <= 0:
+                return {}
+            n = min(count, max(1, rate//8))
+            rms, peaks, centroids = [], [], []
+            for pos in sorted({0, max(0, (count-n)//2), max(0, count-n)}):
+                source.setpos(pos)
+                data = np.frombuffer(source.readframes(n), dtype="<i2").astype(np.float32)/32768
+                if data.size < channels or data.size % channels:
+                    continue
+                mono = data.reshape(-1, channels).mean(axis=1)
+                power = float(np.sqrt(np.mean(mono*mono)))
+                peaks.append(float(np.max(np.abs(data))))
+                if power < .003:
+                    continue
+                rms.append(power)
+                spectrum = np.abs(np.fft.rfft(mono * np.hanning(len(mono))))
+                total = float(spectrum.sum())
+                if total > 0:
+                    centroids.append(float(np.dot(spectrum, np.fft.rfftfreq(len(mono), 1/rate))/total))
+            if not peaks:
+                return {}
+            return {"sampled_peak": round(max(peaks), 4),
+                    "sampled_rms_dbfs": round(20*float(np.log10(np.median(rms))), 2) if rms else None,
+                    "sampled_spectral_centroid_hz": round(float(np.median(centroids)), 1) if centroids else None,
+                    "sampled_non_silent_windows": len(rms)}
+    except Exception:
+        return {}
 
 
 def speed_audio(ffmpeg: str, src: str, dst: str, speed: float, log=None) -> bool:

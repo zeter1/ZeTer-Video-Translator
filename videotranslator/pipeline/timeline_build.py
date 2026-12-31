@@ -15,7 +15,7 @@ from videotranslator.core.cancel import CancelledError
 from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain
 from videotranslator.core.timefmt import fmt_time
 from videotranslator.config import voice_artifact_version
-from videotranslator.media.audio import calc_audio_work_timeout, master_neutral_voice_audio, master_voice_audio as _legacy_master_voice_audio
+from videotranslator.media.audio import calc_audio_work_timeout, master_neutral_voice_audio, master_voice_audio as _legacy_master_voice_audio, sample_voice_audio_metrics
 from videotranslator.media.process import run_subprocess as _legacy_run_subprocess
 from videotranslator.network.http import progressive_retry_delay
 from videotranslator.sync.pause import calc_quality_slot, merge_nearby_pause_plan, normalize_tts_text, sanitize_pause_plan
@@ -467,6 +467,10 @@ class TimelineBuildMixin:
 # CODEX-PHASE TL3D READY_TIMELINE — place prepared speech on timeline and derive pause deficits
         previous_end = 0.0
         voice_counts = Counter()
+        tempo_counts = Counter()
+        max_speed = 1.0
+        voice_metrics_count = spectral_changes = 0
+        previous_metrics = {}
         for job in jobs:
             zero_index, i, seg, _text, start, end, spoken_slot, _target_slot, hard_slot = job
             final_path, tts_dur, stats = prepared.get(i, (None, 0.0, {}))
@@ -504,7 +508,30 @@ class TimelineBuildMixin:
                 })
                 accumulated_pause += pause_extra
 
-            details = [f"{provider} · {stats.get('actual_voice') or provider}"]
+            metrics = sample_voice_audio_metrics(final_path)
+            if metrics:
+                voice_metrics_count += 1
+            speed = float(stats.get("total_speed") or 1.0)
+            max_speed = max(max_speed, speed)
+            if speed > 1.025:
+                tempo_counts[stats.get("tempo_method") or "native_rate"] += 1
+            actual_voice = stats.get("actual_voice") or provider
+            centroid = metrics.get("sampled_spectral_centroid_hz") or 0
+            previous_centroid = previous_metrics.get("sampled_spectral_centroid_hz") or 0
+            spectral_change = bool(centroid and previous_centroid and previous_metrics.get("voice") == actual_voice
+                                   and max(centroid, previous_centroid)/min(centroid, previous_centroid) >= 2.5)
+            if spectral_change:
+                spectral_changes += 1
+            self._problem("tts_phrase_quality", stage="tts", tts_segment_index=i,
+                          original_start_sec=round(start,3), original_end_sec=round(end,3),
+                          provider=provider, voice=actual_voice, base_duration_sec=stats.get("base_duration_sec"),
+                          final_duration_sec=round(tts_dur,3), speed=speed,
+                          tempo_method=stats.get("tempo_method"), native_rate=stats.get("native_rate"),
+                          effective_speed_limit=stats.get("effective_speed_limit"),
+                          pause_extra_sec=round(pause_extra,3), spectral_change_hint=spectral_change,
+                          **metrics)
+            previous_metrics = dict(metrics, voice=actual_voice)
+            details = [f"{provider} · {actual_voice}"]
             natural_gap_used = max(0.0, hard_slot - spoken_slot)
             if natural_gap_used > 0.08:
                 details.append(f"естественная пауза +{natural_gap_used:.2f}с")
@@ -538,6 +565,11 @@ class TimelineBuildMixin:
             )
             self.tts_stats["cache_schema_version"] = TTS_CACHE_SCHEMA_VERSION
             self.tts_stats["prepared_cache_schema_version"] = TTS_PREPARED_CACHE_SCHEMA_VERSION
+            self.tts_stats["tempo_methods"] = dict(tempo_counts)
+            self.tts_stats["accelerated_phrases"] = sum(tempo_counts.values())
+            self.tts_stats["max_actual_speed"] = round(max_speed, 4)
+            self.tts_stats["voice_metrics_phrases"] = voice_metrics_count
+            self.tts_stats["spectral_change_hints"] = spectral_changes
             tts_summary = dict(self.tts_stats)
         self.log(
             "   📊 TTS: "

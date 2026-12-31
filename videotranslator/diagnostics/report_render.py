@@ -114,6 +114,21 @@ class ProblemReportRenderMixin:
                           f"- Последнее обновление: {model.get('updated_at')}; sequence: {model.get('sequence')}."])
         if (summary.get("whisper_asr") or {}).get("status") == "no_recognized_speech":
             lines.extend(["", "- Whisper не вернул распознанную речь; это не доказательство отсутствия звука."])
+        asr = summary.get("asr_quality") or {}
+        if asr:
+            lines.extend(["", "## Качество распознавания", "",
+                f"- Движок: {self._markdown_cell(asr.get('engine'))}; модель: {self._markdown_cell(asr.get('model'))}; язык: {self._markdown_cell(asr.get('language'))}.",
+                f"- Фрагменты: {asr.get('chunks_processed', asr.get('chunks_seen', 0))}; контекст с каждой стороны: {asr.get('boundary_context_sec')}с; смещённые к тихой границе: {asr.get('quiet_boundaries')}.",
+                f"- Контекстных слов исключено: {asr.get('context_words_removed')}; дублей на стыках: {asr.get('seam_duplicates_removed')}; повторов без перекрытия: {asr.get('word_time_fallback_chunks')}.",
+                f"- Низкая уверенность: {asr.get('low_logprob_segments')}; высокая вероятность отсутствия речи: {asr.get('high_no_speech_segments')}.",
+                "- Метрики уверенности не доказывают точность каждого слова."])
+        tts = summary.get("tts_quality") or {}
+        if tts:
+            lines.extend(["", "## Качество озвучивания", "",
+                f"- Ускорено реплик: {tts.get('accelerated_phrases')}; максимальный измеренный темп: {tts.get('max_actual_speed')}; методы: {self._markdown_cell(tts.get('tempo_methods'))}.",
+                f"- Измерено реплик: {tts.get('voice_metrics_phrases')}; резких спектральных различий: {tts.get('spectral_change_hints')}.",
+                "- Спектральная метрика зависит от фонем и не является доказательством смены тембра; нужна проверка на слух.",
+                f"- Фактические голоса: {self._markdown_cell(tts.get('actual_voices'))}."])
         pause_sync = summary.get("pause_sync") or {}
         if pause_sync:
             pause_count = int(pause_sync.get("pause_count") or 0)

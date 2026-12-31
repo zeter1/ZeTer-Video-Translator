@@ -530,6 +530,7 @@ class ProcessMixin:
                             initial_prompt=glossary_prompt,
                             cancel_event=self.cancel,
                             stop_after_detected_languages={"ru"} if not external and target_code == "ru" else None,
+                            event_cb=self._problem,
                         )
                 self._check_cancel()
                 if stage_recovery is not None:
@@ -562,6 +563,13 @@ class ProcessMixin:
             self._problem(
                 "whisper_quality_summary",
                 message="Сводка качества и таймингов распознавания.",
+                stage="asr", model=model_size, engine=whisper_features.get("engine", "whisper"),
+                language=result.get("language"),
+                boundary_context_sec=whisper_features.get("boundary_context_sec", 0),
+                context_words_removed=whisper_features.get("context_words_removed", 0),
+                seam_duplicates_removed=whisper_features.get("seam_duplicates_removed", 0),
+                word_time_fallback_chunks=whisper_features.get("word_time_fallback_chunks", 0),
+                quiet_boundaries=whisper_features.get("quiet_boundaries", 0),
                 precision=whisper_features.get("precision"),
                 fp16=bool(whisper_features.get("fp16")),
                 word_timestamps=bool(whisper_features.get("word_timestamps")),
