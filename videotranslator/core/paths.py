@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import os
 from pathlib import Path
 import sys
@@ -9,7 +10,7 @@ import tempfile
 
 
 def get_program_dir() -> Path:
-    """Папка, где лежит .py/.exe программы. Рядом с ней создаётся папка logs."""
+    """Папка, где лежит .py/.exe программы. Рядом с ней могут храниться рабочие данные."""
     try:
         if getattr(sys, "frozen", False):
             return Path(sys.executable).resolve().parent
@@ -84,9 +85,16 @@ def _get_runtime_subdir(name: str) -> Path:
     fallback.mkdir(parents=True, exist_ok=True)
     return fallback
 
+def diagnostic_day() -> str:
+    """Local calendar date for daily diagnostics (ISO sortable format)."""
+    return datetime.now().date().isoformat()
+
+
 def get_logs_dir() -> Path:
-    """Папка логов: рядом с программой, либо writable user fallback."""
-    return _get_runtime_subdir("logs")
+    """Text logs share the dated diagnostic directory."""
+    directory = get_problem_logs_dir() / diagnostic_day()
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
 
 
 def get_problem_logs_dir() -> Path:

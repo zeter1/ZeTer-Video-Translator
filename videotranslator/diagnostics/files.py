@@ -74,14 +74,14 @@ def write_problem_logs_guide(directory: Path):
     """Создаёт короткую инструкцию, с которой Codex начинает анализ журналов."""
     guide = """# Логи проблем — инструкция для Codex
 
-Каждый запуск программы хранится в отдельной папке `session_<ID>`.
+Журналы находятся в папках `ГГГГ-ММ-ДД` по местной дате. Обычные текстовые журналы `video_translator*.txt` находятся рядом с папками `session_<ID>`. При переходе через полночь один ID сохраняется, события продолжаются в новой папке даты; сводки и счётчики накопительные. Старые журналы могут оставаться в прежней структуре.
 
 ## С чего начинать анализ
 
 1. Откройте `latest_session.json` — это указатель на последнюю сессию.
 2. В папке сессии сначала прочитайте `report.md` и `summary.json`.
 3. Затем изучите `problems.jsonl`: там только предупреждения и ошибки.
-4. При необходимости объедините `events.jsonl` и `problems.jsonl` по `sequence` — это полная сохранённая хронология.
+4. При необходимости объедините `events.jsonl` и `problems.jsonl` по `sequence` из всех дат с тем же ID сессии — это полная сохранённая хронология.
 5. `manifest.json` описывает назначение файлов, версию схемы и границы проверки.
 
 ## Правила интерпретации
@@ -113,20 +113,40 @@ def _is_owned_problem_session(path: Path) -> bool:
     )
 
 
+def dated_diagnostic_directories(directory: Path) -> list[Path]:
+    """Only real ISO-date subdirectories belong to the daily layout."""
+    try:
+        return sorted(
+            path for path in directory.iterdir()
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", path.name)
+            and path.is_dir() and not path.is_symlink()
+        )
+    except OSError:
+        return []
+
+
 def cleanup_old_problem_logs(directory: Path):
     """Ограничивает хранение только помеченных папок сессий и старых журналов приложения."""
     try:
         cutoff = time.time() - PROBLEM_LOG_RETENTION_DAYS * 24 * 60 * 60
         sessions = []
-        for path in directory.glob("session_*"):
-            try:
-                if _is_owned_problem_session(path):
-                    sessions.append(path)
-            except OSError:
-                continue
-        sessions.sort(key=lambda path: path.stat().st_mtime)
-        expired = {path for path in sessions if path.stat().st_mtime < cutoff}
-        expired.update(sessions[:-PROBLEM_LOG_MAX_FILES])
+        for root in [directory, *dated_diagnostic_directories(directory)]:
+            for path in root.glob("session_*"):
+                try:
+                    if not path.is_symlink() and _is_owned_problem_session(path):
+                        sessions.append(path)
+                except OSError:
+                    continue
+        groups = {}
+        for path in sessions:
+            groups.setdefault(path.name, []).append(path)
+        ordered = sorted(groups.values(), key=lambda group: max(path.stat().st_mtime for path in group))
+        expired = {
+            path for group in ordered
+            if max(path.stat().st_mtime for path in group) < cutoff
+            for path in group
+        }
+        expired.update(path for group in ordered[:-PROBLEM_LOG_MAX_FILES] for path in group)
         for path in sorted(expired, key=lambda item: item.name):
             try:
                 shutil.rmtree(path)

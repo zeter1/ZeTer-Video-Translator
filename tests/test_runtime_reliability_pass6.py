@@ -24,8 +24,17 @@ class RuntimePathFallbackTests(unittest.TestCase):
                     mock.patch.object(paths, "_fallback_runtime_root", return_value=fallback_root):
                 resolved = paths.get_logs_dir()
 
-            self.assertEqual(fallback_root / "logs", resolved)
+            self.assertEqual(fallback_root / "Логи проблем" / paths.diagnostic_day(), resolved)
             self.assertTrue(resolved.is_dir())
+
+    def test_text_and_problem_logs_share_root_without_legacy_logs_directory(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            with mock.patch.dict(os.environ, {"VIDEO_TRANSLATOR_RUNTIME_DIR": str(root)}, clear=False), \
+                    mock.patch.object(paths, "diagnostic_day", return_value="2026-12-31"):
+                self.assertEqual(root / "Логи проблем", paths.get_problem_logs_dir())
+                self.assertEqual(root / "Логи проблем" / "2026-12-31", paths.get_logs_dir())
+                self.assertFalse((root / "logs").exists())
 
     def test_runtime_directory_keeps_portable_location_when_writable(self):
         with tempfile.TemporaryDirectory() as temp_dir:

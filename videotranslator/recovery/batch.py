@@ -110,10 +110,24 @@ def reconstruct_batch_recovery_state_from_problem_log(path: str | Path) -> dict:
 
     batch_started = None
     records = []
-    sibling_problem_log = path.with_name("problems.jsonl")
     source_paths = [path]
-    if path.name == "events.jsonl" and sibling_problem_log.exists():
-        source_paths.append(sibling_problem_log)
+    if path.name == "events.jsonl":
+        # Daily chunks keep the same session ID and continuous sequence numbers.
+        from videotranslator.diagnostics.files import dated_diagnostic_directories
+        if path.parent.name.startswith("session_") and path.parent.parent in dated_diagnostic_directories(path.parent.parent.parent):
+            source_paths = []
+            for day in dated_diagnostic_directories(path.parent.parent.parent):
+                session = day / path.parent.name
+                if session.is_symlink():
+                    continue
+                for filename in ("events.jsonl", "problems.jsonl"):
+                    candidate = session / filename
+                    if candidate.is_file() and not candidate.is_symlink():
+                        source_paths.append(candidate)
+        else:
+            sibling = path.with_name("problems.jsonl")
+            if sibling.exists():
+                source_paths.append(sibling)
     try:
         for source_path in source_paths:
             with open(source_path, "r", encoding="utf-8-sig") as file:
@@ -123,11 +137,10 @@ def reconstruct_batch_recovery_state_from_problem_log(path: str | Path) -> dict:
                     except (ValueError, TypeError):
                         continue
                     records.append(record)
-                    if record.get("event") == "batch_started":
-                        batch_started = record
     except OSError:
         return {}
     records.sort(key=lambda record: int(record.get("sequence") or 0))
+    batch_started = next((record for record in reversed(records) if record.get("event") == "batch_started"), None)
     if not batch_started:
         return {}
 

@@ -72,6 +72,53 @@ class ProblemLoggerTests(unittest.TestCase):
             self.assertIn("Что можно улучшить в программе", report)
             self.assertIn("ffmpeg_pipeline", report)
 
+    def test_daily_rollover_keeps_session_and_recovery_history(self):
+        from videotranslator.diagnostics import problem_logger
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            with mock.patch.object(vt, "get_problem_logs_dir", return_value=root), \
+                    mock.patch.object(problem_logger, "diagnostic_day", return_value="2026-12-31") as day:
+                logger = vt.ProblemLogger()
+                logger.event("batch_started", files=["C:/one.mp4"], output_dir="C:/out")
+                old_path = logger.path
+                day.return_value = "2027-01-01"
+                logger.event("batch_file_started", input_path="C:/one.mp4", file_index=1)
+                logger.event("test_error", level="error", message="midnight")
+                new_path = logger.path
+                logger.close()
+            self.assertEqual(old_path.parent.name, new_path.parent.name)
+            self.assertEqual("2026-12-31", old_path.parent.parent.name)
+            self.assertEqual("2027-01-01", new_path.parent.parent.name)
+            old_events = [json.loads(line) for line in old_path.read_text(encoding="utf-8").splitlines()]
+            new_events = [json.loads(line) for line in new_path.read_text(encoding="utf-8").splitlines()]
+            self.assertLess(old_events[-1]["sequence"], new_events[0]["sequence"])
+            self.assertEqual("test_error", json.loads(new_path.with_name("problems.jsonl").read_text(encoding="utf-8").splitlines()[0])["event"])
+            latest = json.loads((root / "latest_session.json").read_text(encoding="utf-8"))
+            self.assertEqual(new_path, root / latest["files"]["events"])
+            self.assertTrue(vt.reconstruct_batch_recovery_state_from_problem_log(new_path))
+
+    def test_text_logger_rotates_to_new_day(self):
+        from videotranslator.diagnostics import file_logger
+        from videotranslator.core import paths
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            with mock.patch.dict(os.environ, {"VIDEO_TRANSLATOR_RUNTIME_DIR": str(root)}, clear=False), \
+                    mock.patch.object(paths, "diagnostic_day", return_value="2026-12-31") as day, \
+                    mock.patch.object(file_logger, "diagnostic_day", side_effect=lambda: day.return_value):
+                logger = file_logger.FileLogger()
+                logger.write("old day")
+                old_path = logger.path
+                day.return_value = "2027-01-01"
+                logger.write("new day")
+                new_path = logger.path
+                logger.close()
+            self.assertEqual(old_path.name, new_path.name)
+            self.assertEqual("2026-12-31", old_path.parent.name)
+            self.assertEqual("2027-01-01", new_path.parent.name)
+            self.assertIn("old day", old_path.read_text(encoding="utf-8"))
+            self.assertNotIn("new day", old_path.read_text(encoding="utf-8"))
+            self.assertIn("new day", new_path.read_text(encoding="utf-8"))
+
     def test_jsonl_is_split_by_level_and_redacts_tokens(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             directory = Path(temp_dir)

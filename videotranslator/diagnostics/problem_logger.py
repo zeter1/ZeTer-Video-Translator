@@ -15,7 +15,7 @@ import traceback
 from videotranslator.config import APP_DIAGNOSTIC_VERSION, PROBLEM_LOG_MAX_FILES, PROBLEM_LOG_RETENTION_DAYS, PROBLEM_LOG_SCHEMA_VERSION, PROBLEM_REPEAT_SAMPLE_EVENTS, PROBLEM_SESSION_STALE_SEC
 from videotranslator.core.diagnostics import classify_exception, compact_exception, diagnostic_json_value, exception_chain, redact_diagnostic_text, safe_log_filename, should_store_problem_occurrence
 from videotranslator.core.io import atomic_write_json
-from videotranslator.core.paths import get_problem_logs_dir as _legacy_get_problem_logs_dir, get_program_dir
+from videotranslator.core.paths import get_problem_logs_dir as _legacy_get_problem_logs_dir, get_program_dir, diagnostic_day
 from videotranslator.diagnostics.files import archive_legacy_problem_logs, cleanup_old_problem_logs, find_previous_problem_summary, installed_package_versions, write_problem_logs_guide
 from videotranslator.diagnostics.problem_analysis import ProblemAnalysisMixin
 from videotranslator.diagnostics.problem_reporting import ProblemReportingMixin
@@ -40,6 +40,12 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
         moved_paths = moved_paths or {}
         old_problem_log = str(previous.get("problem_log") or previous.get("events_log") or "")
         if old_problem_log:
+            if summary_path and not Path(old_problem_log).is_absolute():
+                candidate = summary_path.parent / old_problem_log
+                if candidate.is_file():
+                    old_problem_log = str(candidate.resolve())
+                    previous["problem_log"] = old_problem_log
+                    previous["events_log"] = old_problem_log
             try:
                 moved_problem_log = moved_paths.get(str(Path(old_problem_log).resolve()))
             except OSError:
@@ -103,7 +109,8 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
             pass
         cleanup_old_problem_logs(self.root_dir)
 
-        self.session_dir = self.root_dir / f"session_{self.session_id}"
+        self._day = diagnostic_day()
+        self.session_dir = self.root_dir / self._day / f"session_{self.session_id}"
         self.session_dir.mkdir(parents=True, exist_ok=False)
         self.path = self.session_dir / "events.jsonl"
         self.problem_path = self.session_dir / "problems.jsonl"
@@ -255,10 +262,44 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
             )
 
 
+    def _rollover_diagnostic_day_locked(self) -> bool:
+        day = diagnostic_day()
+        if day == self._day:
+            return False
+        directory = self.root_dir / day / f"session_{self.session_id}"
+        next_file = next_problem = None
+        try:
+            # Final snapshot for the old date; do not reset cumulative counters.
+            self._write_summary_locked(force=True)
+            directory.mkdir(parents=True, exist_ok=True)
+            next_file = open(directory / "events.jsonl", "a", encoding="utf-8", buffering=1)
+            next_problem = open(directory / "problems.jsonl", "a", encoding="utf-8", buffering=1)
+        except Exception as exc:
+            if next_file is not None:
+                next_file.close()
+            if next_problem is not None:
+                next_problem.close()
+            self._record_artifact_error_locked("daily_rollover", exc)
+            return False
+        self.file.close()
+        if self.problem_file is not None:
+            self.problem_file.close()
+        self.file, self.problem_file = next_file, next_problem
+        self._day = day
+        self.session_dir = directory
+        self.path = directory / "events.jsonl"
+        self.problem_path = directory / "problems.jsonl"
+        self.summary_path = directory / "summary.json"
+        self.report_path = directory / "report.md"
+        self.manifest_path = directory / "manifest.json"
+        self._last_summary_write = self._last_report_write = 0.0
+        return True
+
     def event(self, event: str, level: str = "info", message: str = "", **details):
         with self.lock:
             if not hasattr(self, "file") or self.file.closed:
                 return
+            rolled_over = self._rollover_diagnostic_day_locked()
             self.sequence += 1
             safe_details = diagnostic_json_value(details)
             level = str(level)
@@ -325,7 +366,8 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
                     estimated_line.encode("utf-8", errors="replace")
                 )
             force_summary = (
-                str(level) == "error"
+                rolled_over
+                or str(level) == "error"
                 or (str(level) == "warning" and store_record)
                 or str(event) in {
                     "app_session_started", "app_session_finished", "batch_started", "batch_finished",
