@@ -465,21 +465,26 @@ class ProcessMixin:
                     self.set_progress(percent, message)
 
                 if explicit_tiny:
-                    from videotranslator.speech.local_asr import available, node_runtime, recognize
+                    from videotranslator.speech.local_asr import available, node_runtime, try_tiny, select_automatic
                     if not available("tiny") or not node_runtime.find():
                         raise ValueError("Установите TinyASR и Node.js в разделе «Модели».")
-                    self.set_progress(14, "TinyASR · загрузка модели и определение языка…")
-                    candidate = recognize(tmp_wav, self.cancel, progress=tiny_progress)
-                    self.log("   Распознавание · TinyASR")
+                    self.set_progress(14, "TinyASR · определение языка по фрагментам…")
+                    candidate = try_tiny(tmp_wav, self.cancel, self.log, progress=tiny_progress, event_cb=self._problem)
+                    if candidate is None:
+                        _, model_size, reason = select_automatic(use_cuda)
+                        self.log(f"   TinyASR не дал результат · резерв Whisper {model_size} · {reason}")
+                        self._problem("tinyasr_whisper_fallback", level="warning", model=model_size, reason=reason)
+                    else:
+                        self.log("   Распознавание · TinyASR")
                 elif auto_asr and prefer_tiny:
                     from videotranslator.speech.local_asr import try_tiny
                     self.set_progress(14, "Определение языка · TinyASR / Whisper")
-                    candidate = try_tiny(tmp_wav, self.cancel, self.log, progress=tiny_progress)
+                    candidate = try_tiny(tmp_wav, self.cancel, self.log, progress=tiny_progress, event_cb=self._problem)
                 if candidate is not None:
                     result, whisper_features = candidate
                     self.set_progress(28, "TinyASR · распознавание завершено, сохранение текста…")
                 else:
-                    if auto_asr and prefer_tiny:
+                    if explicit_tiny or (auto_asr and prefer_tiny):
                         self.set_progress(18, f"TinyASR не дал результат · переход на Whisper {model_size}")
                     self.log(f"   Распознавание · Whisper {model_size}")
                     with ActivityHeartbeat(

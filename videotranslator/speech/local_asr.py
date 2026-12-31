@@ -102,7 +102,7 @@ def install(key, stop, progress):
 def convert(data, duration):
     lang = data["lang"]
     if lang not in ("en", "ru", "uk") or not .50 <= data["prob"] <= 1:
-        raise ValueError("язык не определён или не входит в пакет")
+        raise ValueError(f"язык не определён или не входит в пакет: {lang}, уверенность={data['prob']:.3f}")
     segments = []
     end = 0
     for group in data["groups"]:
@@ -125,7 +125,8 @@ def convert(data, duration):
     if summarize_transcription_quality(segments).get("longest_repeat_run", 0) >= 3:
         raise ValueError("повторяющиеся реплики")
     return (dict(language=lang, text=" ".join(x["text"] for x in segments), segments=segments),
-            dict(engine="tinyasr", word_timestamps=True, precision="int4"))
+            dict(engine="tinyasr", word_timestamps=True, precision="int4",
+                 language_confidence=data["prob"], language_samples=data.get("samples", [])))
 
 
 class ProgressReader:
@@ -176,7 +177,7 @@ def progress_status(done, total, elapsed):
     return percent, message
 
 
-def recognize(wav, cancel, *, progress=None):
+def recognize(wav, cancel, *, progress=None, event_cb=None):
     if cancel.is_set():
         raise CancelledError()
     with wave.open(str(wav), "rb") as audio:
@@ -201,7 +202,9 @@ def recognize(wav, cancel, *, progress=None):
     cmd = [node_runtime.executable(), worker, tiny_dir().resolve(), Path(wav).resolve(), str(offset), str(frames), json.dumps(TINY)]
     env = {k:v for k,v in os.environ.items() if k.upper() in ("SYSTEMROOT","WINDIR","TEMP","TMP")}
     started = time.monotonic()
-    deadline = started + 60 + frames/16000*2
+    # Allow slower hardware; progress watchdog prevents indefinite hangs.
+    deadline = started + 600 + frames/16000*6
+    last_progress = started
     with tempfile.TemporaryDirectory(prefix="tinyasr-progress-") as tmp, tempfile.TemporaryFile() as output:
         telemetry = Path(tmp)/"progress.log"
         with telemetry.open("wb") as error, telemetry.open("rb") as reader, subprocess.Popen(
@@ -210,16 +213,19 @@ def recognize(wav, cancel, *, progress=None):
             monitor = ProgressReader(reader, frames)
 
             def report():
+                nonlocal last_progress
                 done = monitor.poll()
-                if done is not None and progress is not None:
-                    progress(done, frames, time.monotonic()-started)
+                if done is not None:
+                    last_progress = time.monotonic()
+                    if progress is not None:
+                        progress(done, frames, last_progress-started)
 
             try:
                 while child.poll() is None:
                     if cancel.wait(.15):
                         raise CancelledError()
-                    if time.monotonic() > deadline:
-                        raise TimeoutError("истекло время распознавания")
+                    if time.monotonic() > deadline or time.monotonic() - last_progress > 600:
+                        raise TimeoutError("TinyASR: превышено время распознавания или нет прогресса 600 секунд")
                     report()
                 if cancel.is_set():
                     raise CancelledError()
@@ -230,18 +236,43 @@ def recognize(wav, cancel, *, progress=None):
                     child.wait(timeout=5)
             if cancel.is_set():
                 raise CancelledError()
+            from videotranslator.core.diagnostics import redact_diagnostic_text
+            with telemetry.open("rb") as diagnostic:
+                diagnostic.seek(max(0, telemetry.stat().st_size - 32768))
+                tail = diagnostic.read().decode("utf-8", errors="replace")
+            language_line = next((line[len("TINYASR_LANGUAGE "):] for line in reversed(tail.splitlines())
+                                  if line.startswith("TINYASR_LANGUAGE ")), "")
+            if event_cb and language_line:
+                try:
+                    language_data = json.loads(language_line)
+                    event_cb("tinyasr_language_detection", language=language_data.get("lang"),
+                             confidence=language_data.get("prob"), samples=language_data.get("samples", []))
+                except (ValueError, TypeError):
+                    pass
             if child.returncode or output.tell() > 16000000:
-                raise ValueError(f"проверьте пакет TinyASR и Node.js (код {child.returncode})")
+                detail = redact_diagnostic_text("\n".join(line for line in tail.splitlines()
+                    if not line.startswith("TINYASR_PROGRESS ")), max_len=4000)
+                if event_cb:
+                    event_cb("tinyasr_worker_failed", level="warning", returncode=child.returncode,
+                             stderr=detail, processed_frames=monitor.done, total_frames=frames)
+                raise ValueError(f"TinyASR/Node.js (код {child.returncode}): {detail}")
             output.seek(0)
-            return convert(json.load(output), frames/16000)
+            data = json.load(output)
+            if event_cb:
+                event_cb("tinyasr_language_result", language=data.get("lang"),
+                         confidence=data.get("prob"), samples=data.get("samples", []))
+            return convert(data, frames/16000)
 
 
-def try_tiny(wav, cancel, log, *, progress=None):
+def try_tiny(wav, cancel, log, *, progress=None, event_cb=None):
     if not available("tiny") or not node_runtime.find():
         return None
     try:
-        result = recognize(wav, cancel, progress=progress)
+        result = recognize(wav, cancel, progress=progress, **({"event_cb": event_cb} if event_cb else {}))
     except (OSError, ValueError, TypeError, KeyError, IndexError, wave.Error, EOFError) as exc:
+        if event_cb:
+            from videotranslator.core.diagnostics import compact_exception
+            event_cb("tinyasr_fallback", level="warning", error=compact_exception(exc))
         log(f"TinyASR — {exc}. Пробую Whisper.")
         return None
     log(f"TinyASR · {result[0]['language']} · реплик {len(result[0]['segments'])}")

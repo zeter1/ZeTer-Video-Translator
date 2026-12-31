@@ -6,6 +6,7 @@ import asyncio
 import threading
 import hashlib
 import os
+import time
 from videotranslator.core.cancel import CancelledError
 from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain, redact_diagnostic_text
 from videotranslator.config import NETWORK_CONNECT_TIMEOUT_SEC, NETWORK_READ_TIMEOUT_SEC
@@ -140,6 +141,11 @@ class TTSGenerateMixin:
                 self._increment_tts_stat("edge_cache_hits")
                 return "edge_tts"
 
+            # Explicit online voice must wait for recovery, never switch voices.
+            if getattr(self, "_voice_mode", "auto") == "edge":
+                return self._retry_selected_edge(text, path, voice, rate_pct, segment_index,
+                                                 rate, target_code, text_hash, edge_key)
+
             # CODEX-PHASE TG2 EDGE_ATTEMPTS — bounded Edge TTS attempts and network-storm handling
             edge_mode = self.edge_network_guard.claim_probe_or_bypass()
             if edge_mode == "bypass":
@@ -228,6 +234,74 @@ class TTSGenerateMixin:
             return None
         return self._fallback_voice(text, path, voice, rate_pct, segment_index,
                                     allow_gtts, target_code, text_hash)
+
+    def _retry_selected_edge(self, text, path, voice, rate_pct, segment_index,
+                             rate, target_code, text_hash, edge_key):
+        """Retry transient online failures with shared cooldown and one recovery probe.
+
+        The caller holds the cache key lock. Successful phrases remain in the
+        existing durable cache. Never silently substitute a voice.
+        """
+        guard = self.edge_network_guard
+        deadline = time.monotonic() + 900
+        attempts = 0
+        waiting = False
+        while attempts < 8 and time.monotonic() < deadline:
+            self._check_cancel()
+            mode = "bypass"
+            self._acquire_network_gate(self.edge_parallel_gate)
+            try:
+                mode = guard.claim_probe_or_bypass()
+                if mode != "bypass":
+                    attempts += 1
+                    try:
+                        if os.path.exists(path):
+                            os.remove(path)
+                        self._run_edge_tts(text, path, voice, rate=rate)
+                        if not os.path.exists(path) or os.path.getsize(path) <= 200:
+                            raise RuntimeError("TTS создал пустой файл")
+                    except CancelledError:
+                        raise
+                    except Exception as exc:
+                        guard.record_failure("edge_tts", exc)
+                        self._problem("tts_retry", level="warning",
+                                      message="Повтор выбранного онлайн-голоса после паузы.",
+                                      voice=voice, tts_segment_index=segment_index, attempt=attempts,
+                                      attempts_total=8, request_mode=mode,
+                                      exception={"type": type(exc).__name__, "category": classify_exception(exc),
+                                                 "message": compact_exception(exc, max_len=1000),
+                                                 "chain": exception_chain(exc)})
+                        if isinstance(exc, (PermissionError, FileNotFoundError)):
+                            raise
+                        self.log(f"   Edge TTS: реплика {segment_index}, попытка {attempts}/8: {compact_exception(exc)}")
+                    else:
+                        guard.record_success("edge_tts")
+                        self.tts_cache.store(edge_key, path, {
+                            "provider": "edge_tts", "target_language": target_code, "voice": voice,
+                            "rate_pct": rate_pct, "text_length": len(text), "text_sha256": text_hash,
+                        })
+                        self._increment_tts_stat("edge_created")
+                        if attempts > 1 or waiting:
+                            self._problem("edge_selected_voice_recovered", message="Выбранный голос восстановлен.",
+                                          voice=voice, tts_segment_index=segment_index, attempt=attempts)
+                        return "edge_tts"
+            finally:
+                self.edge_parallel_gate.release()
+            if mode == "bypass":
+                if not waiting:
+                    self._problem("edge_selected_voice_waiting", message="Ожидание восстановления онлайн-голоса.",
+                                  voice=voice, tts_segment_index=segment_index)
+                    self.log("   Ожидаю восстановления онлайн-озвучивания; голос не меняется.")
+                    waiting = True
+                delay = max(1.0, min(30.0, guard.seconds_until_probe()))
+            else:
+                delay = max(guard.seconds_until_probe(), min(60.0, 5.0 * 2**(attempts-1)))
+            if attempts < 8:
+                self._sleep_or_cancel(min(delay, max(0.0, deadline-time.monotonic())))
+        self._problem("tts_generation_attempts_exhausted", level="error",
+                      message="Онлайн-голос не восстановился в пределах лимита; готовые реплики сохранены.",
+                      voice=voice, tts_segment_index=segment_index, attempts=attempts)
+        return None
 
     def _fallback_voice(self, text, path, voice, rate_pct, segment_index,
                         allow_gtts, target_code, text_hash):

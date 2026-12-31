@@ -126,3 +126,7 @@ Owner QA on Windows: keep a copy of the previous stable EXE; verify SHA-256; use
 ## 2026-12-27 — Mixer release authorization
 
 CI #101 on merge `2425aab5b31308ee7d2950a5a4dcb2e205f0bf4e`: offline 490 PASS / 44 SKIP; native 533 PASS / 1 GPU SKIP, zero failures; 7/7 project gates and JS syntax PASS. Packaged EXE self-test (embedded FFmpeg/FFprobe, Whisper decode, Pause Sync) and local model probes PASS. Navigation evidence artifact 17979729321 reviewed: schema 3, 877 symbols, canonical mixer symbols present, benchmark PASS. Generated map remains an Actions artifact, not committed. Owner reported manual testing and expressly authorized stable release; no scenario-by-scenario manual test protocol supplied. PR merged as `21ad7b72a055da926e0c9b43d61359d14e4a99a4`; comparison with candidate head showed no source differences. Stable packaging reruns native/project checks before release publication. Final build/release status must be established from its own CI run.
+
+## 2026-12-31 — TinyASR / selected Edge voice reliability
+
+Synthetic regression scope: language confidence and original timestamps, worker telemetry/cancellation, selected voice retries and durable cache. Multi-window language selection is a confidence heuristic, not a standalone VAD. Live two-hour ASR, real Windows EXE and Microsoft service recovery are not established by these checks.

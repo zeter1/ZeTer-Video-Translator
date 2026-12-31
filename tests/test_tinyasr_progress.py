@@ -54,6 +54,18 @@ class TinyProgressTests(unittest.TestCase):
             self.assertEqual([x[:2] for x in updates], [(16000,48000),(48000,48000)])
             self.assertTrue(all(x[2]>=0 for x in updates))
 
+    def test_language_failure_reports_confidence(self):
+        with self.assertRaisesRegex(ValueError, "unknown.*0.100"):
+            local_asr.convert({"lang": "unknown", "prob": .1, "groups": []}, 3600)
+
+    def test_language_samples_do_not_shift_word_timestamps(self):
+        result, features = local_asr.convert({
+            "lang": "en", "prob": .9, "samples": [{"offset_sec": 300, "lang": "en", "prob": .9}],
+            "groups": [[{"start": 310, "end": 311, "text": "Hello"}]],
+        }, 7200)
+        self.assertEqual(result["segments"][0]["start"], 310)
+        self.assertEqual(features["language_samples"][0]["offset_sec"], 300)
+
     def test_cancel_stops_worker(self):
         with tempfile.TemporaryDirectory() as d:
             audio = Path(d)/"fixture.wav"
