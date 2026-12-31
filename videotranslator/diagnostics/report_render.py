@@ -28,6 +28,9 @@ class ProblemReportRenderMixin:
                 "problems.jsonl": "Warning/error; первые примеры и контрольные повторы, одна JSON-запись на строку.",
                 "events.jsonl": "Информационная временная шкала без дублирования warning/error; объединяется с problems.jsonl по sequence.",
                 "manifest.json": "Описание этой папки и схемы артефактов.",
+                "build_info.json": "Версия и известная Git-ревизия сборки.",
+                "system.json": "Снимок ОС, процессора, памяти и диска.",
+                "observer.jsonl": "Независимые снимки ресурсов и отклика GUI; при отсутствии наблюдателя файл не создаётся.",
             },
             "repeat_compaction": {
                 "exact_totals_in": "summary.json -> recent_problems[].occurrences_total",
@@ -86,6 +89,7 @@ class ProblemReportRenderMixin:
             "# Диагностический отчёт сессии",
             "",
             f"- Сессия: `{self.session_id}`",
+            f"- Версия: `{(summary.get('build_info') or {}).get('version') or APP_DIAGNOSTIC_VERSION}`; Git SHA: `{(summary.get('build_info') or {}).get('git_sha') or 'не установлен'}`",
             f"- Статус: `{summary.get('session_status') or summary.get('status')}`",
             f"- Обновлено: `{summary.get('updated_at') or 'ещё нет событий'}`",
             f"- События: {sum(int(value or 0) for value in counters.values())}; предупреждения: {int(counters.get('warning') or 0)}; ошибки: {int(counters.get('error') or 0)}",

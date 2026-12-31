@@ -10,6 +10,7 @@ import sys
 import tkinter as tk
 from videotranslator.core.diagnostics import classify_exception, compact_exception, redact_diagnostic_text
 from videotranslator.diagnostics.problem_logger import ProblemLogger
+from videotranslator.diagnostics.evidence import DiagnosticObserver, export_diagnostics, previous_diagnostic_session
 from videotranslator.ui.app_updates import check_for_updates
 from videotranslator.ui.layout import UILayoutMixin
 from videotranslator.ui.network import UINetworkMixin
@@ -65,6 +66,8 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
         self.last_log_path = ""
         self.problem_logger = None
         self.problem_logger_error = ""
+        self._diagnostic_observer = None
+        self._diagnostic_export_running = False
         self._resume_batch_state = None
         self._active_translator = None
         self._vpn_notice_window = None
@@ -93,9 +96,80 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
         self._safe_after(900, self.schedule_model_maintenance)
         self._safe_after(1200, check_for_updates, self)
         self._safe_after(1800, self._dispatch_next_task)
+        if self.problem_logger:
+            self._start_diagnostic_observer()
 
+
+    def _start_diagnostic_observer(self):
+        try:
+            observer = DiagnosticObserver(self.problem_logger)
+            self._diagnostic_observer = observer
+            observer.start()
+            self.root.bind("<Destroy>", lambda event: observer.stop() if event.widget is self.root else None, add="+")
+            previous = self.root.report_callback_exception
+
+            def report_callback(exc_type, exc, tb):
+                try:
+                    self.problem_logger.write_exception("ui_callback_failed", exc, stage="interface")
+                except Exception:
+                    pass
+                try:
+                    previous(exc_type, exc, tb)
+                except Exception:
+                    pass
+
+            self.root.report_callback_exception = report_callback
+        except Exception as exc:
+            self._problem("diagnostic_observer_start_failed", level="warning", message=compact_exception(exc))
+
+    def _export_diagnostics(self):
+        from tkinter import filedialog, messagebox
+        if not self.problem_logger or self._diagnostic_export_running:
+            return
+        if not messagebox.askyesno("Диагностика", "Архив содержит технические сообщения и может содержать имена файлов или личные сведения. Проверьте его перед отправкой. Продолжить?", parent=self.root):
+            return
+        logger = self.problem_logger
+        session_id = logger.session_id
+        try:
+            previous_id = previous_diagnostic_session(logger.root_dir, session_id)
+        except OSError:
+            previous_id = None
+        if previous_id:
+            previous = messagebox.askyesnocancel("Диагностика", "Сохранить предыдущую сессию (например, после сбоя)?\nДа — предыдущую; Нет — текущую.", parent=self.root)
+            if previous is None:
+                return
+            if previous:
+                session_id = previous_id
+        target = filedialog.asksaveasfilename(parent=self.root, defaultextension=".zip",
+            initialfile="ZeTer-diagnostics-" + session_id + ".zip",
+            filetypes=[("ZIP архив", "*.zip")], confirmoverwrite=False)
+        if not target:
+            return
+        self._diagnostic_export_running = True
+
+        def done(error):
+            self._diagnostic_export_running = False
+            if error:
+                messagebox.showerror("Диагностика", error, parent=self.root)
+            else:
+                messagebox.showinfo("Диагностика", "Архив сохранён. Проверьте его перед отправкой.", parent=self.root)
+
+        def worker():
+            error = ""
+            try:
+                export_diagnostics(logger.root_dir, session_id, target)
+            except Exception as exc:
+                error = compact_exception(exc, max_len=1000)
+                self._problem("diagnostics_export_failed", level="warning", message=error)
+            self._safe_after(0, done, error)
+
+        threading.Thread(target=worker, name="diagnostics-export", daemon=True).start()
 
     def _drain_ui_events(self):
+        observer = getattr(self, "_diagnostic_observer", None)
+        if observer:
+            observer.closing = self._closing
+            observer.pulse()
         self._ui_pump = None
         if self._closing:
             return

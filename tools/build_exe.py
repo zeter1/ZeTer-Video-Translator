@@ -7,6 +7,9 @@ target Windows machine.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import json
+import tempfile
 import os
 from pathlib import Path
 import shutil
@@ -155,7 +158,18 @@ def main() -> None:
         cmd.extend(["--add-binary", f"{binary}{';' if sys.platform == 'win32' else ':'}."])
 
     cmd.append(str(ROOT / "video_translator.py"))
-    run(cmd)
+    with tempfile.TemporaryDirectory(prefix="zeter-build-info-") as directory:
+        info = {"git_sha": None, "dirty": None, "built_at": datetime.now(timezone.utc).isoformat()}
+        try:
+            info["git_sha"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=10).strip()
+            info["dirty"] = bool(subprocess.check_output(
+                ["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, text=True, timeout=10).strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+        metadata = Path(directory) / "zeter_build_info.json"
+        metadata.write_text(json.dumps(info), encoding="utf-8")
+        cmd.extend(["--add-data", f"{metadata}{os.pathsep}."])
+        run(cmd)
     if sys.platform == "win32" and args.onefile:
         verify_wheel_libraries(ROOT / "dist" / (APP_NAME + ".exe"))
 

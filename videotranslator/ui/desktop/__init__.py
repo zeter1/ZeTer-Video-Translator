@@ -348,6 +348,8 @@ class Desktop(Window, Samples):
             self.play_audio(obj)
         elif command == "stop":
             self.stop_audio()
+        elif command == "exportDiagnostics":
+            self.app._export_diagnostics()
         elif command == "clearLog":
             a._clear_log()
             self.events.clear()

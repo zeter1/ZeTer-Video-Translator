@@ -56,10 +56,29 @@ def _scan(base, states):
     return data, archived, completed
 
 
-def _run(out, func, args, kwargs):
+def _run(out, func, args, kwargs, logger=None):
+    operation = getattr(func, "__name__", type(func).__name__)
+    tracked = operation in {"make_plan", "_export", "preview", "apply", "confirm", "rollback", "edit_translations", "revise"}
+    def event(name, **details):
+        if logger and tracked:
+            try:
+                logger.event(name, stage="external_ai", operation=operation, **details)
+            except Exception:
+                pass
+    event("external_ai_operation_started")
     try:
-        out.put((True, func(*args, **kwargs)))
+        result = func(*args, **kwargs)
+        event("external_ai_operation_finished")
+        out.put((True, result))
     except Exception as exc:
+        if logger and tracked:
+            try:
+                if isinstance(exc, InterruptedError):
+                    event("external_ai_operation_cancelled")
+                else:
+                    logger.write_exception("external_ai_operation_failed", exc, stage="external_ai", operation=operation)
+            except Exception:
+                pass
         out.put((False, str(exc) or type(exc).__name__))
 
 
@@ -246,7 +265,7 @@ class Panel:
             button.state(["disabled"])
         self.post()
         out = queue.Queue(1)
-        threading.Thread(target=_run, args=(out, fn, args, kw), daemon=True).start()
+        threading.Thread(target=_run, args=(out, fn, args, kw, getattr(self.app, "problem_logger", None)), daemon=True).start()
 
         def poll():
             self.timer = None
@@ -538,6 +557,9 @@ class Panel:
         self.work(preview, (jobs, files, self.stop.is_set), self.accept)
 
     def accept(self, pv):
+        self.app._problem("external_ai_import_validated", level="warning" if pv.errors or pv.conflicts else "info",
+            stage="external_ai", new_segments=sum(map(len, pv.changes.values())), repeated=pv.repeated,
+            partial=pv.partial, conflicts=len(pv.conflicts), invalid_count=len(pv.errors))
         summary = (f"Новых строк: {sum(map(len,pv.changes.values()))}. Повторов: {pv.repeated}. "
                    f"Частичных ответов: {pv.partial}. Конфликтов: {len(pv.conflicts)}. Ошибок: {len(pv.errors)}.")
         details = "\n".join((pv.errors+pv.details)[:6])
@@ -558,6 +580,7 @@ class Panel:
             if snapshots:
                 self.requested = [s.manifest.job_id for s in snapshots]
                 missing = sum(len(s.missing_ids) for s in snapshots)
+                self.app._problem("external_ai_import_applied", stage="external_ai", jobs=len(snapshots), missing_segments=missing)
                 messagebox.showinfo("Ответы сохранены",
                     f"Не хватает реплик — {missing}. Загрузите другие ответы или скачайте недостающие задания."
                     if missing else "Все реплики на месте. Проверьте текст на шаге 4 и подтвердите озвучку.",

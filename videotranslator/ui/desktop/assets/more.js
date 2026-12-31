@@ -5,7 +5,7 @@ function logRows(){
 }
 function journal(){
  const ids=[...new Set([...s.events.map(e=>e[3]),s.logTask].filter(id=>id&&id!=='all'))]
- return `<div class="stack"><div class="toolbar"><label class="search">${ic('Search')}<input type="search" data-k="term" placeholder="Поиск по событиям" aria-label="Поиск по событиям" value="${esc(s.term)}"></label>${pick('logTask',[['all','Все задачи'],...ids.map(id=>[id,job(id)?'Задача №'+job(id).num:'Архив · '+id.slice(-8)])],s.logTask,'Задачи в журнале')}${btn('clearLogs','Очистить','Trash2','','flat',!s.events.length)}</div>
+ return `<div class="stack"><div class="toolbar"><label class="search">${ic('Search')}<input type="search" data-k="term" placeholder="Поиск по событиям" aria-label="Поиск по событиям" value="${esc(s.term)}"></label>${pick('logTask',[['all','Все задачи'],...ids.map(id=>[id,job(id)?'Задача №'+job(id).num:'Архив · '+id.slice(-8)])],s.logTask,'Задачи в журнале')}${btn('exportDiagnostics','Диагностика ZIP','Download')}${btn('clearLogs','Очистить','Trash2','','flat',!s.events.length)}</div>
  ${chips('logLevel',[['all','Все'],['error','Ошибки'],['warn','Предупреждения'],['good','Успешные'],['info','Сообщения']],s.level)}
  <div class="panel" id="logRows">${logRows()}</div>
  <div class="muted small inline">${ic('Info',16)}На экране до 2 000 последних событий. Очистка оставляет файлы журналов на диске.</div></div>`
@@ -49,5 +49,6 @@ Object.assign(actions,{
  goDict:()=>{s.library='dict';go('voices')},
  logLevel:k=>{s.level=k;render()},allLogs:()=>{s.level='all';s.term='';s.logTask='all';render()},
  clearLogs:()=>confirmBox('Очистить журнал?','Сообщения исчезнут с экрана. Файлы журнала сохранятся.','doClear','','Очистить','danger'),
+ exportDiagnostics:()=>send('exportDiagnostics'),
  doClear:()=>{closeBox();send('clearLog')}
 })

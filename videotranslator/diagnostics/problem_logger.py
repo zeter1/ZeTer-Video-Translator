@@ -11,10 +11,13 @@ import os
 import platform
 import sys
 import threading
+import time
 import traceback
 from videotranslator.config import APP_DIAGNOSTIC_VERSION, PROBLEM_LOG_MAX_FILES, PROBLEM_LOG_RETENTION_DAYS, PROBLEM_LOG_SCHEMA_VERSION, PROBLEM_REPEAT_SAMPLE_EVENTS, PROBLEM_SESSION_STALE_SEC
 from videotranslator.core.diagnostics import classify_exception, compact_exception, diagnostic_json_value, exception_chain, redact_diagnostic_text, safe_log_filename, should_store_problem_occurrence
 from videotranslator.core.io import atomic_write_json
+from videotranslator.core.paths import get_bundled_resource_dir
+from videotranslator.diagnostics.evidence import build_identity, system_snapshot, caller_location, exception_locations
 from videotranslator.core.paths import get_problem_logs_dir as _legacy_get_problem_logs_dir, get_program_dir, diagnostic_day
 from videotranslator.diagnostics.files import archive_legacy_problem_logs, cleanup_old_problem_logs, find_previous_problem_summary, installed_package_versions, write_problem_logs_guide
 from videotranslator.diagnostics.problem_analysis import ProblemAnalysisMixin
@@ -121,6 +124,7 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
         previous_session = self._recover_previous_summary(
             previous_summary, previous_summary_path, moved_paths
         )
+        self.build_info = build_identity(get_program_dir(), get_bundled_resource_dir(), APP_DIAGNOSTIC_VERSION)
         self._last_summary_write = 0.0
         self._last_report_write = 0.0
         self._occurrence_counts = {}
@@ -129,6 +133,7 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
         self._summary = {
             "schema_version": PROBLEM_LOG_SCHEMA_VERSION,
             "artifact_type": "video_translator_problem_summary",
+            "build_info": self.build_info,
             "updated_at": "",
             "session_id": self.session_id,
             "session_dir": self.session_dir.name,
@@ -218,6 +223,7 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
             self._write_manifest_locked()
         except Exception as exc:
             self._record_artifact_error_locked("manifest.json", exc)
+        self._write_evidence_snapshots()
         cleanup_old_problem_logs(self.root_dir)
         self.event(
             "app_session_started",
@@ -262,6 +268,16 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
             )
 
 
+    def _write_evidence_snapshots(self):
+        for name, supplier in (
+            ("build_info.json", lambda: self.build_info),
+            ("system.json", lambda: system_snapshot(self.session_dir)),
+        ):
+            try:
+                atomic_write_json(self.session_dir / name, supplier())
+            except Exception as exc:
+                self._record_artifact_error_locked(name, exc)
+
     def _rollover_diagnostic_day_locked(self) -> bool:
         day = diagnostic_day()
         if day == self._day:
@@ -293,6 +309,7 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
         self.report_path = directory / "report.md"
         self.manifest_path = directory / "manifest.json"
         self._last_summary_write = self._last_report_write = 0.0
+        self._write_evidence_snapshots()
         return True
 
     def event(self, event: str, level: str = "info", message: str = "", **details):
@@ -304,6 +321,8 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
             safe_details = diagnostic_json_value(details)
             level = str(level)
             event = str(event)
+            if level in {"warning", "error"}:
+                safe_details.setdefault("source_location", caller_location())
             family = self._problem_family(event, safe_details)
             safe_message = redact_diagnostic_text(message, max_len=6000)
             signature = self._event_signature(event, level, family, safe_message, safe_details)
@@ -315,6 +334,8 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
                 "schema_version": PROBLEM_LOG_SCHEMA_VERSION,
                 "timestamp": datetime.now().astimezone().isoformat(timespec="milliseconds"),
                 "sequence": self.sequence,
+                "session_id": self.session_id,
+                "monotonic_ns": time.monotonic_ns(),
                 "level": level,
                 "event": event,
                 "message": safe_message,
@@ -404,6 +425,7 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
                 "message": compact_exception(exc, max_len=2000),
                 "chain": exception_chain(exc),
                 "traceback": redact_diagnostic_text(trace),
+                "source_frames": exception_locations(exc),
             },
             **details,
         )

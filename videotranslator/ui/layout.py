@@ -319,6 +319,7 @@ class UILayoutMixin:
         ttk.Label(log_header, text="Журнал выполнения", font=("Arial", 12, "bold")).pack(side="left")
         self.btn_clear_log = ttk.Button(log_header, text="Очистить журнал", command=self._clear_log)
         self.btn_clear_log.pack(side="right")
+        ttk.Button(log_header, text="Сохранить диагностику ZIP", command=self._export_diagnostics).pack(side="right", padx=6)
         ttk.Label(
             self.log_tab,
             text="Текущие сообщения программы. Подробные диагностические файлы продолжают сохраняться на диск.",

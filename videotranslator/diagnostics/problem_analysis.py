@@ -22,6 +22,8 @@ class ProblemAnalysisMixin:
         if isinstance(command, dict):
             command = command.get("items") or []
         command_text = " ".join(str(item) for item in command) if isinstance(command, list) else str(command or "")
+        if event_lower.startswith("external_ai_"):
+            return "external_ai_exchange"
         if event_lower.startswith("whisper_"):
             return str(details.get("failure_kind") or "whisper_model")
         if any(word in event_lower for word in ("network", "timeout", "connection", "http")):
@@ -98,6 +100,7 @@ class ProblemAnalysisMixin:
                 if isinstance(item, dict)
             ],
             "traceback_available_in_problems_jsonl": bool(exception.get("traceback")),
+            "source_frames": exception.get("source_frames") or [],
         }
 
 
@@ -113,8 +116,9 @@ class ProblemAnalysisMixin:
                 "http_status", "errno", "exception_type", "root_exception_type", "retry_delay_sec",
                 "will_retry", "worker_still_running", "socket_timeout_sec", "error", "expected_sha256",
                 "observed_sha256", "progress_verified", "action",
-                "source_length", "source_sha256", "source_preview",
-                "invalid_count", "rejected_checkpoint_entries",
+                "source_length", "source_sha256", "source_preview", "source_location",
+                "task_id", "job_id", "batch_id", "operation_id",
+                "invalid_count", "rejected_checkpoint_entries", "new_segments", "repeated", "partial", "conflicts", "missing_segments", "jobs",
                 "elapsed_sec", "timeout_sec", "ffmpeg_completed_ok",
                 "expected_video_duration_sec", "expected_audio_duration_sec",
                 "source_video_fps", "pause_count", "raw_pause_total_sec",
@@ -156,6 +160,12 @@ class ProblemAnalysisMixin:
     @staticmethod
     def _remediation_playbooks() -> dict:
         return {
+            "external_ai_exchange": {
+                "likely_cause": "Проверить операцию обмена, исключение и счётчики отклонённых/конфликтных сегментов; неполный импорт сам по себе не сбой.",
+                "code_search": ["ui/qwen.py", "translation/exchange.py", "translation/external_contract.py", "translation/external_store.py"],
+                "recommended_fix": "Воспроизвести на синтетическом ZIP/JSON с тем же типом ошибки, не ослаблять проверку ID и generation.",
+                "verification": "Проверить валидный, частичный, дублирующий и повреждённый архив; ранее сохранённые реплики должны сохраниться.",
+            },
             "whisper_model": {
                 "likely_cause": "Сопоставить этап (кэш / сеть / инициализация), failure_kind, байты, HTTP/errno и цепочку исключений; heartbeat не доказывает прогресс.",
                 "code_search": ["speech/whisper.py", "_ensure_model_checkpoint", "get_whisper_model", "pipeline/process.py"],
@@ -284,7 +294,9 @@ class ProblemAnalysisMixin:
             "cause_status": "likely_not_proven",
             "do_not_assume": "Предположение становится подтверждённой причиной только после проверки evidence и соседних событий.",
         }
-        if event.startswith("whisper_model_") or family.startswith("whisper_model"):
+        if event.startswith("external_ai_"):
+            card["playbook"] = "external_ai_exchange"
+        elif event.startswith("whisper_model_") or family.startswith("whisper_model"):
             card["playbook"] = "whisper_model"
             card["cause_status"] = "confirmed_model_preparation_event"
         elif event == "whisper_no_speech_detected":

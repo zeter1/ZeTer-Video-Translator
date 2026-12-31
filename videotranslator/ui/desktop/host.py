@@ -212,6 +212,8 @@ class Window:
         elif command == "uiError":
             self.failure = "Interface script"
         elif self.active:
+            if command in {"exportDiagnostics", "clearLog", "qwen", "exchange", "launch", "task", "model", "resume", "pick", "pickFolder", "remove", "clear", "folder", "speechModels", "review", "mixReview"}:
+                self.app._problem("desktop_user_action", action=command)
             self.on_command(command, obj)
 
     def _tick(self):
@@ -234,6 +236,11 @@ class Window:
                     self._dispatch(self.inbox.get_nowait())
                 except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
                     LOG.warning("Rejected desktop action (%s)", type(exc).__name__)
+                    if getattr(self.app, "problem_logger", None):
+                        try:
+                            self.app.problem_logger.write_exception("desktop_action_failed", exc, stage="interface")
+                        except Exception:
+                            pass
                     self.post("error", "Операция не выполнена. Проверьте данные и повторите.")
                     self.sync()
             if self.active and not self.closed:
@@ -242,6 +249,11 @@ class Window:
                 self.after_id = self.root.after(32, self._tick)
         except Exception as exc:
             LOG.exception("Desktop view failure: %s", type(exc).__name__)
+            if getattr(self.app, "problem_logger", None):
+                try:
+                    self.app.problem_logger.write_exception("desktop_view_failed", exc, stage="interface")
+                except Exception:
+                    pass
             self.fallback(type(exc).__name__)
 
     def fallback(self, reason):
