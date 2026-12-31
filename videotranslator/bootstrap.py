@@ -13,6 +13,7 @@ def main():
     startup_logger = None
     startup_problem_logger = None
     app = None
+    root = None
     instance_lock = ApplicationInstanceLock()
     try:
         instance_lock.acquire()
@@ -74,6 +75,11 @@ def main():
         try:
             if startup_problem_logger:
                 startup_problem_logger.close()
+        except Exception:
+            pass
+        try:
+            if root is not None and root.winfo_exists():
+                root.destroy()
         except Exception:
             pass
         instance_lock.release()

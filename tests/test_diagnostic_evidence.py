@@ -50,6 +50,33 @@ class EvidenceTests(unittest.TestCase):
                              ["ui_unresponsive", "resource_sample", "ui_responsive_again"])
             self.assertIn("stacks", rows[0])
 
+    def test_observer_uses_detached_snapshot_and_preserves_capture_time(self):
+        from types import SimpleNamespace
+        from threading import Thread
+        from videotranslator.diagnostics.evidence import queue_evidence
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            logger = SimpleNamespace(root_dir=directory, session_id="20261231_100000_000001_123")
+            observer = DiagnosticObserver(logger)
+            snapshot = queue_evidence({"tasks": [{"id": "job1", "status": "running"}]})
+            observer.offer_queue_snapshot(snapshot)
+            snapshot["tasks"][0]["status"] = "mutated_after_publish"
+            observer.offer_queue_snapshot({"status": "queue_lock_busy"})
+            rows = []
+            with patch.object(observer, "_write", side_effect=rows.append), patch(
+                "videotranslator.diagnostics.evidence.resource_snapshot", return_value={}
+            ), patch("videotranslator.diagnostics.evidence.gpu_snapshot", return_value={}):
+                thread = Thread(target=observer.sample)
+                thread.start()
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+            files = list(directory.glob("*/session_*/tasks_state.json"))
+            self.assertEqual(len(files), 1)
+            saved = json.loads(files[0].read_text(encoding="utf-8"))
+            self.assertEqual(saved["tasks"][0]["status"], "running")
+            self.assertEqual(rows[0]["queue_snapshot_status"], "queue_lock_busy")
+            self.assertEqual(rows[0]["queue_snapshot_timestamp"], saved["timestamp"])
+
     def test_export_multiday_allowlist_privacy_and_partial_line(self):
         with TemporaryDirectory() as root:
             directory = Path(root)

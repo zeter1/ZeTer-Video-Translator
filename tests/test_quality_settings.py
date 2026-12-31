@@ -1,5 +1,7 @@
 """R4 headless settings, desktop bindings and Tk variable trace; no App or network."""
+import gc
 import json
+import threading
 import tempfile
 import tkinter as tk
 import unittest
@@ -61,10 +63,21 @@ class QualitySettingsHarness(UISettingsMixin, UIControlsMixin):
             _bind_translation_quality_controls(self, self.profile_button, self.consent_button)
 
     def close(self):
-        # Break Tcl callback reference cycle on the creating thread.
+        # Explicitly release all Tcl variables and the interpreter on its
+        # creating thread. Removing the trace alone leaves the interpreter
+        # reachable through variables until arbitrary cyclic GC runs.
         if hasattr(self, "tcl"):
-            for mode, name in self.var_translation_quality.trace_info():
-                self.var_translation_quality.trace_remove(mode, name)
+            if threading.current_thread() is not threading.main_thread():
+                raise RuntimeError("Tcl test teardown must run on its owner thread")
+            for attr in ("var_translation_quality", "var_translation_profile",
+                         "var_translation_context_online_consent"):
+                variable = getattr(self, attr)
+                for mode, name in variable.trace_info():
+                    variable.trace_remove(mode, name)
+                delattr(self, attr)
+                del variable
+            del self.tcl
+            gc.collect()
 
 
 class QualitySettingsTests(unittest.TestCase):
@@ -77,6 +90,18 @@ class QualitySettingsTests(unittest.TestCase):
         app = QualitySettingsHarness(self.path, **kwargs)
         self.addCleanup(app.close)
         return app
+
+    def test_explicit_tcl_teardown_before_worker_gc(self):
+        app = self.harness()
+        app.close()
+        self.assertFalse(hasattr(app, "tcl"))
+        for attr in ("var_translation_quality", "var_translation_profile",
+                     "var_translation_context_online_consent"):
+            self.assertFalse(hasattr(app, attr))
+        worker = threading.Thread(target=gc.collect)
+        worker.start()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
 
     def test_desktop_settings_and_task_snapshot_roundtrip(self):
         app = self.harness()

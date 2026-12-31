@@ -23,3 +23,6 @@ A read-only PID existence check inspects the previous observer marker. An absent
 
 ## Retention v3 (2026.12.31.43)
 Structured diagnostic sessions: 300 unique IDs, 120 days. Daily fragments of the same session are grouped; cleanup only applies to owned session folders. Ordinary text-log retention remains unchanged.
+
+## Thread ownership (2026.12.31.44)
+The GUI thread publishes bounded JSON queue snapshots at observer intervals with a nonblocking queue lock. The observer retains only the JSON and its original timestamp, not a bound App callback or Tcl variables; a busy queue does not overwrite the last captured data. A frozen GUI can leave an older snapshot, which is explicitly timestamped. Observer shutdown is requested on GUI close. CI full regression uses verbose names and faulthandler; no gate is skipped.

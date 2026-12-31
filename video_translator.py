@@ -184,8 +184,8 @@ def _run_packaged_self_test() -> int:
                 if expected_sha and identity["git_sha"] != expected_sha:
                     raise RuntimeError("Packaged build identity differs from CI checkout")
             logger = SimpleNamespace(root_dir=root, session_id="20261231_100000_000001_123")
-            observer = DiagnosticObserver(logger, clock=lambda: 0,
-                                          queue_snapshot=lambda: queue_evidence({"tasks": []}))
+            observer = DiagnosticObserver(logger, clock=lambda: 0)
+            observer.offer_queue_snapshot(queue_evidence({"tasks": []}))
             observer.sample()
             archive = root / "probe.zip"
             evidence = export_diagnostics(root, logger.session_id, archive)

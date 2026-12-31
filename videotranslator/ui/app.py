@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import threading
+import time
 import queue
 import os
 import sys
@@ -67,6 +68,7 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
         self.problem_logger = None
         self.problem_logger_error = ""
         self._diagnostic_observer = None
+        self._diagnostic_next_queue_snapshot = 0.0
         self._diagnostic_export_running = False
         self._resume_batch_state = None
         self._active_translator = None
@@ -84,6 +86,7 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
         self.load_settings()
         self._show_translation_mode()
         self._load_task_queue()
+        self._publish_diagnostic_queue_snapshot(force=True)
         self._suspend_save = False
         self._apply_keep_state(save=False)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -109,17 +112,31 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
         finally:
             lock.release()
 
-    def _start_diagnostic_observer(self):
+    def _publish_diagnostic_queue_snapshot(self, *, force=False):
+        observer = getattr(self, "_diagnostic_observer", None)
+        if observer is None:
+            return
+        now = time.monotonic()
+        if not force and now < getattr(self, "_diagnostic_next_queue_snapshot", 0.0):
+            return
+        self._diagnostic_next_queue_snapshot = now + observer.interval
         try:
-            observer = DiagnosticObserver(self.problem_logger, queue_snapshot=self._diagnostic_queue_snapshot)
-            self._diagnostic_observer = observer
-            observer.start()
-            self.root.bind("<Destroy>", lambda event: observer.stop() if event.widget is self.root else None, add="+")
-            previous = self.root.report_callback_exception
+            observer.offer_queue_snapshot(self._diagnostic_queue_snapshot())
+        except Exception:
+            # Telemetry cannot interfere with the UI or queue.
+            observer.offer_queue_snapshot({"status": "snapshot_failed"})
+
+    def _start_diagnostic_observer(self):
+        observer = None
+        try:
+            logger = self.problem_logger
+            root = self.root
+            observer = DiagnosticObserver(logger)
+            previous = root.report_callback_exception
 
             def report_callback(exc_type, exc, tb):
                 try:
-                    self.problem_logger.write_exception("ui_callback_failed", exc, stage="interface")
+                    logger.write_exception("ui_callback_failed", exc, stage="interface")
                 except Exception:
                     pass
                 try:
@@ -127,8 +144,22 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
                 except Exception:
                     pass
 
-            self.root.report_callback_exception = report_callback
+            def on_destroy(event):
+                if event.widget is root:
+                    observer.stop()
+                    if root.report_callback_exception is report_callback:
+                        root.report_callback_exception = previous
+
+            # Register cleanup before starting the daemon. The daemon itself
+            # never owns any of these Tk callbacks, root or App references.
+            root.bind("<Destroy>", on_destroy, add="+")
+            root.report_callback_exception = report_callback
+            self._diagnostic_observer = observer
+            observer.start()
         except Exception as exc:
+            if observer is not None:
+                observer.stop()
+            self._diagnostic_observer = None
             self._problem("diagnostic_observer_start_failed", level="warning", message=compact_exception(exc))
 
     def _export_diagnostics(self):
@@ -179,6 +210,7 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
         if observer:
             observer.closing = self._closing
             observer.pulse()
+            self._publish_diagnostic_queue_snapshot()
         self._ui_pump = None
         if self._closing:
             return

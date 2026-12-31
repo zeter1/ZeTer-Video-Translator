@@ -292,7 +292,7 @@ def thread_stacks():
 class DiagnosticObserver:
     """Independent daemon: no Tk calls or ProblemLogger locks from observer thread."""
 
-    def __init__(self, logger, *, interval=15, hang_seconds=30, clock=time.monotonic, queue_snapshot=None):
+    def __init__(self, logger, *, interval=15, hang_seconds=30, clock=time.monotonic):
         self.root_dir = Path(logger.root_dir)
         self.session = "session_" + logger.session_id
         self.interval = max(1, interval)
@@ -304,7 +304,10 @@ class DiagnosticObserver:
         self.closing = False
         self.stop_event = threading.Event()
         self.thread = None
-        self.queue_snapshot = queue_snapshot
+        # Only immutable JSON crosses the UI/observer boundary. In particular,
+        # never retain a bound App method or a Tk-owned object in this daemon.
+        self._queue_snapshot_json = None
+        self._queue_snapshot_status = "not_captured"
         self.inventory = None
         self.fatal_file = None
         self.fatal_day = None
@@ -358,6 +361,15 @@ class DiagnosticObserver:
     def pulse(self):
         self.last_ui_tick = self.clock()
 
+    def offer_queue_snapshot(self, snapshot):
+        """Receive a plain-data snapshot from the GUI thread; no disk I/O here."""
+        status = snapshot.get("status", "unknown")
+        if status == "captured":
+            value = dict(snapshot)
+            value["timestamp"] = datetime.now().astimezone().isoformat()
+            self._queue_snapshot_json = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        self._queue_snapshot_status = status
+
     def start(self):
         if self.thread is None:
             self._lifecycle("observer_running")
@@ -394,14 +406,13 @@ class DiagnosticObserver:
         elif age < self.hang_seconds and self.hang_reported:
             event = "ui_responsive_again"
             self.hang_reported = False
-        if self.queue_snapshot:
+        extra["queue_snapshot_status"] = self._queue_snapshot_status
+        snapshot_json = self._queue_snapshot_json
+        if snapshot_json is not None:
             try:
-                snapshot = self.queue_snapshot()
-                if snapshot and snapshot.get("status") == "captured":
-                    snapshot["timestamp"] = datetime.now().astimezone().isoformat()
-                    atomic_write_json(self._directory() / "tasks_state.json", snapshot)
-                elif snapshot:
-                    extra["queue_snapshot_status"] = snapshot.get("status")
+                snapshot = json.loads(snapshot_json)
+                extra["queue_snapshot_timestamp"] = snapshot.get("timestamp")
+                atomic_write_json(self._directory() / "tasks_state.json", snapshot)
             except Exception as exc:
                 extra["queue_snapshot_status"] = type(exc).__name__
         if self.inventory is not None:

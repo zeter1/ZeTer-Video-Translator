@@ -183,7 +183,7 @@ def check_tests():
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT)
     result = subprocess.run(
-        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+        [sys.executable, "-X", "faulthandler", "-m", "unittest", "discover", "-v", "-s", "tests", "-p", "test_*.py"],
         cwd=ROOT,
         env=env,
         capture_output=True,

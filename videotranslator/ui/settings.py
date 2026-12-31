@@ -218,6 +218,11 @@ class UISettingsMixin:
 
     def _finalize_close(self):
         """Close owned resources only after the worker had a chance to observe cancel."""
+        observer = getattr(self, "_diagnostic_observer", None)
+        if observer is not None:
+            self._publish_diagnostic_queue_snapshot(force=True)
+            observer.closing = True
+            observer.stop()
         self._cancel_scheduled_settings_save()
         callback_id = getattr(self, "_task_dispatch_after_id", None)
         self._task_dispatch_after_id = None
