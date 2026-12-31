@@ -165,7 +165,41 @@ def _run_packaged_self_test() -> int:
         pause_sync_evidence = {"error": f"{type(exc).__name__}: {exc}",
                                "traceback": traceback.format_exc()}
 
-    report = {"model_download": model_download, "whisper_audio": whisper_audio,
+    diagnostic_probe = False
+    try:
+        import tempfile
+        import zipfile
+        from types import SimpleNamespace
+        from videotranslator.config import APP_DIAGNOSTIC_VERSION
+        from videotranslator.diagnostics.evidence import (
+            DiagnosticObserver, build_identity, export_diagnostics, queue_evidence,
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            identity = build_identity(runtime_dir, runtime_dir, APP_DIAGNOSTIC_VERSION)
+            if getattr(sys, "frozen", False):
+                if identity.get("source") != "embedded_build_manifest" or not identity.get("git_sha"):
+                    raise RuntimeError("Missing embedded build identity")
+                expected_sha = os.environ.get("GITHUB_SHA")
+                if expected_sha and identity["git_sha"] != expected_sha:
+                    raise RuntimeError("Packaged build identity differs from CI checkout")
+            logger = SimpleNamespace(root_dir=root, session_id="20261231_100000_000001_123")
+            observer = DiagnosticObserver(logger, clock=lambda: 0,
+                                          queue_snapshot=lambda: queue_evidence({"tasks": []}))
+            observer.sample()
+            archive = root / "probe.zip"
+            evidence = export_diagnostics(root, logger.session_id, archive)
+            with zipfile.ZipFile(archive) as file:
+                if not any(name.endswith("/observer.jsonl") for name in file.namelist()) or not any(
+                        name.endswith("/tasks_state.json") for name in file.namelist()):
+                    raise RuntimeError("Missing diagnostic probe files")
+                if file.testzip() is not None:
+                    raise RuntimeError("Corrupt diagnostic ZIP")
+            diagnostic_probe = True
+    except Exception as exc:
+        diagnostic_probe = f"{type(exc).__name__}: {exc}"
+
+    report = {"diagnostic_probe": diagnostic_probe, "model_download": model_download, "whisper_audio": whisper_audio,
               "pause_sync": pause_sync, "pause_sync_evidence": pause_sync_evidence,
               "frozen": bool(getattr(sys, "frozen", False)),
               "modules": modules, "tools": media_tools}
@@ -173,7 +207,7 @@ def _run_packaged_self_test() -> int:
     if os.environ.get("ZETER_SELF_TEST_REPORT"):
         Path(os.environ["ZETER_SELF_TEST_REPORT"]).write_text(output, encoding="utf-8")
     print(output)
-    return 0 if (model_download is True and whisper_audio is True and pause_sync is True
+    return 0 if (diagnostic_probe is True and model_download is True and whisper_audio is True and pause_sync is True
                  and all(value is True for value in modules.values())
                  and all(item["exists"] and item["returncode"] == 0
                          for item in media_tools.values())) else 1

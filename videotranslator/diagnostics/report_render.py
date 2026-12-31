@@ -31,6 +31,9 @@ class ProblemReportRenderMixin:
                 "build_info.json": "Версия и известная Git-ревизия сборки.",
                 "system.json": "Снимок ОС, процессора, памяти и диска.",
                 "observer.jsonl": "Независимые снимки ресурсов и отклика GUI; при отсутствии наблюдателя файл не создаётся.",
+                "fatal_python.log": "Нативные фатальные исключения, если CPython успел записать стек.",
+                "lifecycle.json": "Последнее состояние наблюдателя; не доказывает конкретную причину завершения.",
+                "tasks_state.json": "Последний ограниченный снимок очереди, если доступна её блокировка.",
             },
             "repeat_compaction": {
                 "exact_totals_in": "summary.json -> recent_problems[].occurrences_total",

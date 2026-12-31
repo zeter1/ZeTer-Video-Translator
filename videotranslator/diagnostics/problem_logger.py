@@ -17,7 +17,7 @@ from videotranslator.config import APP_DIAGNOSTIC_VERSION, PROBLEM_LOG_MAX_FILES
 from videotranslator.core.diagnostics import classify_exception, compact_exception, diagnostic_json_value, exception_chain, redact_diagnostic_text, safe_log_filename, should_store_problem_occurrence
 from videotranslator.core.io import atomic_write_json
 from videotranslator.core.paths import get_bundled_resource_dir
-from videotranslator.diagnostics.evidence import build_identity, system_snapshot, caller_location, exception_locations
+from videotranslator.diagnostics.evidence import build_identity, system_snapshot, caller_location, exception_locations, interruption_evidence
 from videotranslator.core.paths import get_problem_logs_dir as _legacy_get_problem_logs_dir, get_program_dir, diagnostic_day
 from videotranslator.diagnostics.files import archive_legacy_problem_logs, cleanup_old_problem_logs, find_previous_problem_summary, installed_package_versions, write_problem_logs_guide
 from videotranslator.diagnostics.problem_analysis import ProblemAnalysisMixin
@@ -66,12 +66,15 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
             age_sec = max(0, int((datetime.now().astimezone() - datetime.fromisoformat(updated_at)).total_seconds()))
         except (TypeError, ValueError):
             pass
+        evidence = interruption_evidence(summary_path.parent if summary_path else None, previous.get("session_id"))
         stale = age_sec is None or age_sec >= PROBLEM_SESSION_STALE_SEC
+        interrupted = evidence.get("process_presence") == "absent" or (stale and evidence.get("process_presence") != "present")
         session_id = safe_log_filename(str(previous.get("session_id") or "unknown"), max_len=96)
         recovered = {
             "session_id": previous.get("session_id") or "",
             "original_status": previous_status,
-            "status": "interrupted" if stale else "possibly_active",
+            "status": "interrupted" if interrupted else "possibly_active",
+            "interruption_evidence": evidence,
             "updated_at": updated_at,
             "detected_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "age_sec": age_sec,
@@ -80,7 +83,7 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
             "problem_log": previous.get("problem_log") or previous.get("events_log") or "",
             "summary": str(summary_path) if summary_path else "",
         }
-        if stale and summary_path and summary_path.exists():
+        if interrupted and summary_path and summary_path.exists():
             archived = dict(previous)
             archived["status"] = recovered["status"]
             archived["session_status"] = recovered["status"]
@@ -179,6 +182,7 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
             "problem_counts_by_event": {},
             "problem_counts_by_category": {},
             "recent_problems": [],
+            "reproduction_steps": [],
             "problem_log": "events.jsonl",
             "events_log": "events.jsonl",
             "problems_log": "problems.jsonl",
@@ -260,7 +264,7 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
                 "previous_session_interrupted" if stale else "previous_session_was_running",
                 level="warning",
                 message=(
-                    "Предыдущая сессия давно не обновлялась и помечена как прерванная."
+                    "Предыдущая сессия не записала штатное завершение и помечена как прерванная."
                     if stale else
                     "Обнаружена другая недавно активная сессия; её сводка сохранена отдельно."
                 ),
@@ -364,6 +368,8 @@ class ProblemLogger(ProblemAnalysisMixin, ProblemReportingMixin):
                     try:
                         self.problem_file.write(line)
                         self.problem_file.flush()
+                        if level == "error":
+                            os.fsync(self.problem_file.fileno())
                         self._stored_event_counts["problems"] += 1
                         quality["problem_events_stored"] = self._stored_event_counts["problems"]
                         self._sync_stored_sample_locked(record)

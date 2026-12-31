@@ -87,6 +87,70 @@ class EvidenceTests(unittest.TestCase):
                 }), encoding="utf-8")
             self.assertEqual(previous_diagnostic_session(directory, current), previous)
 
+    def test_queue_snapshot_preserves_counts_without_content(self):
+        from videotranslator.diagnostics.evidence import queue_evidence
+        state = {"tasks": [{"id": "job1", "status": "running", "runtime": {"progress": 37},
+                           "batch_state": {"files": [{"status": "succeeded", "source_text": "SECRET", "output_path": "private.mp4"},
+                                                     {"status": "pending"}]}}]}
+        result = queue_evidence(state, "job1", True)
+        self.assertEqual(result["task_states"], {"running": 1})
+        self.assertEqual(result["tasks"][0]["file_states"], {"succeeded": 1, "pending": 1})
+        self.assertEqual(result["tasks"][0]["progress"], 37)
+        self.assertNotIn("SECRET", json.dumps(result))
+        self.assertNotIn("private.mp4", json.dumps(result))
+
+    def test_export_detects_missing_artifacts_and_native_stack(self):
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            session = "20261231_100000_000001_123"
+            folder = directory / "2026-12-31" / ("session_" + session)
+            folder.mkdir(parents=True)
+            (folder / "fatal_python.log").write_text("Fatal Python error: Aborted", encoding="utf-8")
+            target = directory / "test.zip"
+            manifest = export_diagnostics(directory, session, target)
+            self.assertIn("summary.json", manifest["diagnostic_coverage"]["required_missing"])
+            with zipfile.ZipFile(target) as archive:
+                self.assertIn(b"Aborted", archive.read("2026-12-31/fatal_python.log"))
+
+    def test_fatal_python_handler_records_child_abort(self):
+        import subprocess
+        import sys
+        with TemporaryDirectory() as root:
+            log = Path(root) / "fatal.log"
+            code = ("import faulthandler,os,sys; f=open(sys.argv[1],'wb'); "
+                    "faulthandler.enable(file=f,all_threads=True); os.abort()")
+            proc = subprocess.run([sys.executable, "-c", code, str(log)], cwd=root,
+                                  capture_output=True, timeout=20)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b"Fatal Python error", log.read_bytes())
+
+    def test_hard_termination_leaves_interruption_evidence(self):
+        import subprocess
+        import sys
+        from videotranslator.diagnostics.evidence import interruption_evidence
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            session = "20261231_100000_000001_123"
+            marker = directory / "lifecycle.json"
+            code = ("import json,os,sys,time; "
+                    "open(sys.argv[1],'w').write(json.dumps({'session_id':sys.argv[2],"
+                    "'pid':os.getpid(),'state':'observer_running'})); "
+                    "print('ready',flush=True);time.sleep(60)")
+            proc = subprocess.Popen([sys.executable, "-c", code, str(marker), session],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=root)
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), b"ready")
+                proc.kill()
+                proc.communicate(timeout=10)
+                evidence = interruption_evidence(directory, session)
+                self.assertEqual(evidence["process_presence"], "absent")
+                self.assertEqual(evidence["observer_state"], "observer_running")
+                self.assertFalse(evidence["fatal_stack_present"])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.communicate(timeout=10)
+
     def test_share_redacts_nested_fields(self):
         self.assertEqual(share_value({"a": [{"cookie": "private", "source_text": "private"}]}),
                          {"a": [{"cookie": "<omitted>", "source_text": "<omitted>"}]})

@@ -10,7 +10,7 @@ import sys
 import tkinter as tk
 from videotranslator.core.diagnostics import classify_exception, compact_exception, redact_diagnostic_text
 from videotranslator.diagnostics.problem_logger import ProblemLogger
-from videotranslator.diagnostics.evidence import DiagnosticObserver, export_diagnostics, previous_diagnostic_session
+from videotranslator.diagnostics.evidence import DiagnosticObserver, export_diagnostics, previous_diagnostic_session, queue_evidence
 from videotranslator.ui.app_updates import check_for_updates
 from videotranslator.ui.layout import UILayoutMixin
 from videotranslator.ui.network import UINetworkMixin
@@ -78,6 +78,8 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
         except Exception as exc:
             self.problem_logger_error = f"{type(exc).__name__}: {compact_exception(exc)}"
 
+        if self.problem_logger:
+            self._start_diagnostic_observer()
         self._build_ui()
         self.load_settings()
         self._show_translation_mode()
@@ -96,13 +98,20 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
         self._safe_after(900, self.schedule_model_maintenance)
         self._safe_after(1200, check_for_updates, self)
         self._safe_after(1800, self._dispatch_next_task)
-        if self.problem_logger:
-            self._start_diagnostic_observer()
 
+
+    def _diagnostic_queue_snapshot(self):
+        lock = self._task_queue_lock
+        if not lock.acquire(blocking=False):
+            return {"status": "queue_lock_busy"}
+        try:
+            return queue_evidence(self._task_queue_state, self._active_task_id, self._task_queue_dirty)
+        finally:
+            lock.release()
 
     def _start_diagnostic_observer(self):
         try:
-            observer = DiagnosticObserver(self.problem_logger)
+            observer = DiagnosticObserver(self.problem_logger, queue_snapshot=self._diagnostic_queue_snapshot)
             self._diagnostic_observer = observer
             observer.start()
             self.root.bind("<Destroy>", lambda event: observer.stop() if event.widget is self.root else None, add="+")

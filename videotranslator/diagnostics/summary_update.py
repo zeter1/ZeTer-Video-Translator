@@ -26,7 +26,14 @@ class ProblemSummaryMixin:
         event_counts[event] = int(event_counts.get(event, 0)) + 1
         quality = self._summary["diagnostics_quality"]
         quality["events_total"] = int(quality.get("events_total") or 0) + 1
-        if details.get("stage"):
+        if event.startswith("desktop_") or event.startswith("external_ai_") or event.startswith("batch_") or event.startswith("file_pipeline_") or event in {"stage_started", "stage_finished", "app_close_requested"} or level == "error":
+            steps = self._summary.setdefault("reproduction_steps", [])
+            steps.append({"sequence": record.get("sequence"), "timestamp": timestamp, "event": event,
+                          "level": level, "stage": details.get("stage"), "action": details.get("action"),
+                          "operation": details.get("operation"), "task_id": details.get("task_id"),
+                          "file_index": details.get("file_index")})
+            del steps[:-60]
+        if details.get("stage") and not event.startswith(("external_ai_", "desktop_", "ui_")):
             self._summary["current_stage"] = details.get("stage")
             self._summary["current_file"]["stage"] = details.get("stage")
         if details.get("input_path"):
@@ -314,7 +321,9 @@ class ProblemSummaryMixin:
                 quality["unique_problem_signatures_total"] = len(self._problem_signatures_seen)
             occurrence = int(diagnostic.get("occurrence") or 1)
             stage = details.get("stage") or self._summary.get("current_stage") or ""
-            input_path = details.get("input_path") or self._summary.get("current_input_path") or ""
+            input_path = details.get("input_path") or ("" if event.startswith(("external_ai_", "desktop_", "ui_")) else self._summary.get("current_input_path") or "")
+            if details.get("source_location") or (isinstance(exception, dict) and exception.get("source_frames")):
+                quality["problems_with_code_location"] = int(quality.get("problems_with_code_location") or 0) + 1
             if stage:
                 quality["problems_with_stage"] = int(quality.get("problems_with_stage") or 0) + 1
             if input_path:
@@ -342,6 +351,8 @@ class ProblemSummaryMixin:
             if segment_index is None:
                 segment_index = details.get("tts_segment_index")
             context = self._compact_problem_context(details)
+            if details.get("input_path"):
+                context["explicit_input_path"] = details["input_path"]
             compact_exception = self._compact_exception_evidence(exception)
             if existing:
                 existing.update({

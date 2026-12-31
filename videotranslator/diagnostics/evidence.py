@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import datetime
+from collections import Counter
+import faulthandler
 import hashlib
 import json
 import os
@@ -23,7 +25,7 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 SESSION = re.compile(r"^session_[0-9]{8}_[0-9]{6}_[0-9]{6}_[0-9]+$")
 DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 FILES = ("manifest.json", "summary.json", "system.json", "build_info.json",
-         "problems.jsonl", "observer.jsonl", "events.jsonl")
+         "problems.jsonl", "lifecycle.json", "tasks_state.json", "fatal_python.log", "observer.jsonl", "events.jsonl")
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_EXPORT_BYTES = 64 * 1024 * 1024
 MAX_LINE_BYTES = 512 * 1024
@@ -201,6 +203,68 @@ def gpu_snapshot():
         return {"status": "probe_failed_or_timed_out"}
 
 
+def windows_video_inventory():
+    """Driver inventory for all Windows adapters. AdapterRAM is unreliable above 4 GiB."""
+    if os.name != "nt":
+        return {"status": "not_windows"}
+    executable = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    if not executable.is_file():
+        return {"status": "tool_unavailable"}
+    command = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_VideoController | "
+               "Select-Object Name,DriverVersion,Status,VideoProcessor | ConvertTo-Json -Compress")
+    try:
+        proc = subprocess.run([str(executable), "-NoProfile", "-NonInteractive", "-Command", command],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=8,
+                              encoding="utf-8", errors="replace",
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if proc.returncode:
+            return {"status": "probe_failed", "returncode": proc.returncode}
+        data = json.loads(proc.stdout.lstrip("\ufeff"))
+        rows = data if isinstance(data, list) else [data]
+        devices = [{"name": str(row.get("Name") or ""), "driver": str(row.get("DriverVersion") or ""),
+                    "status": str(row.get("Status") or ""), "processor": str(row.get("VideoProcessor") or "")}
+                   for row in rows[:16] if isinstance(row, dict)]
+        return {"status": "ok" if devices else "no_devices", "devices": devices,
+                "live_vram": None, "live_vram_status": "not_available_from_WMI"}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"status": "probe_failed_or_timed_out"}
+
+
+def queue_evidence(state, active_id=None, dirty=False):
+    """Bounded, content-free view; caller holds the queue lock."""
+    tasks = state.get("tasks") or []
+    totals = Counter()
+    rows = []
+    for task in tasks:
+        status = str(task.get("status") or "unknown")
+        totals[status] += 1
+        batch = task.get("batch_state") or {}
+        files = batch.get("files") or []
+        runtime = task.get("runtime") or {}
+        file_states = Counter(str(f.get("status") or "unknown") for f in files)
+        settings = batch.get("settings") or {}
+        item = {"task_id": str(task.get("id") or task.get("task_id") or batch.get("batch_id") or ""),
+                "status": status, "file_states": dict(file_states), "file_count": len(files),
+                "progress": runtime.get("progress"), "file_index": runtime.get("file_index"),
+                "files_total": runtime.get("files_total"), "updated_at": task.get("updated_at"),
+                "settings": {key: settings[key] for key in ("model", "voice", "target_language", "keep_original_audio")
+                             if key in settings and isinstance(settings[key], (str, bool, int, float))},
+                "files": [{"index": i + 1, "status": str(f.get("status") or "unknown"),
+                           "external_job": str(f.get("external_job") or ""),
+                           "has_output_path": bool(f.get("output_path")),
+                           "has_completion_receipt": bool(f.get("completion_receipt") or f.get("output_receipt"))}
+                          for i, f in enumerate(files[:100])],
+                "files_omitted": max(0, len(files) - 100)}
+        if len(rows) < 100:
+            rows.append(item)
+        elif item["task_id"] == active_id:
+            rows[-1] = item
+    return {"status": "captured", "task_count": len(tasks), "task_states": dict(totals),
+            "active_task_id": active_id, "queue_dirty": bool(dirty),
+            "tasks": rows, "tasks_omitted": max(0, len(tasks) - len(rows)),
+            "note": "State is not proof of output existence or media integrity; no files are opened."}
+
+
 def system_snapshot(directory):
     return {"platform": platform.platform(), "architecture": platform.machine(),
             "processor": platform.processor(), "python": platform.python_version(),
@@ -228,7 +292,7 @@ def thread_stacks():
 class DiagnosticObserver:
     """Independent daemon: no Tk calls or ProblemLogger locks from observer thread."""
 
-    def __init__(self, logger, *, interval=15, hang_seconds=30, clock=time.monotonic):
+    def __init__(self, logger, *, interval=15, hang_seconds=30, clock=time.monotonic, queue_snapshot=None):
         self.root_dir = Path(logger.root_dir)
         self.session = "session_" + logger.session_id
         self.interval = max(1, interval)
@@ -240,12 +304,64 @@ class DiagnosticObserver:
         self.closing = False
         self.stop_event = threading.Event()
         self.thread = None
+        self.queue_snapshot = queue_snapshot
+        self.inventory = None
+        self.fatal_file = None
+        self.fatal_day = None
+        self.owns_faulthandler = False
+
+    def _directory(self):
+        day = datetime.now().date().isoformat()
+        directory = self.root_dir / day / self.session
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def _lifecycle(self, state):
+        try:
+            atomic_write_json(self._directory() / "lifecycle.json",
+                              {"state": state, "pid": os.getpid(),
+                               "timestamp": datetime.now().astimezone().isoformat(),
+                               "session_id": self.session.removeprefix("session_")})
+        except OSError:
+            pass
+
+    def _rotate_fatal(self):
+        day = datetime.now().date().isoformat()
+        if self.fatal_day == day:
+            return
+        if faulthandler.is_enabled() and not self.owns_faulthandler:
+            return
+        handle = None
+        try:
+            handle = (self._directory() / "fatal_python.log").open("ab", buffering=0)
+            faulthandler.enable(file=handle, all_threads=True)
+        except (OSError, RuntimeError, ValueError):
+            if handle is not None:
+                handle.close()
+            return
+        previous = self.fatal_file
+        self.fatal_file, self.fatal_day = handle, day
+        self.owns_faulthandler = True
+        if previous is not None:
+            previous.close()
+
+    def _close_fatal(self):
+        if self.owns_faulthandler:
+            try:
+                faulthandler.disable()
+            finally:
+                self.owns_faulthandler = False
+                if self.fatal_file is not None:
+                    self.fatal_file.close()
+                    self.fatal_file = None
 
     def pulse(self):
         self.last_ui_tick = self.clock()
 
     def start(self):
         if self.thread is None:
+            self._lifecycle("observer_running")
+            self._rotate_fatal()
             self.thread = threading.Thread(target=self._run, name="diagnostic-observer", daemon=True)
             self.thread.start()
 
@@ -278,18 +394,39 @@ class DiagnosticObserver:
         elif age < self.hang_seconds and self.hang_reported:
             event = "ui_responsive_again"
             self.hang_reported = False
+        if self.queue_snapshot:
+            try:
+                snapshot = self.queue_snapshot()
+                if snapshot and snapshot.get("status") == "captured":
+                    snapshot["timestamp"] = datetime.now().astimezone().isoformat()
+                    atomic_write_json(self._directory() / "tasks_state.json", snapshot)
+                elif snapshot:
+                    extra["queue_snapshot_status"] = snapshot.get("status")
+            except Exception as exc:
+                extra["queue_snapshot_status"] = type(exc).__name__
+        if self.inventory is not None:
+            extra["windows_video_inventory"] = self.inventory
         self._write({"timestamp": datetime.now().astimezone().isoformat(timespec="milliseconds"),
                      "session_id": self.session.removeprefix("session_"), "event": event,
                      "ui_heartbeat_age_sec": round(age, 2), "closing": self.closing,
                      "resources": resource_snapshot(self.root_dir), "gpu": gpu_snapshot(), **extra})
 
     def _run(self):
-        while not self.stop_event.wait(self.interval):
-            try:
-                self.sample()
-            except Exception:
-                # The observer cannot be allowed to break the application.
-                continue
+        try:
+            self.inventory = windows_video_inventory()
+            while not self.stop_event.is_set():
+                try:
+                    if self.owns_faulthandler:
+                        self._rotate_fatal()
+                    self.sample()
+                except Exception:
+                    # Independent diagnostics must not terminate the application.
+                    pass
+                if self.stop_event.wait(self.interval):
+                    break
+        finally:
+            self._lifecycle("observer_stopped")
+            self._close_fatal()
 
 
 PRIVATE_KEYS = {"source_preview", "preview", "source_text", "translated_text", "transcript",
@@ -319,6 +456,60 @@ def share_value(value):
     return value
 
 
+def process_presence(pid):
+    """Read-only process existence probe. PID reuse is ambiguous, not proof of activity."""
+    if type(pid) is not int or pid <= 0 or pid > 0xFFFFFFFF:
+        return "unknown"
+    if pid == os.getpid():
+        return "present"
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel.WaitForSingleObject.restype = wintypes.DWORD
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE only
+            if not handle:
+                return "absent" if ctypes.get_last_error() == 87 else "unknown"
+            try:
+                status = kernel.WaitForSingleObject(handle, 0)
+                return "absent" if status == 0 else ("present" if status == 258 else "unknown")
+            finally:
+                kernel.CloseHandle(handle)
+        os.kill(pid, 0)
+        return "present"
+    except ProcessLookupError:
+        return "absent"
+    except (OSError, OverflowError, AttributeError):
+        return "unknown"
+
+
+def interruption_evidence(folder, session_id):
+    """Inspect only app-owned marker and fatal stack size, never infer crash cause from absence."""
+    if not folder:
+        return {}
+    folder = Path(folder)
+    marker = folder / "lifecycle.json"
+    try:
+        if marker.is_symlink() or marker.stat().st_size > 64 * 1024:
+            return {}
+        value = json.loads(marker.read_text(encoding="utf-8"))
+        if value.get("session_id") != session_id:
+            return {}
+        result = {"observer_state": value.get("state"), "marker_timestamp": value.get("timestamp"),
+                  "pid": value.get("pid"), "process_presence": process_presence(value.get("pid")),
+                  "interpretation": "Missing orderly close with absent process is interruption, not proof of crash or hard kill."}
+        fatal = folder / "fatal_python.log"
+        result["fatal_stack_present"] = fatal.is_file() and not fatal.is_symlink() and fatal.stat().st_size > 0
+        return result
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
 def previous_diagnostic_session(root, current_id):
     """Newest other app-owned session, even if it ended normally."""
     root = Path(root)
@@ -346,7 +537,8 @@ def previous_diagnostic_session(root, current_id):
 
 def export_diagnostics(root, session_id, destination):
     """Export bounded, sanitized JSON evidence for one session across calendar days.
-    Raw logs, transcripts, videos, crash dumps and arbitrary files are never copied.
+    Raw application logs, transcripts, videos, memory dumps and arbitrary files are never copied.
+    Only the dedicated fatal Python stack log is exported after best-effort redaction.
     A snapshot can race an active writer: incomplete JSONL lines are explicitly counted.
     """
     root, destination = Path(root), Path(destination)
@@ -389,7 +581,13 @@ def export_diagnostics(root, session_id, destination):
                         if len(raw) > limit:
                             manifest["omitted"].append({"file": label, "reason": "size_budget"})
                             continue
-                        if name.endswith(".jsonl"):
+                        if name == "fatal_python.log":
+                            if not raw:
+                                continue
+                            data = share_text(raw.decode("utf-8", errors="replace")).encode("utf-8")
+                            if len(data) < len(raw):
+                                manifest["omitted"].append({"file": label, "reason": "fatal_text_redacted_or_truncated"})
+                        elif name.endswith(".jsonl"):
                             lines = []
                             for line in raw.splitlines():
                                 try:
@@ -418,6 +616,15 @@ def export_diagnostics(root, session_id, destination):
                              "Проверяйте доказательства, а не только вероятные причины. "
                              "Часть данных может отсутствовать или быть скрыта. "
                              "Не публикуйте архив без проверки: сообщения могут содержать личные сведения.\n")
+            included_names = {Path(item["file"]).name for item in manifest["included"]}
+            required = {"manifest.json", "summary.json", "problems.jsonl", "events.jsonl", "build_info.json", "system.json"}
+            optional = {"observer.jsonl", "lifecycle.json", "tasks_state.json", "fatal_python.log"}
+            manifest["diagnostic_coverage"] = {
+                "required_missing": sorted(required - included_names),
+                "optional_missing": sorted(optional - included_names),
+                "complete_required_artifact_types": required <= included_names,
+                "has_data_loss": bool(manifest["omitted"] or manifest["incomplete_jsonl_lines"]),
+                "scope": "Presence of types, not proof of complete events or successful media processing."}
             archive.writestr("export_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     except BaseException:
         if created:

@@ -12,3 +12,11 @@ Next increments: native fatal crash collection; non-NVIDIA GPU and FFmpeg sampli
 Tests: tests/test_diagnostic_evidence.py; Python checks workflow also runs the full regression suite. No claim of live model/network/GPU verification.
 
 NVIDIA sampling is optional through nvidia-smi with a three-second timeout; no new dependency or CUDA import. External AI operations and import counters are logged without copying translation text into new events.
+
+## v2
+- Fatal Python stack log is enabled during GUI initialization if no other faulthandler owner exists; abrupt OS termination can leave only the previous sample. No memory dumps, global OS changes or upload.
+- Optional WMI adapter inventory includes AMD/Intel driver data, not live VRAM. Queue snapshot uses nonblocking lock and bounded task/file summaries; never verifies media on the observer thread.
+- Reproduction timeline is bounded to 60 significant events; correlated preceding failures share an explicit task or an input path, and are not proven causes. ZIP coverage distinguishes missing artifacts from lost/truncated data.
+- Packaged self-test checks embedded build identity, observer, queue evidence and ZIP integrity. Native abort test uses a child Python process; no forced shutdown of the user's machine. Actual hard-kill recovery and AMD/Intel live counters remain unverified.
+
+A read-only PID existence check inspects the previous observer marker. An absent process without a clean summary is interruption evidence, not proof of a kill/crash. A present/reused PID is ambiguous. Child-process tests exercise hard termination and native abort without touching the workstation.

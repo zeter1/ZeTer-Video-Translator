@@ -100,7 +100,9 @@ class CourseTests(unittest.TestCase):
         with patch.object(whisper, "_load_whisper_audio", return_value=samples):
             result, features = whisper.transcribe_video(model, __file__, use_cuda=False,
                 cancel_event=threading.Event(), chunk_seconds=30, stop_after_detected_languages={"ru"})
-        self.assertEqual(model.transcribe.call_count, 3)
+        # No word timestamps in this fixture: one context decode and one core-only fallback per chunk.
+        self.assertEqual(model.transcribe.call_count, 6)
+        self.assertEqual(features["word_time_fallback_chunks"], 3)
         self.assertEqual(result["language"], "en")
         self.assertFalse(features["early_language_stop"])
         self.assertEqual([s["start"] for s in result["segments"]], [0, 30, 60])
@@ -121,18 +123,18 @@ class SpeechTests(unittest.TestCase):
     def test_measured_overshoot_is_corrected_from_original(self):
         self.t.speech_speed_limit = 1.25
         self.t._get_prepared_tts_audio = Mock(return_value=("source.wav", "piper"))
-        with patch("videotranslator.pipeline.tts_prepare.get_audio_duration", side_effect=[1., .77, .81]), \
+        with patch("videotranslator.pipeline.tts_prepare.get_audio_duration", side_effect=[1., .88, .90]), \
              patch("videotranslator.pipeline.tts_prepare.time_stretch_audio", return_value=(True, "rubberband")) as stretch:
             path, duration, stats = self.t._prepare_tts_segment("пример", "ru-RU", 1, .6, .6)
-        self.assertEqual(duration, .81)
-        self.assertLessEqual(stats["total_speed"], 1.25)
+        self.assertEqual(duration, .90)
+        self.assertLessEqual(stats["total_speed"], 1.12)
         self.assertEqual([c.args[1] for c in stretch.call_args_list], ["source.wav"]*2)
         self.assertEqual(self.t._get_prepared_tts_audio.call_count, 1)
 
     def test_failed_cap_correction_keeps_unmodified_speech(self):
         self.t.speech_speed_limit = 1.25
         self.t._get_prepared_tts_audio = Mock(return_value=("source.wav", "piper"))
-        with patch("videotranslator.pipeline.tts_prepare.get_audio_duration", side_effect=[1., .77, .78]), \
+        with patch("videotranslator.pipeline.tts_prepare.get_audio_duration", side_effect=[1., .88, .885]), \
              patch("videotranslator.pipeline.tts_prepare.time_stretch_audio", return_value=(True, "rubberband")):
             path, duration, stats = self.t._prepare_tts_segment("пример", "ru-RU", 1, .6, .6)
         self.assertEqual((path, duration), ("source.wav", 1.))

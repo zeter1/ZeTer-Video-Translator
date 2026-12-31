@@ -268,7 +268,7 @@ class ProblemAnalysisMixin:
         level = str(problem.get("level") or "warning")
         occurrences = int(problem.get("occurrences_total") or problem.get("count") or 1)
         context = problem.get("last_context") or problem.get("context") or {}
-        is_terminal = level == "error" or (event.endswith(("_failed", "_crashed")) and not context.get("will_retry"))
+        is_terminal = not context.get("will_retry") and (level == "error" or event.endswith(("_failed", "_crashed")))
         priority = "critical" if event in {"worker_thread_crashed", "application_startup_failed"} else (
             "high" if is_terminal else ("medium" if occurrences >= 3 else "low")
         )
@@ -356,6 +356,25 @@ class ProblemAnalysisMixin:
             ),
         )
         issue_cards = all_issue_cards[:10]
+        # Correlation is deliberately conservative: only same explicit task or same input, never global ordering alone.
+        for card in issue_cards:
+            evidence = card["confirmed_evidence"]
+            context = evidence.get("context") or {}
+            sequence = evidence.get("first_sequence") or 0
+            task = context.get("task_id") or context.get("job_id") or context.get("batch_id")
+            candidates = []
+            for previous in all_issue_cards:
+                prior = previous["confirmed_evidence"]
+                prior_context = prior.get("context") or {}
+                prior_task = prior_context.get("task_id") or prior_context.get("job_id") or prior_context.get("batch_id")
+                same_file = bool(context.get("explicit_input_path") and context.get("explicit_input_path") == prior_context.get("explicit_input_path"))
+                file_conflict = bool(context.get("explicit_input_path") and prior_context.get("explicit_input_path") and not same_file)
+                same_scope = not file_conflict and (bool(task and task == prior_task) or (not task and not prior_task and same_file))
+                if same_scope and 0 < (prior.get("first_sequence") or 0) < sequence and previous["state"] == "terminal_failure" and (prior.get("exception") or prior_context.get("returncode") is not None):
+                    candidates.append({"signature": previous["signature"], "event": previous["event"], "sequence": prior["first_sequence"]})
+            card["preceding_failure_candidates"] = sorted(candidates, key=lambda x: x["sequence"])[-3:]
+            card["causal_confidence"] = "unverified_correlation" if candidates else "unknown"
+            card["reproduction_steps"] = [step for step in (self._summary.get("reproduction_steps") or []) if (step.get("sequence") or 0) <= sequence][-12:]
 
         observations = []
         if errors:
@@ -504,6 +523,14 @@ class ProblemAnalysisMixin:
             "problem_categories": sorted(categories),
             "primary_issue_signature": issue_cards[0]["signature"] if issue_cards else "",
             "issue_cards": issue_cards,
+            "evidence_coverage": {
+                "problem_events": int(quality.get("problem_events_total") or warnings + errors),
+                "with_code_location": int(quality.get("problems_with_code_location") or 0),
+                "with_stage": int(quality.get("problems_with_stage") or 0),
+                "exceptions_with_traceback": int(quality.get("exceptions_with_traceback") or 0),
+                "git_sha_known": bool((self._summary.get("build_info") or {}).get("git_sha")),
+                "artifact_write_errors": quality.get("artifact_write_errors") or [],
+            },
             "issue_cards_omitted": max(0, len(all_issue_cards) - len(issue_cards)),
             "remediation_playbooks": self._remediation_playbooks(),
             "program_improvement_candidates": program_improvements,

@@ -53,7 +53,7 @@ class ProblemLoggerTests(unittest.TestCase):
             self.assertNotEqual(first_dir, second_dir)
             for session_dir in (first_dir, second_dir):
                 self.assertEqual(
-                    {"events.jsonl", "problems.jsonl", "summary.json", "report.md", "manifest.json"},
+                    {"events.jsonl", "problems.jsonl", "summary.json", "report.md", "manifest.json", "build_info.json", "system.json"},
                     {path.name for path in session_dir.iterdir()},
                 )
             self.assertTrue((directory / "README_FOR_CODEX.md").exists())
@@ -149,7 +149,10 @@ class ProblemLoggerTests(unittest.TestCase):
             self.assertNotIn("secret-value", path.read_text(encoding="utf-8"))
             self.assertNotIn("secret-value", logger.problem_path.read_text(encoding="utf-8"))
             self.assertEqual(records[-1]["event"], "app_session_finished")
-            self.assertNotIn("session_id", records[0])
+            self.assertTrue(all(record["session_id"] == logger.session_id for record in records + problems))
+            self.assertTrue(all(isinstance(record["monotonic_ns"], int) for record in records + problems))
+            ordered = sorted(records + problems, key=lambda record: record["sequence"])
+            self.assertEqual([r["monotonic_ns"] for r in ordered], sorted(r["monotonic_ns"] for r in ordered))
             self.assertIsInstance(records[0]["thread"], str)
 
             summary = json.loads(logger.summary_path.read_text(encoding="utf-8"))

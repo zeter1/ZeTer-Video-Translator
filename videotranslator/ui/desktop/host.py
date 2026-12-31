@@ -213,7 +213,12 @@ class Window:
             self.failure = "Interface script"
         elif self.active:
             if command in {"exportDiagnostics", "clearLog", "qwen", "exchange", "launch", "task", "model", "resume", "pick", "pickFolder", "remove", "clear", "folder", "speechModels", "review", "mixReview"}:
-                self.app._problem("desktop_user_action", action=command)
+                report = getattr(getattr(self, "app", None), "_problem", None)
+                if callable(report):
+                    try:
+                        report("desktop_user_action", action=command)
+                    except Exception:
+                        pass
             self.on_command(command, obj)
 
     def _tick(self):
