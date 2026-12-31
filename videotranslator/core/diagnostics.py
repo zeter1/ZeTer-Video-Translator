@@ -115,7 +115,7 @@ def diagnostic_json_value(value, depth: int = 0):
         result = {}
         for key, item in value.items():
             key_text = str(key)
-            if re.search(r"(?i)(password|secret|token|api.?key|authorization)", key_text):
+            if re.search(r"(?i)(password|secret|token|api.?key|authorization|cookie)", key_text):
                 result[key_text] = "<скрыто>"
             else:
                 result[key_text] = diagnostic_json_value(item, depth + 1)

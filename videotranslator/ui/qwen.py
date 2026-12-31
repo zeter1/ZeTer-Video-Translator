@@ -9,6 +9,9 @@ from . import dialogs as messagebox
 from .exchange_visibility import Visibility, job_states, hidden_jobs, finished_jobs
 import webbrowser
 
+from videotranslator.subtitles import options, action_label
+from videotranslator.config import get_target_language_by_code
+from videotranslator.recovery.batch import create_batch_recovery_state
 from videotranslator.core.paths import get_translation_checkpoints_dir
 from videotranslator.translation.workflow import metadata, registry, WAITING
 from videotranslator.translation.exchange import Profile, defaults, prepare, preview, publish, batches, make_plan, export_extension
@@ -38,6 +41,7 @@ def show(app, jobs=None):
             panel.buttons["Показать завершённые"].configure(text="Показать завершённые")
             panel.requested = jobs
         panel.refresh()
+    panel.replay_source = None
     if jobs:
         panel.requested = jobs
     return panel
@@ -89,6 +93,8 @@ class Panel:
         if self.desktop and self.desktop.closed:
             self.desktop = None
         self.visible = True
+        self.caption_preview = None
+        self.replay_source = None
         self.busy = False
         self.rows = {}
         self.buttons = {}
@@ -206,11 +212,14 @@ class Panel:
         if not self.desktop or not self.visible or self.desktop.closed:
             return
         selected = set(self.table.selection())
+        current = next(iter(selected)) if len(selected)==1 else ""
+        title = action_label(self._caption_settings(current)) if current in self.rows else ""
+        rebuild = current in self.finished and current in self.rows and self.rows[current][2].confirmed
         rows = [dict(id=k, cells=list(self.table.item(k, "values")), selected=k in selected)
                 for k in self.table.get_children()]
         if hasattr(self.desktop.controller, "AllowExternalDrop"):
             self.desktop.controller.AllowExternalDrop = True
-        self.desktop.post("exchange", dict(rows=rows, groups=self.groups, busy=self.busy,
+        self.desktop.post("exchange", dict(rows=rows, groups=self.groups, busy=self.busy, assembly=title, rebuild=rebuild,
             title=self.step.cget("text"), tip=self.tip.cget("text"), hint=self.hint.cget("text"),
             history=self.history, hidden=len(self.archived | self.finished),
             disabled=[k for k,b in self.buttons.items() if b.instate(["disabled"])]))
@@ -224,6 +233,19 @@ class Panel:
         if self.busy or not self.visible or not isinstance(obj, list) or len(obj)!=2:
             return
         action, keys = obj
+        if action == "captionBuild":
+            if not isinstance(keys, dict) or not self.caption_preview:
+                return
+            jid, generation, history = self.caption_preview
+            if (keys.get("id") != jid or jid not in self.rows or keys.get("generation") != generation
+                    or self.rows[jid][2].generation != generation or self.history != history
+                    or list(self.table.selection()) != [jid] or not isinstance(keys.get("style"), dict)):
+                self.post()
+                return
+            self.caption_preview = None
+            self.confirm(options(keys["style"], strict=True))
+            self.post()
+            return
         if action == "drop" and not self.history and isinstance(keys, list) and 0 < len(keys) <= 500:
             if all(isinstance(text, str) and len(text)<=2000000 for text in keys):
                 self.import_files(keys)
@@ -235,6 +257,21 @@ class Panel:
         if list(self.table.selection()) != keys:
             self.table.selection_set(keys)
             self.selection()
+        if action == "captionPreview" and len(keys)==1 and self.desktop:
+            jid = keys[0]
+            store, video, snapshot, info = self.rows[jid]
+            if ((not self.history and self.buttons["Озвучить и собрать"].instate(["disabled"]))
+                    or (self.history and (jid not in self.finished or not snapshot.confirmed))):
+                return
+            self.caption_preview = (jid, snapshot.generation, self.history)
+            texts = dict(snapshot.translations)
+            lines = [[line.start_ms, line.end_ms, texts.get(line.id, "")]
+                     for line in snapshot.manifest.segments]
+            self.desktop.post("captionPreview", dict(
+                id=jid, media=self.desktop.media.identify(str(video)), generation=snapshot.generation,
+                lines=lines, name=video.name, russian=snapshot.manifest.target_language=="ru",
+                style=self._caption_settings(jid), rebuild=self.history))
+            return
         if action in self.buttons and not self.buttons[action].instate(["disabled"]):
             self.buttons[action].invoke()
 
@@ -304,6 +341,7 @@ class Panel:
         return self.app._task_queue_state.get("tasks", [])
 
     def toggle_history(self):
+        self.replay_source = None
         self.history = not self.history
         self.buttons["Показать завершённые"].configure(
             text="Показать активные" if self.history else "Показать завершённые")
@@ -406,6 +444,12 @@ class Panel:
                 hint = "История пока пуста."
         elif not row and (self.archived or self.finished):
             hint = "Активных заданий нет. Сохранённые переводы доступны в истории."
+        if row and len(keys)==1:
+            label = action_label(self._caption_settings(keys[0]))
+            tip = tip.replace("Озвучить и собрать", label)
+            if label == "Собрать видео с субтитрами":
+                hint = hint.replace("перед озвучкой", "перед сборкой")
+                tip = tip.replace("Ход озвучки и сборки", "Ход сборки")
         self.step.config(text=(f"Шаг {step} из 4  ·  " if step else "") + title)
         self.tip.config(text=tip)
         for i, marker in enumerate(self.markers, 1):
@@ -422,7 +466,7 @@ class Panel:
             if name == "Исправить текст":
                 enabled = row and len(keys)==1
             if name == "Озвучить и собрать":
-                enabled = row and len(keys) == 1 and not s.missing_ids and s.manifest.target_language == "ru" and self.states.get(keys[0]) not in ("processing","succeeded")
+                enabled = row and len(keys) == 1 and not s.missing_ids and (s.manifest.target_language == "ru" or self._caption_settings(keys[0])["mode"]=="orig") and self.states.get(keys[0]) not in ("processing","succeeded")
             if self.history:
                 enabled = name in ("Обновить", "Показать завершённые")
             if name == "Показать завершённые":
@@ -642,19 +686,82 @@ class Panel:
             if n is not None:
                 self.work(store.rollback, (n, video, s.generation), lambda _: self.refresh())
 
-    def confirm(self):
+    def _owner(self, jid, statuses):
+        return next((t for t in reversed(self.tasks()) if t.get("status") in statuses
+                     and any(e.get("external_job")==jid for e in t["batch_state"]["files"])), None)
+
+    def _replay_owner(self, jid):
+        source = getattr(self, "replay_source", None)
+        if source and source[2] == jid:
+            task_id, index, _ = source
+            task = self.app._task_snapshot(task_id)
+            entries = (task or {}).get("batch_state", {}).get("files", [])
+            if (0 <= index < len(entries) and entries[index].get("external_job") == jid
+                    and entries[index].get("status") == "succeeded"):
+                return task, entries[index]
+            return None, None
+        for task in reversed(self.tasks()):
+            for entry in task["batch_state"]["files"]:
+                if entry.get("external_job") == jid and entry.get("status") == "succeeded":
+                    return task, entry
+        return None, None
+
+    def _caption_settings(self, jid):
+        if self.history:
+            owner, entry = self._replay_owner(jid)
+        else:
+            owner = self._owner(jid, (WAITING.value,"failed","cancelled"))
+            if owner:
+                entry = next(e for e in owner["batch_state"]["files"] if e.get("external_job")==jid)
+        if owner:
+            batch = owner["batch_state"]
+            value = entry.get("subtitle_override", (batch.get("settings") or {}).get("subtitles"))
+        else:
+            value = getattr(self.app, "subtitles", None)
+        style = options(value)
+        if self.rows[jid][2].manifest.target_language!="ru":
+            style["mode"] = "orig"
+        return style
+
+    def confirm(self, style=None):
         store, video, s, _ = self.current()
         jid = s.manifest.job_id
-        owner = next((t for t in reversed(self.tasks()) if t["status"] in (WAITING.value,"failed","cancelled")
-                      and any(e.get("external_job")==jid for e in t["batch_state"]["files"])), None)
-        if not owner:
+        owner = self._owner(jid, (WAITING.value,"failed","cancelled"))
+        replay = self.history and jid in self.finished and s.confirmed
+        if not replay and not owner:
             messagebox.showinfo("Очередь", "Добавьте видео в очередь или дождитесь окончания распознавания.",
                                 parent=self.owner)
             return
-        if messagebox.askyesno("Подтверждение перевода", f"{video.name}\nПодтвердить все реплики "
-                                "и продолжить сборку? Для онлайн-озвучки потребуется отдельное разрешение.", parent=self.owner):
+        style = style or self._caption_settings(jid)
+        if s.manifest.target_language != "ru" and style["mode"]!="orig":
+            raise ValueError("Для этого языка доступны только субтитры перевода.")
+        if replay:
+            previous, _ = self._replay_owner(jid)
+            if not previous and getattr(self, "replay_source", None) and self.replay_source[2] == jid:
+                messagebox.showinfo("Очередь", "Выбранная задача изменилась. Откройте её заново.", parent=self.owner)
+                return
+            folder = (previous["batch_state"]["output_dir"] if previous else self.app.var_output_dir.get())
+            if not folder or not Path(folder).is_dir():
+                folder = filedialog.askdirectory(parent=self.owner, title="Папка нового видео")
+                if not folder:
+                    return
+            settings = (dict(previous["batch_state"]["settings"]) if previous
+                        else self.app._snapshot_batch_settings()[0])
+            settings.update(language_label=get_target_language_by_code(s.manifest.target_language),
+                            target_language=s.manifest.target_language, subtitles=style, reuse_translation=True)
+        suffix = ("Оригинальный звук останется без изменений." if style["mode"]=="orig"
+                  else "Для онлайн-озвучки потребуется отдельное разрешение.")
+        message = (f"Сохранить новую копию в папке {folder}?" if replay else "Подтвердить все реплики и продолжить?")
+        if messagebox.askyesno(action_label(style), f"{video.name}\n{message}\n{suffix}", parent=self.owner):
             def resume(_):
-                self.app._retry_selected_task(owner["task_id"])
+                if replay:
+                    batch = create_batch_recovery_state([str(video)], folder, settings)
+                    batch.update(status="queued", external=True)
+                    batch["files"][0]["external_job"] = jid
+                    if not self.app._enqueue_batch_task(batch):
+                        return
+                elif not self.app._retry_selected_task(owner["task_id"], caption_change=(jid, style)):
+                    return
                 self.visible = False
                 if self.desktop and hasattr(self.desktop.controller, "AllowExternalDrop"):
                     self.desktop.controller.AllowExternalDrop = False

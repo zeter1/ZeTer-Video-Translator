@@ -34,9 +34,11 @@ def file_proof(path, cancel_event=None):
     return {"size": before[1], "sha256": digest.hexdigest()}
 
 
-def prepare_publication(candidate, destination, kind="encoded"):
+def prepare_publication(candidate, destination, kind="encoded", *, subtitle_proof=None):
     callback = publication_hook.get()
     if callback is not None:
+        if subtitle_proof is not None:
+            return callback(candidate, destination, kind, subtitle_proof=subtitle_proof)
         return callback(candidate, destination, kind)
     return None
 
@@ -77,6 +79,9 @@ def matches_receipt(entry, task_id, index, settings, cancel_event=None):
                 return False
         # An absent source cannot invalidate the proven output of a completed
         # move or encode. A present, modified source does invalidate it.
+        if "srt_proof" in receipt:
+            if file_proof(Path(receipt["output_path"]).with_suffix(".srt"), cancel_event) != receipt["srt_proof"]:
+                return False
         return file_proof(receipt["output_path"], cancel_event) == receipt["output_proof"]
     except (OSError, KeyError, TypeError, ValueError):
         return False

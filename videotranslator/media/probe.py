@@ -124,7 +124,7 @@ def probe_media_timing(ffprobe: str, path: str, log=None, *, audio_stream_index=
         cmd = [
             ffprobe, "-v", "error",
             "-show_entries",
-            "format=duration,start_time:stream=index,codec_type,codec_name,duration,start_time,avg_frame_rate:stream_disposition=attached_pic,default",
+            "format=duration,start_time:stream=index,codec_type,codec_name,duration,start_time,avg_frame_rate,width,height,sample_aspect_ratio:stream_disposition=attached_pic,default:stream_side_data=rotation",
             "-of", "json",
             path,
         ]
@@ -172,12 +172,56 @@ def probe_media_timing(ffprobe: str, path: str, log=None, *, audio_stream_index=
                 "end_time": (start + duration) if duration is not None and start is not None else None,
                 "fps": fps,
             }
+            if kind == "video" and stream.get("width") and stream.get("height"):
+                try:
+                    sar = float(Fraction(str(stream.get("sample_aspect_ratio", "")).replace(":", "/")))
+                except (ValueError, ZeroDivisionError):
+                    sar = 1
+                angle = next((item["rotation"] for item in stream.get("side_data_list", [])
+                              if "rotation" in item), 0)
+                details[kind].update(width=stream["width"], height=stream["height"],
+                                     sar=sar if sar>0 else 1, rotation=angle)
         return details
     except Exception as exc:
         details["probe_exception"] = f"{type(exc).__name__}: {exc}"
         if log:
             log(f"      ⚠️ Не удалось прочитать временные характеристики медиа: {exc}")
         return details
+
+
+def resolve_selected_durations(ffprobe, path, timing, cancel):
+    """Containers such as Matroska may only give a duration for the whole file."""
+    missing = {s["index"]: s for s in (timing["audio"], timing["video"]) if not s.get("duration")}
+    if not missing:
+        return
+    ends = {}
+    pending = b""
+
+    def consume(chunk):
+        nonlocal pending
+        rows = (pending + chunk).split(b"\n")
+        pending = rows.pop()
+        if len(pending) > 4096:
+            raise ValueError("Слишком длинная запись времени пакета.")
+        for row in rows:
+            fields = row.split(b"|", 3)
+            if len(fields) < 3 or not fields[0].isdigit():
+                continue
+            idx = int(fields[0])
+            pts = _finite_float(fields[1])
+            if idx in missing and pts is not None:
+                end = pts + (_finite_float(fields[2], 0) or 0)
+                ends[idx] = max(ends.get(idx, end), end)
+
+    result = run_subprocess(
+        [ffprobe, "-v", "error", "-show_entries", "packet=stream_index,pts_time,duration_time",
+         "-of", "compact=p=0:nk=1", path], timeout=600, cancel_event=cancel, consume_stdout=consume,
+        max_capture_bytes=128*1024)
+    consume(b"\n")
+    for idx, stream in missing.items():
+        if result.returncode or result.stderr.strip() or ends.get(idx, 0) <= stream["start_time"]:
+            raise ValueError("Не удалось проверить длительность выбранной дорожки по пакетам исходного файла.")
+        stream.update(duration=ends[idx] - stream["start_time"], end_time=ends[idx], duration_from_packets=True)
 
 
 def validate_output_media(ffprobe: str, path: str, log=None,
@@ -269,11 +313,14 @@ def validate_output_media(ffprobe: str, path: str, log=None,
 def output_has_video_and_audio(ffprobe: str, path: str, log=None,
                                expected_duration: float | None = None,
                                expected_video_duration: float | None = None,
-                               expected_audio_duration: float | None = None) -> bool:
+                               expected_audio_duration: float | None = None, *,
+                               validation_details: dict | None = None) -> bool:
     """Совместимый bool-wrapper над подробной проверкой итогового MP4."""
-    valid, _ = validate_output_media(
+    valid, details = validate_output_media(
         ffprobe, path, log=log, expected_duration=expected_duration,
         expected_video_duration=expected_video_duration,
         expected_audio_duration=expected_audio_duration,
     )
+    if validation_details is not None:
+        validation_details.update(details)
     return valid

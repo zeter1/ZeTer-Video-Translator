@@ -164,6 +164,8 @@ def build_fragmented_candidate(ffmpeg, ffprobe, source, master, temp_dir, output
                     def heartbeat(event,**details):
                         if event=="video_encode_progress":
                             report(start+min(count,max(0,int(details.get("frame",0)))),details.get("speed","?"))
+                        elif event=="video_encode_timeout":
+                            emit(event, fragment_index=i, **details)
                     execute([cmd[0],"-nostats","-progress",str(progress),*cmd[1:]],heartbeat_cb=heartbeat)
                     checked=validate(temp,count,fingerprint)
                     path=store.commit(i,temp,lambda path,interval:checked)

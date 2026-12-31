@@ -64,6 +64,7 @@ function settingsChanged(form){
  if(view==='home'){
    const key=ident(document.activeElement)
    $('.setup').outerHTML=options()
+   capRedraw()
    if(key&&!opened)$(key,$('#shell'))?.focus({preventScroll:true})
  }else if(view==='settings'||view==='models'||view==='voices'&&s.library!=='dict')render()
  if(dictionary===s.pron)pronError=''
@@ -71,7 +72,7 @@ function settingsChanged(form){
    $('#wordError').textContent=pronError
    send('say',s.sample)
  }
- $$('[role=switch]').forEach(b=>b.setAttribute('aria-checked',String(s[b.dataset.v])))
+ $$('[role=switch][data-a="toggle"]').forEach(b=>b.setAttribute('aria-checked',String(s[b.dataset.v])))
 }
 function refreshStatus(p){
  if(p.saveError&&!state.saveError)note('Настройки не сохранены. Проверьте права на запись.')

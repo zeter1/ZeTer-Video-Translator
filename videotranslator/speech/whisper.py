@@ -694,6 +694,7 @@ def transcribe_video(
 
 def summarize_transcription_quality(segments: list[dict] | None) -> dict:
     """Return bounded ASR quality telemetry without discarding recognized speech."""
+    from videotranslator.diagnostics.quality import MAX_SPANS, span
     segments = list(segments or [])
     low_logprob = 0
     high_compression = 0
@@ -702,12 +703,16 @@ def summarize_transcription_quality(segments: list[dict] | None) -> dict:
     word_timed = 0
     suspicious_segments = 0
     normalized_texts = []
+    review = []
+    review_total = 0
 
-    for segment in segments:
+    for index, segment in enumerate(segments, 1):
         segment_suspicious = False
+        low_confidence = False
         try:
             if float(segment.get("avg_logprob")) < -0.9:
                 low_logprob += 1
+                low_confidence = True
                 segment_suspicious = True
         except (TypeError, ValueError):
             pass
@@ -732,6 +737,12 @@ def summarize_transcription_quality(segments: list[dict] | None) -> dict:
         if segment_suspicious:
             suspicious_segments += 1
         normalized = " ".join(re.findall(r"\w+", str(segment.get("text") or "").lower(), flags=re.UNICODE))
+        repeat = bool(normalized and normalized_texts and normalized == normalized_texts[-1])
+        if segment_suspicious or repeat:
+            review_total += 1
+            if len(review) < MAX_SPANS:
+                reason = "asr_low_confidence" if low_confidence else ("asr_repeat" if repeat else "asr_compression")
+                review.append(span(reason, index, segment))
         normalized_texts.append(normalized)
 
     repeated_adjacent = 0
@@ -752,6 +763,7 @@ def summarize_transcription_quality(segments: list[dict] | None) -> dict:
         "segments": total,
         "word_timed_segments": word_timed,
         "low_logprob_segments": low_logprob,
+        "review_spans": review, "review_total": review_total, "review_omitted": review_total-len(review),
         "high_compression_segments": high_compression,
         "high_no_speech_segments": high_no_speech,
         "temperature_fallback_segments": temperature_fallback,

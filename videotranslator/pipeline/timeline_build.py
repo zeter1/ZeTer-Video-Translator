@@ -162,6 +162,8 @@ class TimelineBuildMixin:
                 self._check_cancel()
                 zero_index, i, seg, text, start, end, spoken_slot, target_slot, hard_slot = job
                 self.set_progress(55 + int(completed / max(1, len(jobs)) * 28), f"Озвучка {completed}/{len(jobs)}...")
+                if completed > 1:
+                    self._problem("tts_preparation_progress", completed=completed-1, total=len(jobs))
                 if i in prepared:
                     continue
                 try:
@@ -475,6 +477,8 @@ class TimelineBuildMixin:
             zero_index, i, seg, _text, start, end, spoken_slot, _target_slot, hard_slot = job
             final_path, tts_dur, stats = prepared.get(i, (None, 0.0, {}))
             if not final_path:
+                self._problem("tts_phrase_missing", level="warning", stage="tts", tts_segment_index=i,
+                              original_start_sec=round(start, 3), original_end_sec=round(end, 3))
                 self._increment_tts_stat("failed")
                 continue
 

@@ -25,6 +25,18 @@ from videotranslator.recovery.batch import get_batch_recovery_state_path as _leg
 from videotranslator.reports.output import make_unique_output_path
 
 
+def batch_summary(successful, total, waiting, failed, cancelled):
+    if cancelled:
+        return f"Остановлено. Готово видео: {successful} из {total}. Ожидают перевода: {waiting}."
+    if waiting and not failed and successful + waiting == total:
+        return (f"Распознавание завершено. Ожидают перевода: {waiting}. Готово видео: {successful}. "
+                "Продолжите в разделе «Задачи» → «Перевод с ИИ».")
+    if failed or successful < total:
+        return (f"Готово видео: {successful} из {total}. Ошибок: {failed}. "
+                f"Ожидают перевода: {waiting}.")
+    return f"🏁 ИТОГ: {successful}/{total}"
+
+
 def VideoTranslator(*args, **kwargs):
     return call_legacy_override('VideoTranslator', _legacy_VideoTranslator, *args, **kwargs)
 
@@ -80,6 +92,11 @@ class UIBatchWorkerMixin:
         )
         cancelled = False
         log_path = self.last_log_path
+        session_id = getattr(getattr(self, "problem_logger", None), "session_id", None)
+        if isinstance(session_id, str) and session_id:
+            batch_state["diagnostic_session_id"] = session_id
+        else:
+            batch_state.pop("diagnostic_session_id", None)
         owned_file_logger = self.file_logger
         task_id = str(batch_state.get("batch_id") or "")
         # App may be instantiated without its full __init__ by legacy embedders/tests.
@@ -157,8 +174,23 @@ class UIBatchWorkerMixin:
                 )
             return queue_initialized or legacy_saved
 
+        def captions_for(entry):
+            return entry.get("subtitle_override", (batch_state.get("settings") or {}).get("subtitles"))
+
+        def requires_srt(entry):
+            settings = captions_for(entry)
+            return (isinstance(settings, dict) and settings.get("mode") in ("orig", "both")
+                    and settings.get("format") == "srt")
+
+        def receipt_for(entry):
+            if "subtitle_override" in entry:
+                return _digest([receipt_settings, entry["subtitle_override"]])
+            return receipt_settings
+
         def owned_output(entry, idx):
-            return (matches_receipt(entry, task_id, idx, receipt_settings, self._cancel_event)
+            if requires_srt(entry) and "srt_proof" not in (entry.get("completion_receipt") or {}):
+                return False
+            return (matches_receipt(entry, task_id, idx, receipt_for(entry), self._cancel_event)
                     and verified_output(entry.get("output_path")))
 
         try:
@@ -204,7 +236,7 @@ class UIBatchWorkerMixin:
                     if file_path and os.path.isfile(file_path):
                         source_changed = input_signature_changed(input_info, input_file_signature(file_path))
                     try:
-                        receipt_ok = (owned_output(entry, idx) if "completion_receipt" in entry
+                        receipt_ok = (owned_output(entry, idx) if "completion_receipt" in entry or requires_srt(entry)
                                       else verified_output(existing_output))
                     except CancelledError:
                         cancelled = True
@@ -259,6 +291,10 @@ class UIBatchWorkerMixin:
                             entry["status"] = "processing"
                             raise OSError("completion queue commit failed")
                         successful += 1
+                        self._problem("batch_file_finished", file_index=idx, files_total=total,
+                                      input_path=os.path.abspath(file_path) if file_path else "",
+                                      output_path=entry.get("output_path") or "", success=True,
+                                      resumed_verified_output=True, file_status="succeeded", elapsed_sec=0.0)
                         continue
                     entry.update({
                         "status": "missing",
@@ -277,6 +313,7 @@ class UIBatchWorkerMixin:
                         output_path=entry.get("output_path") or "",
                         success=False,
                         missing=True,
+                        file_status="missing",
                         elapsed_sec=0.0,
                     )
                     continue
@@ -328,12 +365,17 @@ class UIBatchWorkerMixin:
                         )
                         continue
                     output_path = ""
+                if output_path and requires_srt(entry) and os.path.lexists(Path(output_path).with_suffix(".srt")):
+                    output_path = ""
                 if not output_path:
+                    style = captions_for(entry) or {}
+                    suffix = {"orig": "_sub", "both": "_voice_sub"}.get(style.get("mode"), "")
                     output_path = make_unique_output_path(
                         out_folder,
                         base,
-                        target_info.get("suffix", "_TR"),
+                        target_info.get("suffix", "_TR") + suffix,
                         ".mp4",
+                        **({"with_srt": True} if requires_srt(entry) else {}),
                     )
                 if self._cancel_event.is_set():
                     cancelled = True
@@ -370,11 +412,15 @@ class UIBatchWorkerMixin:
                     translator.confirm_edge = lambda name, code, owner=translator: _confirm_edge(self, owner, name, code)
                 source_identity = _identity(Path(file_path))
 
-                def record_publication(candidate, destination, kind):
+                def record_publication(candidate, destination, kind, *, subtitle_proof=None):
                     if batch_state.get("external") is True and getattr(translator, "external_guard", None):
                         translator.external_guard()
-                    receipt = make_receipt(task_id, idx, current_input, receipt_settings,
+                    receipt = make_receipt(task_id, idx, current_input, receipt_for(entry),
                                            source_identity, candidate, destination, kind, self._cancel_event)
+                    if requires_srt(entry):
+                        if not subtitle_proof:
+                            raise OSError("Отсутствует контрольная сумма подготовленных субтитров.")
+                        receipt["srt_proof"] = subtitle_proof
                     previous_output = entry["output_path"]
                     entry["completion_receipt"] = receipt
                     entry["output_path"] = receipt["output_path"]
@@ -398,6 +444,10 @@ class UIBatchWorkerMixin:
                             mix_preview_state=MixTaskSnapshot(task_id, idx, entry, save_state_safely))
                     if batch_state.get("external") is True:
                         mix_kwargs = {"external": True}
+                    if captions_for(entry):
+                        mix_kwargs["subtitles"] = captions_for(entry)
+                    if batch_state.get("settings", {}).get("reuse_translation") is True:
+                        mix_kwargs["reuse_translation"] = True
                     file_ok = translator.process(
                         file_path,
                         output_path,
@@ -416,6 +466,8 @@ class UIBatchWorkerMixin:
                                      output_path="", last_error="")
                     elif file_ok:
                         successful += 1
+                        if batch_state.get("external") is True and getattr(translator, "external_job_id", None):
+                            entry["external_job"] = translator.external_job_id
                         output_path = effective_output_path
                         entry.update({
                             "status": "succeeded",
@@ -424,9 +476,11 @@ class UIBatchWorkerMixin:
                         })
                     else:
                         self._log(f"⚠️ Файл не обработан: {file_path}")
+                        reason = getattr(translator, "last_file_error", "")
                         entry.update({
                             "status": "cancelled" if self._cancel_event.is_set() else "failed",
-                            "last_error": "Обработка отменена." if self._cancel_event.is_set() else "Файл не обработан.",
+                            "last_error": "Обработка отменена." if self._cancel_event.is_set() else (
+                                reason if isinstance(reason, str) and reason else "Файл не обработан."),
                         })
                     entry["elapsed_sec"] = round(time.monotonic() - file_started_at, 3)
                     self._problem(
@@ -437,7 +491,7 @@ class UIBatchWorkerMixin:
                         files_total=total,
                         input_path=os.path.abspath(file_path),
                         output_path=os.path.abspath(output_path),
-                        success=bool(file_ok),
+                        success=file_ok is not WAITING and bool(file_ok),
                         file_status=entry["status"],
                         elapsed_sec=entry["elapsed_sec"],
                     )
@@ -522,9 +576,12 @@ class UIBatchWorkerMixin:
             save_state_safely()
             self._resume_batch_state = None if successful == total else batch_state
 
+            summary = batch_summary(successful, total, waiting, failed, cancelled)
+            if failed and batch_state.get("diagnostic_session_id"):
+                summary += "\nДля разбора ошибки откройте «Задачи» → «Подробности» → «Диагностика ZIP»."
             self._log(
                 f"\n{'═' * 56}\n"
-                f"🏁 ИТОГ: {successful}/{total}\n"
+                f"{summary}\n"
                 f"📁 Результаты: {out_folder}\n"
                 f"🧾 Лог: {log_path or 'не создан'}\n"
                 f"{'═' * 56}"

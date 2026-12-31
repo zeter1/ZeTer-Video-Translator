@@ -92,9 +92,11 @@ def build_task_details_snapshot(task: dict | None) -> dict:
         rows.append({
             "row_id": f"file-{position}",
             "file_index": file_index,
+            "can_rebuild": bool(entry.get("external_job") and file_status=="succeeded"),
             "status": file_status,
             "status_label": _FILE_STATUS_LABELS.get(file_status, file_status or "—"),
             "input_path": input_path,
+            "subtitles": entry.get("subtitle_override", settings.get("subtitles")),
             "input_name": os.path.basename(input_path) or "<путь не записан>",
             "output_path": output_path,
             "output_name": os.path.basename(output_path) if output_path else "—",
@@ -106,6 +108,14 @@ def build_task_details_snapshot(task: dict | None) -> dict:
             ),
         })
 
+    voice = ("Автоматически" if settings.get("model") == "auto" and
+                  (settings.get("audio") or {}).get("voice_mode", "auto") == "auto"
+                  else str((settings.get("audio") or {}).get("preferred_piper_voice") or "Piper")
+                  if (settings.get("audio") or {}).get("voice_mode") == "piper"
+                  else str(settings.get("voice") or "—"))
+    for row in rows:
+        row["voice"] = "Оригинальный звук" if (row["subtitles"] or {}).get("mode") == "orig" else voice
+    current_row = next((r for r in rows if r["is_current"]), rows[0] if rows else None)
     total = len(rows)
     status_text = str(runtime.get("status_text") or "").strip()
     if not status_text:
@@ -114,6 +124,7 @@ def build_task_details_snapshot(task: dict | None) -> dict:
     return {
         "task_id": str(task.get("task_id") or ""),
         "status": task_status,
+        "task_diagnostics": bool(batch.get("diagnostic_session_id")) and task_status in {"failed", "interrupted"},
         "status_label": _TASK_STATUS_LABELS.get(task_status, task_status or "—"),
         "status_text": status_text,
         "progress": progress,
@@ -128,11 +139,8 @@ def build_task_details_snapshot(task: dict | None) -> dict:
         "finished_at": _format_time(task.get("finished_at")),
         "output_dir": str(batch.get("output_dir") or "") or "—",
         "language": str(settings.get("language_label") or settings.get("target_language") or "—"),
-        "voice": ("Автоматически" if settings.get("model") == "auto" and
-                  (settings.get("audio") or {}).get("voice_mode", "auto") == "auto"
-                  else str((settings.get("audio") or {}).get("preferred_piper_voice") or "Piper")
-                  if (settings.get("audio") or {}).get("voice_mode") == "piper"
-                  else str(settings.get("voice") or "—")),
+        "subtitles": settings.get("subtitles"),
+        "voice": current_row["voice"] if current_row else voice,
         "model": "Автоматически" if settings.get("model") == "auto" else str(settings.get("model") or "—"),
         "log_path": str(runtime.get("log_path") or "") or "—",
         "rows": rows,

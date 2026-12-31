@@ -91,7 +91,7 @@ class OutputDurationTests(unittest.TestCase):
                 return types.SimpleNamespace(returncode=0, stdout='', stderr='')
 
             def fake_validate(ffprobe, path, log=None, expected_duration=None,
-                              expected_video_duration=None, expected_audio_duration=None):
+                              expected_video_duration=None, expected_audio_duration=None, *, validation_details=None):
                 seen.append((expected_video_duration, expected_audio_duration))
                 return True
 

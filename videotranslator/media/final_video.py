@@ -35,13 +35,19 @@ class FinalVideoSaveError(RuntimeError):
                          f"Файл для восстановления: {self.candidate_path}")
 
 
-def publish_video_candidate(source: str, destination: str, validate) -> None:
+def publish_video_candidate(source: str, destination: str, validate, *, sidecar=None) -> None:
     """Publish without exposing an incomplete copy or replacing another file."""
-    proof = prepare_publication(source, destination)
+    if sidecar:
+        srt_proof, publish_sidecar = sidecar
+        proof = prepare_publication(source, destination, subtitle_proof=srt_proof)
+    else:
+        proof = prepare_publication(source, destination)
     if proof is not None:
         # FFmpeg has closed the validated candidate. Flush it before publishing.
         with open(source, "r+b") as durable:
             os.fsync(durable.fileno())
+    if sidecar:
+        publish_sidecar()
     try:
         # Atomic, no overwrite, and no bulk I/O on the same filesystem.
         os.link(source, destination)
@@ -143,7 +149,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                          audio_stream_index: int | None = None,
                          duck_original: bool | None = None, *,
                          voice_artifact_version=_VOICE_VERSION_ABSENT, voice_volume_pct: int = 100,
-                         accepted_mix_plan=None) -> str:
+                         accepted_mix_plan=None, caption_spec=None) -> str:
     """
     Финальная сборка только через ffmpeg.
     Важно: MoviePy write_videofile здесь не используется, поэтому не появляются
@@ -153,7 +159,12 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
     жёсткий timeout=3600. Программа выбирает быстрый/аппаратный H.264-кодер,
     считает динамический лимит и не тратит ещё один час на заведомо медленный fallback.
     """
-    neutral = voice_artifact_version is not _VOICE_VERSION_ABSENT
+    original = bool(caption_spec and caption_spec[0]["mode"] == "orig")
+    if original:
+        if pause_plan or accepted_mix_plan is not None:
+            raise ValueError("Для оригинального звука нельзя изменять таймлайн.")
+        keep_original, orig_vol_pct = False, 0
+    neutral = not original and voice_artifact_version is not _VOICE_VERSION_ABSENT
     if accepted_mix_plan is not None and not neutral:
         raise ValueError("accepted mix plan requires neutral audio")
     if neutral:
@@ -164,13 +175,31 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
     encode_timeout = calc_final_encode_timeout(final_dur, len(pause_plan))
     original_audio = f"[0:{int(audio_stream_index)}]" if audio_stream_index is not None else "[0:a:0]"
 
-    if neutral:
+    if original:
+        source_timing = probe_media_timing(ffprobe, input_video, log=log,
+                                           audio_stream_index=audio_stream_index, first_audio=True)
+        if not source_timing.get("audio") or not source_timing.get("video"):
+            raise ValueError("Исходное видео или звуковая дорожка недоступны.")
+        from .probe import resolve_selected_durations
+        resolve_selected_durations(ffprobe, input_video, source_timing, cancel_event)
+        # A longer discarded language track must not determine the new MP4 length.
+        origin = source_timing.get("format_start_time", 0)
+        final_dur = video_dur = max(source_timing[k]["start_time"] + source_timing[k]["duration"]
+                                    for k in ("video", "audio")) - origin
+    elif neutral:
         validate_neutral_voice(russian_audio, final_dur)
         source_timing = probe_media_timing(ffprobe, input_video, log=log,
                                            audio_stream_index=audio_stream_index, first_audio=True)
     else:
         source_timing = probe_media_timing(ffprobe, input_video, log=log)
     source_video = source_timing.get("video") or {}
+    captions = None
+    if caption_spec:
+        from .captions import prepare_captions
+        style, rows, language = caption_spec
+        captions = prepare_captions(style, rows, pause_plan, final_dur, temp_dir, source_video,
+                                    language, cancel_event)
+    burn = captions.filter if captions else ""
     source_video_duration = source_video.get("duration")
     source_video_fps = source_video.get("fps")
     effective_video_pause, effective_pause_frames = _quantize_pause_total_to_video_frames(
@@ -205,6 +234,12 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
     expected_video_duration = min(uncapped_expected_video_duration, output_duration_limit)
     expected_audio_duration = output_duration_limit
     video_duration_cap_applied = uncapped_expected_video_duration > output_duration_limit + 1e-6
+    frame_start = 0.0
+    if original:
+        frame_start = source_video["start_time"] - origin
+        expected_audio_duration = source_timing["audio"]["duration"]
+        source_video_gap = max(0, video_dur - (frame_start + source_video_duration))
+        severe_source_video_truncation = source_video_gap > 1 and source_video_gap > .2 * video_dur
 
     def diag(event: str, level: str = "info", message: str = "", **details):
         if diagnostic:
@@ -300,6 +335,13 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             "Проверьте исходник или предварительно перемультиплексируйте/исправьте его."
         )
 
+    if burn:
+        frame_end = frame_start + expected_video_duration
+        if any(start >= frame_end or end <= frame_start for start, end, _ in captions.cues):
+            diag("video_caption_outside_frames", level="error", frame_start=frame_start, frame_end=frame_end)
+            raise ValueError("Часть перевода приходится на звук без видеокадров. "
+                             "Выберите отключаемую дорожку MP4 или отдельный SRT.")
+
     def remove_if_exists(path: str):
         if path and os.path.exists(path):
             try:
@@ -307,27 +349,52 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             except Exception:
                 pass
 
+    def valid_media(path, validation=None):
+        if not original:
+            return output_has_video_and_audio(
+                ffprobe, path, log=log, expected_video_duration=expected_video_duration,
+                expected_audio_duration=expected_audio_duration, validation_details=validation)
+        # Compare with the selected stream, including its initial delay.
+        result = probe_media_timing(ffprobe, path, log=log, first_audio=True)
+        checks = []
+        reason = "ok"
+        for key in ("audio", "video"):
+            before, after = source_timing[key], result.get(key) or {}
+            start = before["start_time"] - source_timing.get("format_start_time", 0)
+            duration = before.get("duration")
+            checks.append(dict(stream=key, expected_start=start, actual_start=after.get("start_time"),
+                               expected_duration=duration, actual_duration=after.get("duration"),
+                               tolerance=.22, start_tolerance=.14))
+            if not after.get("duration") or after.get("start_time") is None:
+                reason = f"{key}_invalid_stream_timing"
+            elif abs(after["start_time"] - start) > .14:
+                reason = f"{key}_unexpected_start_time"
+            elif duration and abs(duration - after["duration"]) > .22:
+                reason = f"{key}_duration_mismatch"
+        if reason == "ok" and abs((result.get("format_duration") or 0) - video_dur) > .35:
+            reason = "container_duration_mismatch"
+        if validation is not None:
+            validation.update(checks=checks, timing=result, reason=reason, valid=reason == "ok")
+        return reason == "ok"
+
+    def disk_space(folder):
+        try:
+            return shutil.disk_usage(folder or ".").free
+        except OSError:
+            return None
+
     def validate_candidate(path: str, *, encoder_name: str = "", return_code: int | None = None):
-        # Keep the historical bool validation hook patchable for tests/legacy callers.
-        valid = output_has_video_and_audio(
-            ffprobe, path, log=log,
-            expected_video_duration=expected_video_duration,
-            expected_audio_duration=expected_audio_duration,
-        )
-        if valid:
-            validation = {
-                "valid": True,
-                "reason": "ok",
-                "expected_video_duration": expected_video_duration,
-                "expected_audio_duration": expected_audio_duration,
-            }
-        else:
-            # On failure, collect a second, detailed snapshot so diagnostics explain the exact rule.
-            _, validation = validate_output_media(
-                ffprobe, path, log=None,
-                expected_video_duration=expected_video_duration,
-                expected_audio_duration=expected_audio_duration,
-            )
+        diag("video_output_validation_started", encoder_name=encoder_name, return_code=return_code,
+             temp_free_bytes=disk_space(temp_dir))
+        validation = {}
+        valid = valid_media(path, validation)
+        if not validation:
+            if valid:
+                validation = {"valid": True, "reason": "ok"}
+            else:
+                _, validation = validate_output_media(
+                    ffprobe, path, log=None, expected_video_duration=expected_video_duration,
+                    expected_audio_duration=expected_audio_duration)
         if not valid:
             diag(
                 "video_output_validation_failed",
@@ -366,6 +433,9 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
         "final_video_timing_expectation",
         message="Рассчитаны отдельные ожидания длительности видео и аудио для финальной проверки.",
         source_media_duration_sec=round(float(video_dur), 3),
+        temp_free_bytes=disk_space(temp_dir),
+        destination_free_bytes=disk_space(os.path.dirname(output_path)),
+        pause_count=len(pause_plan),
         source_timing=source_timing,
         source_av_duration_delta_sec=(
             round(float((source_timing.get("audio") or {}).get("duration")) - float(source_video_duration), 3)
@@ -397,7 +467,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             f"для видео реально добавится ≈{effective_video_pause:.3f}с вместо {total_pause:.3f}с "
             f"(разница {effective_video_pause - total_pause:+.3f}с)."
         )
-    if log and abs(expected_audio_duration - expected_video_duration) > 0.12:
+    if log and not original and abs(expected_audio_duration - expected_video_duration) > 0.12:
         log(
             "   ℹ️ Для финальных A/V-потоков ожидается разная длительность: "
             f"video≈{expected_video_duration:.3f}с, audio≈{expected_audio_duration:.3f}с. "
@@ -405,33 +475,87 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
         )
 
     def move_checked_result(build_path: str) -> str:
-        # Every caller has already validated the encoded candidate.
+        phase = "preparing"
+        created = None
+
+        def mark(step, exc=None):
+            nonlocal phase
+            phase = step
+            try:
+                size = os.path.getsize(build_path)
+            except OSError:
+                size = None
+            diag("video_publication_failed" if exc else "video_publication",
+                 level="error" if exc else "info", phase=step, candidate_bytes=size,
+                 candidate_retained=size is not None if exc else None,
+                 destination_free_bytes=disk_space(os.path.dirname(output_path)),
+                 error_type=type(exc).__name__ if exc else None, errno=getattr(exc, "errno", None),
+                 winerror=getattr(exc, "winerror", None))
+
         try:
+            mark("preparing")
             os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
             if os.path.exists(output_path):
                 raise FileExistsError(
                     f"Итоговый путь появился во время обработки и не будет перезаписан: {output_path}"
                 )
-            publish_video_candidate(build_path, output_path, lambda path:
-                output_has_video_and_audio(
-                    ffprobe, path, log=log,
-                    expected_video_duration=expected_video_duration,
-                    expected_audio_duration=expected_audio_duration,
-                ))
+            if captions and captions.format == "track":
+                mark("track")
+                build_path = captions.mux_track(ffmpeg, build_path, cancel_event, encode_timeout)
+                if not valid_media(build_path):
+                    raise RuntimeError("Сборка с дорожкой субтитров не прошла проверку видео и звука.")
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError()
+            mark("publish")
+            if captions and captions.format == "srt":
+                proof = file_proof(captions.path, cancel_event)
 
-            if not output_has_video_and_audio(
-                ffprobe, output_path, log=log,
-                expected_video_duration=expected_video_duration,
-                expected_audio_duration=expected_audio_duration,
-            ):
+                def write_sidecar():
+                    nonlocal created
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise CancelledError()
+                    mark("srt")
+                    path = captions.publish_srt(output_path)
+                    created = path, path.stat(), proof
+                    if file_proof(path) != proof:
+                        raise OSError("Сохранённые субтитры не совпадают с переводом.")
+                    mark("publish")
+
+                publish_video_candidate(build_path, output_path, valid_media, sidecar=(proof, write_sidecar))
+            else:
+                publish_video_candidate(build_path, output_path, valid_media)
+            mark("verify_saved")
+            saved = {}
+            if not valid_media(output_path, saved):
+                diag("video_output_validation_failed", level="error", phase=phase, validation=saved)
                 raise RuntimeError("Файл перенесён, но проверка video+audio не прошла.")
+            mark("saved")
             remove_if_exists(build_path)
             return output_path
         except CancelledError:
             raise
         except Exception as exc:
+            mark(phase, exc)
             candidate = build_path if os.path.exists(build_path) else output_path
             raise FinalVideoSaveError(candidate, exc) from exc
+        finally:
+            # Never remove a pre-existing, replaced, or edited file.
+            if created and phase in ("srt", "publish") and not os.path.lexists(output_path):
+                path, identity, expected = created
+                try:
+                    if (not path.is_symlink() and os.path.samestat(identity, path.stat())
+                            and file_proof(path) == expected and os.path.samestat(identity, path.stat())):
+                        path.unlink()
+                except OSError as exc:
+                    diag("subtitle_rollback_failed", level="warning", errno=exc.errno)
+
+    if original:
+        # The selected speech track is the *only* audio input. Never run the dubbing mixer.
+        from .captions import encode_original
+        candidate = encode_original(
+            ffmpeg, input_video, temp_dir, source_timing, burn, encode_timeout, encode_with_progress,
+            validate_candidate, final_video_encoder_attempts, log, diagnostic, cancel_event)
+        return move_checked_result(candidate)
 
     # Если есть вставленные паузы, собираем расширенное видео через файл filtergraph.
     # Это предотвращает длинную командную строку на Windows и гарантирует, что на выходе будет именно видео.
@@ -447,6 +571,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             temp_dir, pause_plan, video_dur, final_dur, keep_original, orig_vol_pct,
             audio_stream_index=audio_stream_index, duck_original=duck_original,
             video_fps=source_video_fps,
+            **({"caption_filter": burn} if burn else {}),
             **({"mix_plan": mix_plan} if mix_plan is not None else {}),
         )
         duration_args = ["-t", f"{final_dur:.3f}"]
@@ -477,7 +602,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             ffmpeg, len(pause_plan), final_dur, log=log, diagnostic=diagnostic
         )
         # R7: keep legacy encoding as the explicit fallback for unproved timelines.
-        if len(pause_plan) >= HEAVY_PAUSE_SYNC_COUNT or final_dur >= 3600:
+        if not burn and (len(pause_plan) >= HEAVY_PAUSE_SYNC_COUNT or final_dur >= 3600):
             try:
                 from videotranslator.media.fragment_assembly import build_fragmented_candidate
                 fragment_args = next((args for _name, args in encoder_attempts
@@ -610,84 +735,85 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
 
     # Без stop-frame пауз видеоряд не меняется, поэтому сначала пробуем быстрый stream copy.
 # CODEX-PHASE FM3 FAST_COPY — try stream-copy when video timeline is unchanged
-    copy_path = os.path.join(temp_dir, "final_build_copy.mp4")
-    remove_if_exists(copy_path)
-    copy_cmd = [
-        ffmpeg, "-y",
-        "-i", input_video,
-        "-i", russian_audio,
-        "-filter_complex", filter_complex,
-        "-map", "0:V:0",
-        "-map", "[aout]",
-        "-map_metadata", "0",
-        "-c:v", "copy",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-ar", str(SAMPLE_RATE),
-        "-ac", "2",
-        "-movflags", "+faststart",
-    ] + duration_args + [copy_path]
+    if not burn:
+        copy_path = os.path.join(temp_dir, "final_build_copy.mp4")
+        remove_if_exists(copy_path)
+        copy_cmd = [
+            ffmpeg, "-y",
+            "-i", input_video,
+            "-i", russian_audio,
+            "-filter_complex", filter_complex,
+            "-map", "0:V:0",
+            "-map", "[aout]",
+            "-map_metadata", "0",
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-ar", str(SAMPLE_RATE),
+            "-ac", "2",
+            "-movflags", "+faststart",
+        ] + duration_args + [copy_path]
 
-    if log:
-        log("   🎞️ Финальный MP4 собирается через ffmpeg, без MoviePy TEMP_MPY файлов...")
-        log("      ▶️ Сначала пробуем быстро скопировать видеоряд без перекодирования")
+        if log:
+            log("   🎞️ Финальный MP4 собирается через ffmpeg, без MoviePy TEMP_MPY файлов...")
+            log("      ▶️ Сначала пробуем быстро скопировать видеоряд без перекодирования")
 
-    try:
-        copy_timeout = max(600, min(encode_timeout, int(final_dur * 0.35 + 600)))
-        copy_started_at = time.monotonic()
-        diag(
-            "video_encoder_attempt_started",
-            message="Запущена попытка копирования видеопотока без перекодирования.",
-            encoder_name="stream copy",
-            attempt=1,
-            attempts_total=1,
-            hardware=False,
-            timeout_sec=copy_timeout,
-            command=copy_cmd,
-        )
-        result = encode_with_progress(copy_cmd, timeout=copy_timeout, log=log, cancel_event=cancel_event, heartbeat_cb=diagnostic)
-        copy_valid = False
-        if result.returncode == 0:
-            copy_valid, _ = validate_candidate(copy_path, encoder_name="stream copy", return_code=result.returncode)
-        if result.returncode == 0 and copy_valid:
-            elapsed = max(0.001, time.monotonic() - copy_started_at)
+        try:
+            copy_timeout = max(600, min(encode_timeout, int(final_dur * 0.35 + 600)))
+            copy_started_at = time.monotonic()
             diag(
-                "video_encoder_selected",
-                message="Видеоряд успешно скопирован без перекодирования.",
+                "video_encoder_attempt_started",
+                message="Запущена попытка копирования видеопотока без перекодирования.",
                 encoder_name="stream copy",
+                attempt=1,
+                attempts_total=1,
+                hardware=False,
+                timeout_sec=copy_timeout,
                 command=copy_cmd,
-                elapsed_sec=round(elapsed, 3),
-                processing_speed_x=round(final_dur / elapsed, 3),
-                output_size=os.path.getsize(copy_path),
             )
-            return move_checked_result(copy_path)
-        if result.returncode != 0:
+            result = encode_with_progress(copy_cmd, timeout=copy_timeout, log=log, cancel_event=cancel_event, heartbeat_cb=diagnostic)
+            copy_valid = False
+            if result.returncode == 0:
+                copy_valid, _ = validate_candidate(copy_path, encoder_name="stream copy", return_code=result.returncode)
+            if result.returncode == 0 and copy_valid:
+                elapsed = max(0.001, time.monotonic() - copy_started_at)
+                diag(
+                    "video_encoder_selected",
+                    message="Видеоряд успешно скопирован без перекодирования.",
+                    encoder_name="stream copy",
+                    command=copy_cmd,
+                    elapsed_sec=round(elapsed, 3),
+                    processing_speed_x=round(final_dur / elapsed, 3),
+                    output_size=os.path.getsize(copy_path),
+                )
+                return move_checked_result(copy_path)
+            if result.returncode != 0:
+                diag(
+                    "video_encoder_attempt_failed",
+                    level="warning",
+                    message="Копирование видеопотока завершилось с ненулевым кодом; будет перекодирование.",
+                    encoder_name="stream copy",
+                    command=copy_cmd,
+                    elapsed_sec=round(time.monotonic() - copy_started_at, 3),
+                    return_code=result.returncode,
+                    stderr_tail=(result.stderr or "")[-2000:],
+                )
+            if log:
+                reason = (result.stderr or "")[-600:].strip() if result.returncode != 0 else "созданный MP4 не прошёл проверку"
+                log(f"      ⚠️ stream copy не принят, будет перекодирование: {reason}")
+        except (CancelledError, FinalVideoSaveError):
+            raise
+        except Exception as exc:
             diag(
                 "video_encoder_attempt_failed",
                 level="warning",
-                message="Копирование видеопотока завершилось с ненулевым кодом; будет перекодирование.",
+                message="Копирование видеопотока завершилось исключением; будет перекодирование.",
                 encoder_name="stream copy",
                 command=copy_cmd,
-                elapsed_sec=round(time.monotonic() - copy_started_at, 3),
-                return_code=result.returncode,
-                stderr_tail=(result.stderr or "")[-2000:],
+                exception={"type": type(exc).__name__, "message": compact_exception(exc)},
             )
-        if log:
-            reason = (result.stderr or "")[-600:].strip() if result.returncode != 0 else "созданный MP4 не прошёл проверку"
-            log(f"      ⚠️ stream copy не принят, будет перекодирование: {reason}")
-    except (CancelledError, FinalVideoSaveError):
-        raise
-    except Exception as exc:
-        diag(
-            "video_encoder_attempt_failed",
-            level="warning",
-            message="Копирование видеопотока завершилось исключением; будет перекодирование.",
-            encoder_name="stream copy",
-            command=copy_cmd,
-            exception={"type": type(exc).__name__, "message": compact_exception(exc)},
-        )
-        if log:
-            log(f"      ⚠️ stream copy не сработал, будет перекодирование: {exc}")
+            if log:
+                log(f"      ⚠️ stream copy не сработал, будет перекодирование: {exc}")
 
     # CODEX-PHASE FM4 REENCODE_FALLBACK — validated H.264 encoder attempts
     base_cmd = [
@@ -695,6 +821,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
         "-i", input_video,
         "-i", russian_audio,
         "-filter_complex", filter_complex,
+        *(["-vf", burn] if burn else []),
         "-map", "0:V:0",
         "-map", "[aout]",
         "-map_metadata", "0",

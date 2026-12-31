@@ -146,14 +146,9 @@ class VideoTranslator(ProcessMixin, NetworkVoiceMixin, TranslationMixin, TTSMixi
         if not self.problem_cb:
             return
         try:
-            self.problem_cb(
-                event,
-                level=level,
-                message=message,
-                input_path=self.current_input_path,
-                stage=self.current_stage,
-                **details,
-            )
+            details.setdefault("input_path", self.current_input_path)
+            details.setdefault("stage", self.current_stage)
+            self.problem_cb(event, level=level, message=message, **details)
         except Exception:
             pass
 

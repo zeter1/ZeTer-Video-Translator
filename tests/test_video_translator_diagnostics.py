@@ -53,7 +53,8 @@ class ProblemLoggerTests(unittest.TestCase):
             self.assertNotEqual(first_dir, second_dir)
             for session_dir in (first_dir, second_dir):
                 self.assertEqual(
-                    {"events.jsonl", "problems.jsonl", "summary.json", "report.md", "manifest.json", "build_info.json", "system.json"},
+                    {"events.jsonl", "problems.jsonl", "summary.json", "report.md", "manifest.json",
+                     "build_info.json", "system.json", "files_summary.json", "quality.jsonl", "incidents.jsonl"},
                     {path.name for path in session_dir.iterdir()},
                 )
             self.assertTrue((directory / "README_FOR_CODEX.md").exists())

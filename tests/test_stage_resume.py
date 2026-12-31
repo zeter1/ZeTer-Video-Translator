@@ -175,8 +175,15 @@ class PipelineResumeTests(unittest.TestCase):
                 values = [value for value, _ in ui_progress[start:]]
                 self.assertEqual(values, sorted(values))
                 self.assertEqual(values[-1], 99)
-                self.assertIn((94, "Сборка MP4: 50.0% | 2x | осталось — | восстановлено 1/2"), ui_progress)
+                self.assertIn((94, "Запись видео: 50.0% | скорость записи видео 2x | осталось — | восстановлено 1/2"), ui_progress)
                 self.assertIn((99, "Сборка MP4: финальная запись | восстановлено 1/2"), ui_progress)
+                diagnostic("video_encode_progress", encoded_seconds=2.0, speed="25.7x")
+                self.assertEqual(ui_progress[-1][0], 99)
+                self.assertNotIn("100%", ui_progress[-1][1])
+                diagnostic("video_output_validation_started")
+                self.assertIn("Проверяю видео", ui_progress[-1][1])
+                diagnostic("video_publication", phase="publish")
+                self.assertEqual(ui_progress[-1], (99, "Сохраняю проверенное видео…"))
                 target.write_bytes(b"fixture published by mocked assembler")
                 return str(target)
             with patch.object(vt, "assemble_final_video", side_effect=assemble):
@@ -187,7 +194,7 @@ class PipelineResumeTests(unittest.TestCase):
             self.assertEqual(mocks["extract_audio_for_whisper"].call_count, 1)
             self.assertIn("asr_checkpoint_restored", events)
             self.assertIn("voice_checkpoint_restored", events)
-            self.assertIn((94, "Сборка MP4: 50.0% | 1x | осталось 00:01"), ui_progress)
+            self.assertIn((94, "Запись видео: 50.0% | скорость записи видео 1x | осталось 00:01"), ui_progress)
             self.assertFalse(list((root / "stages").rglob("*.wav")))
 
 

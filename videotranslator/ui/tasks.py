@@ -636,7 +636,7 @@ class UITasksMixin:
         if isinstance(windows, dict):
             windows.pop(str(task_id or ""), None)
 
-    def _retry_selected_task(self, task_id=None):
+    def _retry_selected_task(self, task_id=None, *, caption_change=None):
         task_id = task_id or self._selected_task_id()
         if not task_id:
             return
@@ -655,6 +655,14 @@ class UITasksMixin:
                 task["finished_at"] = ""
                 task["updated_at"] = _now_iso()
                 batch = task.get("batch_state") or {}
+                if caption_change:
+                    jid, style = caption_change
+                    items = [e for e in batch["files"] if e.get("external_job")==jid and e.get("status")!="succeeded"]
+                    if not items:
+                        self._task_queue_state = previous_state
+                        return False
+                    for item in items:
+                        item["subtitle_override"] = style
                 batch["status"] = "queued"
                 runtime = task.setdefault("runtime", {})
                 runtime.update({
@@ -677,6 +685,7 @@ class UITasksMixin:
             return
         self._refresh_tasks_view(select_task_id=task_id)
         self._schedule_task_dispatch(10)
+        return True
 
     def _remove_selected_task(self):
         task_id = self._selected_task_id()

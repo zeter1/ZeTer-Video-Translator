@@ -125,6 +125,7 @@ class FinalSaveFailureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             candidates = []
+            events = []
             def encode(cmd, **kwargs):
                 path = Path(cmd[-1])
                 if fail_copy and path.name == 'final_build_copy.mp4':
@@ -141,7 +142,12 @@ class FinalSaveFailureTests(unittest.TestCase):
                 with self.assertRaises(final_video.FinalVideoSaveError) as raised:
                     final_video.assemble_final_video('ffmpeg', 'ffprobe', 'source.mp4', 'voice.wav',
                         str(root / 'out.mp4'), directory, 2., False, 0,
-                        pause_plan=[{'at': 1., 'duration': .5}] if pause else [], final_dur=2.5 if pause else 2.)
+                        pause_plan=[{'at': 1., 'duration': .5}] if pause else [], final_dur=2.5 if pause else 2.,
+                        diagnostic=lambda event, **info: events.append((event, info)))
+            self.assertEqual(events[-1][0], 'video_publication_failed')
+            self.assertEqual(events[-1][1]['phase'], 'publish')
+            self.assertTrue(events[-1][1]['candidate_retained'])
+            self.assertEqual(events[-1][1]['error_type'], 'PermissionError')
             self.assertEqual(runner.call_count, 2 if fail_copy else 1,
                              'saving failure must not start another encoder')
             self.assertEqual(Path(raised.exception.candidate_path), candidates[0])

@@ -57,6 +57,79 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.tr.build_timeline.call_args.args[0][0]["translated"], "Слово")
         self._assemble_with_mixer_settings.assert_called_once()
 
+    def test_panel_rebuild_uses_snapshot_and_rejects_stale_preview(self):
+        from videotranslator.ui.qwen import Panel
+        self.assertIs(self.run_job(), WAITING)
+        store, video = next(iter(registry(self.root).values()))
+        s = store.read()
+        store.edit_translations({x.id: "Перевод" for x in s.manifest.segments}, video, 0)
+        s = store.confirm(video, 1)
+        jid = s.manifest.job_id
+        panel = object.__new__(Panel)
+        panel.app = Mock()
+        panel.owner = None
+        panel.desktop = Mock()
+        panel.win = Mock()
+        panel.history = panel.visible = True
+        panel.busy = False
+        panel.finished = {jid}
+        panel.table = Mock()
+        panel.table.selection.return_value = (jid,)
+        panel.rows = {jid:(store, video, s, {})}
+        panel.replay_source = ("task",0,jid)
+        settings = {"voice":"old", "subtitles":{"mode":"dub"}}
+        batch = dict(settings=settings,output_dir=str(self.root),files=[dict(external_job=jid,status="succeeded")])
+        panel.app._task_snapshot.return_value = dict(batch_state=batch)
+        panel.tasks = lambda: []
+        panel.post = Mock()
+        panel.refresh = Mock()
+        panel.work = lambda f,args,done: done(f(*args))
+        panel.command(["captionPreview",[jid]])
+        payload = panel.desktop.post.call_args.args[1]
+        self.assertEqual(payload["lines"][0], [0,2000,"Перевод"])
+        request = dict(id=jid,generation=s.generation+1,style={"mode":"orig","opacity":58})
+        with patch("videotranslator.ui.qwen.messagebox.askyesno", return_value=True):
+            panel.command(["captionBuild", request])
+            panel.app._enqueue_batch_task.assert_not_called()
+            request["generation"] = s.generation
+            panel.command(["captionBuild", request])
+        new = panel.app._enqueue_batch_task.call_args.args[0]
+        self.assertEqual(new["files"][0]["external_job"], jid)
+        self.assertTrue(new["settings"]["reuse_translation"])
+        self.assertEqual(new["settings"]["subtitles"]["opacity"], 58)
+        self.assertEqual(new["settings"]["subtitles"]["mode"], "orig")
+        self.assertEqual(settings["subtitles"], {"mode":"dub"})
+
+    def test_rebuild_uses_confirmed_phrases_and_skips_voice_for_original(self):
+        self.assertIs(self.run_job(), WAITING)
+        store, video = next(iter(registry(self.root).values()))
+        s = store.read()
+        store.edit_translations({x.id: "Перевод" for x in s.manifest.segments}, video, 0)
+        store.confirm(video, 1)
+        with patch.object(Job, "require_voice") as voice:
+            for mode in ("orig", "both", "dub"):
+                self.assertTrue(self.tr.process(*self.args, external=True, reuse_translation=True,
+                                                subtitles={"mode": mode}), self.logs[-4:])
+                assembly = self._assemble_with_mixer_settings.call_args.kwargs
+                if mode == "orig":
+                    voice.assert_not_called()
+                    self.tr.build_timeline.assert_not_called()
+                    self.assertFalse(assembly["pause_plan"])
+                if mode == "dub":
+                    self.assertNotIn("caption_spec", assembly)
+                else:
+                    style, rows, lang = assembly["caption_spec"]
+                    self.assertEqual((style["mode"], lang), (mode, "ru"))
+                    self.assertEqual([x["translated"] for x in rows], ["Перевод"] * 2)
+            self.assertEqual(voice.call_count, 2)
+        self.assertEqual(self.transcribe_video.call_count, 1)
+        self.tr.translate_records_batch.assert_not_called()
+        self.source.write_bytes(b"changed")
+        self.assertFalse(self.tr.process(*self.args, external=True, reuse_translation=True,
+                                         subtitles={"mode":"orig"}))
+        self.assertEqual(self._assemble_with_mixer_settings.call_count, 3)
+        self.assertEqual(self.transcribe_video.call_count, 1)
+
     def test_edge_assembly_requires_fresh_consent_for_confirmed_text(self):
         args = (*self.args[:2], "ru-RU-SvetlanaNeural", *self.args[3:])
         def run():
@@ -188,6 +261,7 @@ class WorkflowTests(unittest.TestCase):
     def test_worker(self):
         from test_task_queue_pass12 import BatchWorkerPass12Tests
         app = BatchWorkerPass12Tests.Harness()
+        app.problem_logger = Mock(session_id="20261231_230000_123456_555")
         other = self.root/"b.mp4"
         other.write_bytes(b"second")
         batch = vt.create_batch_recovery_state([str(self.source), str(other)], str(self.root), {})
@@ -196,6 +270,7 @@ class WorkflowTests(unittest.TestCase):
                 batch_worker, "VideoTranslator", return_value=self.tr):
             app._worker(batch, str(self.root), "voice", "base", False, 15, {}, False, {})
         self.assertEqual(batch["status"], WAITING.value, app.problems[-2:])
+        self.assertEqual(batch["diagnostic_session_id"], app.problem_logger.session_id)
         self.assertEqual(len(registry(self.root)), 2)
         task = tasks.create_translation_task(batch)
         task["status"] = WAITING.value

@@ -13,6 +13,6 @@ function box(name,title,content,foot='',cls='',focus=''){
  opened=name;$dlg.className=cls;$dlg.innerHTML=`<header class="dt"><h2 id="boxTitle">${title}</h2>${ib('close','Закрыть','X')}</header><div class="dc">${content}</div>${foot?`<div class="db">${foot}</div>`:''}`
  if(!$dlg.open)$dlg.showModal();$dlg.scrollTop=0;($(focus||'[data-a="close"]',$dlg)||$('button',$dlg))?.focus({preventScroll:true})
 }
-function closeBox(focus=true){if(!$dlg.open)return;if(opened==='movie')closeMovie();if(opened==='exchange')send('exchange','dismiss');opened='';$dlg.close();$dlg.replaceChildren();if(focus){const el=(opener&&$(opener,$('#shell')))||$('h1');el?.focus({preventScroll:true})}}
+function closeBox(focus=true){if(!$dlg.open)return;if(opened==='captions'&&captionDialog)return capBack();if(opened==='movie')closeMovie();if(opened==='exchange')send('exchange','dismiss');opened='';$dlg.close();$dlg.replaceChildren();if(focus){const el=(opener&&$(opener,$('#shell')))||$('h1');el?.focus({preventScroll:true})}}
 function confirmBox(title,body,actName,v,label,cls='primary'){box('confirm',title,`<div class="stack">${body}</div>`,btn('close','Назад')+btn(actName,label,'',v,cls),'','[data-a="close"].btn')}
 const finishBox=(t='Готово')=>btn('close',t,'','','primary')

@@ -5,7 +5,7 @@ import threading
 import tkinter as tk
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import time
 
 from videotranslator.ui.qwen import Panel
@@ -45,7 +45,7 @@ class QwenPanelTests(unittest.TestCase):
         self.root = tk.Tk()
         self.addCleanup(self.root.destroy)
         self.root.withdraw()
-        app = SimpleNamespace(root=self.root, _task_queue_state={"tasks":[]})
+        app = SimpleNamespace(root=self.root, _problem=Mock(), _task_queue_state={"tasks":[]})
         self.panel = p = Panel(app, base)
         self.settle()
         for key in ("Скачать задание на перевод Qwen", "Скачать задание на перевод ChatGPT/CODEX", "Вставить JSON из буфера обмена",
@@ -57,6 +57,8 @@ class QwenPanelTests(unittest.TestCase):
                 "videotranslator.ui.qwen.messagebox.askyesno", return_value=True):
             p.buttons["Загрузить выполненное задание"].invoke()
             self.settle()
+        self.assertEqual([c.args[0] for c in app._problem.call_args_list],
+                         ["external_ai_import_validated", "external_ai_import_applied"])
         self.assertEqual([x.read().status for x in stores], ["READY_FOR_REVIEW"]*2)
         self.assertTrue(all("3 из 3" in p.table.item(k, "values") for k in p.table.get_children()))
         p.refresh()

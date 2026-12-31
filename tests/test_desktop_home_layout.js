@@ -13,6 +13,12 @@ const state={},active=()=>null,voices=()=>[
  {id:'piper-irina-ru',engine:'piper',name:'Ирина',ok:false},
  {id:'edge0',engine:'edge',name:'Edge',ok:true}];
 `,ctx)
+vm.runInContext(`
+const document={createElement:()=>({getContext:()=>({})}),addEventListener:()=>{}}
+class ResizeObserver{}
+s.subtitles={mode:'dub',format:'burn',size:52,x:50,y:87,box:true,opacity:58,lines:2,stroke:2}
+`,ctx)
+vm.runInContext(fs.readFileSync('videotranslator/ui/desktop/assets/captions.js','utf8'),ctx)
 vm.runInContext(fs.readFileSync('videotranslator/ui/desktop/assets/home.js','utf8'),ctx)
 const page=vm.runInContext('home()',ctx)
 assert(page.includes('silero-baya-ru')&&!page.includes('piper-irina-ru')&&page.includes('edge0'))
@@ -22,6 +28,12 @@ assert(!page.includes('<details'))
 assert(!page.includes('data-a="sound"'))
 assert(page.indexOf('Исходные видео')<page.indexOf('Параметры перевода'))
 assert(page.includes('data-k="lang"'))
+const sub=vm.runInContext("s.subtitles.mode='orig';options()",ctx)
+assert(sub.includes('Прозрачность подложки')&&sub.includes('data-alpha>42%'))
+assert(sub.includes('data-cap="size"')&&sub.includes('data-a="capOpen"'))
+assert(!sub.includes('data-k="local"'))
+assert(vm.runInContext("s.subtitles.mode='both';options()",ctx).includes('data-k="local"'))
+vm.runInContext("s.subtitles.mode='dub'",ctx)
 assert(!page.includes('data-k="mixPreset"'))
 assert(!page.includes('Баланс звука'))
 assert(!page.includes('data-k="mixDuck"'))

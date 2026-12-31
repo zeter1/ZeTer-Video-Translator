@@ -6,6 +6,7 @@ from collections import Counter
 import faulthandler
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
 import platform
@@ -24,7 +25,8 @@ REPOSITORY = "https://github.com/zeter1/ZeTer-Video-Translator"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 SESSION = re.compile(r"^session_[0-9]{8}_[0-9]{6}_[0-9]{6}_[0-9]+$")
 DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-FILES = ("manifest.json", "summary.json", "system.json", "build_info.json",
+FILES = ("manifest.json", "summary.json", "diagnostic_health.json", "system.json", "build_info.json",
+         "files_summary.json", "incidents.jsonl", "quality.jsonl",
          "problems.jsonl", "lifecycle.json", "tasks_state.json", "fatal_python.log", "observer.jsonl", "events.jsonl")
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_EXPORT_BYTES = 64 * 1024 * 1024
@@ -55,8 +57,8 @@ def caller_location():
                 break
             location = source_location(frame.f_code.co_filename, frame.f_code.co_name, frame.f_lineno)
             if location and not location["file"].startswith("videotranslator/diagnostics/") and not (
-                location["file"] == "videotranslator/ui/app.py" and location["function"] == "_problem"
-            ):
+                location["function"] in {"_problem", "_emit_problem"} and location["file"] in {
+                    "videotranslator/ui/app.py", "videotranslator/pipeline/translator.py"}):
                 return location
             frame = frame.f_back
         return {}
@@ -295,6 +297,8 @@ class DiagnosticObserver:
     def __init__(self, logger, *, interval=15, hang_seconds=30, clock=time.monotonic):
         self.root_dir = Path(logger.root_dir)
         self.session = "session_" + logger.session_id
+        self.progress = getattr(logger, "progress_probe", None)
+        self.last_progress = None
         self.interval = max(1, interval)
         self.hang_seconds = max(1, hang_seconds)
         self.clock = clock
@@ -407,6 +411,16 @@ class DiagnosticObserver:
             event = "ui_responsive_again"
             self.hang_reported = False
         extra["queue_snapshot_status"] = self._queue_snapshot_status
+        if self.progress:
+            current = self.progress.sample()
+            prior = self.last_progress
+            if current:
+                extra["processing"] = current
+                if (prior and current["run_id"] == prior["run_id"] and
+                        current["operation_sequence"] == prior["operation_sequence"] and
+                        "output_size" in current and "output_size" in prior):
+                    current["output_growth_bytes"] = current["output_size"] - prior["output_size"]
+            self.last_progress = current
         snapshot_json = self._queue_snapshot_json
         if snapshot_json is not None:
             try:
@@ -441,11 +455,50 @@ class DiagnosticObserver:
 
 
 PRIVATE_KEYS = {"source_preview", "preview", "source_text", "translated_text", "transcript",
+                "response_preview", "raw_text", "translation", "input_text", "output_text",
                 "transcription", "translation_text", "raw_response", "invalid_samples",
                 "glossary", "pronunciation", "prompt", "text", "source", "translated"}
 
 
-def share_text(value):
+MEDIA = re.compile(r"(?i)\.(?:mp4|m4v|mov|mkv|avi|wmv|webm|flv|mpe?g|ts|mts|m2ts|3gp|vob|wav|mp3|m4a|srt|ass)(?!\w)")
+LOCAL_PATH = re.compile(r"""(?i)(?:[a-z]:[\\/]|\\\\|//[^/\s]|(?<![\w.:/])/(?!/))[^"'\r\n<>|]*""")
+
+
+class ExportAliases:
+    """Ephemeral. Never resolve a path from evidence against the host filesystem."""
+    def __init__(self):
+        self.names = {}
+        self.inputs = {}
+
+    def register(self, details):
+        path, video = details.get("input_path"), details.get("video_id")
+        if isinstance(path, str) and path and re.fullmatch(r"VIDEO_\d{3,}", str(video)):
+            self.inputs[ntpath.normcase(ntpath.normpath(path))] = video
+
+    def alias(self, value):
+        normalized = ntpath.normcase(ntpath.normpath(value.strip(" \"'")))
+        if normalized in self.inputs:
+            return self.inputs[normalized]
+        if len(self.names) >= 10000 and normalized not in self.names:
+            return "<path>"
+        prefix = "FILE" if self.inputs or not MEDIA.search(value) else "VIDEO"
+        return self.names.setdefault(normalized, f"{prefix}_{len(self.names)+1:03d}")
+
+    def text(self, value):
+        text = redact_diagnostic_text(value, max_len=30000)
+        if not (LOCAL_PATH.search(text) or MEDIA.search(text)):
+            return text
+        if "\n" not in text and "\r" not in text and (
+                ntpath.isabs(text) or MEDIA.search(text) and MEDIA.search(text).end() == len(text)):
+            return self.alias(text)
+        # A partial filename in an arbitrary error line is ambiguous. Retain safe neighbouring lines.
+        return "\n".join("<path omitted>" if LOCAL_PATH.search(line) or MEDIA.search(line) else line
+                         for line in text.splitlines())
+
+
+def share_text(value, aliases=None):
+    if aliases:
+        return aliases.text(value)
     text = redact_diagnostic_text(value, max_len=30000)
     home = str(Path.home())
     if home and home not in ("/", "\\"):
@@ -455,15 +508,27 @@ def share_text(value):
     return text
 
 
-def share_value(value):
+def share_value(value, aliases=None):
+    aliases = aliases or ExportAliases()
     if isinstance(value, dict):
-        return {key: ("<omitted>" if key.lower() in PRIVATE_KEYS or
-                      re.search(r"(?i)password|secret|token|api.?key|authorization|cookie", key)
-                      else share_value(item)) for key, item in value.items()}
+        result = {}
+        for key, item in value.items():
+            if key.lower() in PRIVATE_KEYS or re.search(r"(?i)password|secret|token|api.?key|authorization|cookie", key):
+                clean = "<omitted>"
+            elif isinstance(item, str) and item and (key.lower() in ("path", "filename", "basename", "file_name")
+                    or key.lower().endswith(("_path", "_dir", "_filename"))):
+                clean = aliases.alias(item)
+            else:
+                clean = share_value(item, aliases)
+            safe_key = aliases.text(key)
+            if safe_key in result:
+                safe_key = f"<redacted key {len(result)+1}>"
+            result[safe_key] = clean
+        return result
     if isinstance(value, list):
-        return [share_value(item) for item in value]
+        return [share_value(item, aliases) for item in value]
     if isinstance(value, str):
-        return share_text(value)
+        return share_text(value, aliases)
     return value
 
 
@@ -558,14 +623,36 @@ def export_diagnostics(root, session_id, destination):
         raise ValueError("Invalid diagnostic session identifier")
     if destination.exists():
         raise FileExistsError(destination)
+    from .files import _linked
     folders = [p / session for p in sorted(root.iterdir())
-               if DAY.fullmatch(p.name) and p.is_dir() and not p.is_symlink()]
-    folders = [p for p in folders if p.is_dir() and not p.is_symlink()]
+               if DAY.fullmatch(p.name) and p.is_dir() and not _linked(p)]
+    folders = [p for p in folders if p.is_dir() and not _linked(p)]
     if not folders:
         raise FileNotFoundError("No matching diagnostic session")
     manifest = {"session_id": session_id, "included": [], "omitted": [], "incomplete_jsonl_lines": 0,
                 "privacy": "Best-effort redaction; inspect before sharing. No raw media or task archives."}
     remaining = MAX_EXPORT_BYTES
+    aliases = ExportAliases()
+    # Seed aliases from the first event of each file, before processing summaries or commands.
+    budget = MAX_EXPORT_BYTES
+    for folder in folders:
+        path = folder / "events.jsonl"
+        if not path.is_file() or path.is_symlink() or budget <= 0:
+            continue
+        try:
+            with path.open("rb") as stream:
+                while budget > 0:
+                    line = stream.readline(min(MAX_LINE_BYTES + 1, budget))
+                    if not line:
+                        break
+                    budget -= len(line)
+                    if b'"video_id"' in line and b'"input_path"' in line:
+                        try:
+                            aliases.register(json.loads(line).get("details") or {})
+                        except (ValueError, AttributeError, RecursionError, TypeError):
+                            continue
+        except OSError:
+            continue  # The export pass below reports any unreadable artifact.
     created = False
     try:
         with zipfile.ZipFile(destination, "x", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -595,7 +682,7 @@ def export_diagnostics(root, session_id, destination):
                         if name == "fatal_python.log":
                             if not raw:
                                 continue
-                            data = share_text(raw.decode("utf-8", errors="replace")).encode("utf-8")
+                            data = share_text(raw.decode("utf-8", errors="replace"), aliases).encode("utf-8")
                             if len(data) < len(raw):
                                 manifest["omitted"].append({"file": label, "reason": "fatal_text_redacted_or_truncated"})
                         elif name.endswith(".jsonl"):
@@ -604,12 +691,12 @@ def export_diagnostics(root, session_id, destination):
                                 try:
                                     if len(line) > MAX_LINE_BYTES:
                                         raise ValueError("oversized line")
-                                    lines.append(json.dumps(share_value(json.loads(line)), ensure_ascii=False))
+                                    lines.append(json.dumps(share_value(json.loads(line), aliases), ensure_ascii=False))
                                 except (ValueError, UnicodeError, RecursionError):
                                     manifest["incomplete_jsonl_lines"] += 1
                             data = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
                         else:
-                            data = json.dumps(share_value(json.loads(raw)), ensure_ascii=False, indent=2).encode("utf-8")
+                            data = json.dumps(share_value(json.loads(raw), aliases), ensure_ascii=False, indent=2).encode("utf-8")
                         if len(data) > limit:
                             manifest["omitted"].append({"file": label, "reason": "sanitized_size_budget"})
                             continue
@@ -630,6 +717,8 @@ def export_diagnostics(root, session_id, destination):
             included_names = {Path(item["file"]).name for item in manifest["included"]}
             required = {"manifest.json", "summary.json", "problems.jsonl", "events.jsonl", "build_info.json", "system.json"}
             optional = {"observer.jsonl", "lifecycle.json", "tasks_state.json", "fatal_python.log"}
+            if included_names.intersection({"files_summary.json", "incidents.jsonl", "quality.jsonl"}):
+                required.update({"files_summary.json", "incidents.jsonl", "quality.jsonl"})
             manifest["diagnostic_coverage"] = {
                 "required_missing": sorted(required - included_names),
                 "optional_missing": sorted(optional - included_names),

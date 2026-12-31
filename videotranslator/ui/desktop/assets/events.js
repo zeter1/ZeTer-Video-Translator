@@ -17,7 +17,8 @@ document.addEventListener('keydown',e=>{
 $dlg.addEventListener('cancel',e=>{e.preventDefault();closeBox()})
 const updates={
  state:showState,form:settingsChanged,status:refreshStatus,
- exchange:showExchange,exchangeDone:()=>{if(opened==='exchange')closeBox();go('queue');note('Перевод подтверждён. Следите за озвучкой и сборкой здесь.')},
+ captionPreview:p=>{if(opened==='exchange')capShow({...p,exchange:lastExchange})},
+ exchange:showExchange,exchangeDone:()=>{if(opened==='exchange')closeBox();go('queue');note('Перевод подтверждён. Ход сборки появится в очереди.')},
  files:files=>{
    s.files=files
    if(!files.some(f=>f.id===s.current))s.current=files[0]?.id||''

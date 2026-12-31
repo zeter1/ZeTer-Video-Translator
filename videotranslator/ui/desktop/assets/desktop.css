@@ -92,3 +92,47 @@ dialog .dc:has(.player){padding-top:10px}
 .studio .source .drop{min-height:clamp(180px,30vh,300px)}
 .studio .setup .folder{white-space:normal}
 .studio .setup .launch{width:100%}
+
+/* Translated captions. The controls sit outside the display aperture while editing. */
+.cap-settings,.cap-format{gap:13px}
+.cap-modes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.cap-choice{display:flex;align-items:center;gap:8px;min-height:44px;background:var(--field);border:1px solid var(--line);border-radius:11px;padding:10px 12px;font-weight:500;font-size:14px}
+.cap-choice>span{border-radius:50%;width:15px;height:15px;flex:none;border:1px solid var(--faint)}
+.cap-choice[aria-pressed=true]{border-color:var(--outline);color:var(--accent);background:var(--soft)}
+.cap-choice[aria-pressed=true]>span{background:white;border:4px solid var(--btn)}
+.cap-choice:hover:not(:disabled){border-color:var(--accent)}
+.cap-pair{display:grid;gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.cap-pair input:not([type=range]),.cap-pair select{width:100%;height:39px;border-radius:10px;border:1px solid var(--line);background:var(--field);color:var(--text);padding:4px 10px;font-size:14px}
+.cap-pair select{padding-right:25px}
+.cap-pair input[type=color]{cursor:pointer;padding:4px}
+.cap-pair input:invalid{border-color:var(--red)}
+.cap-format .line{padding:0;border-bottom:none;gap:8px}
+.cap-format .switch{flex-shrink:0}
+.cap-short{display:none;gap:8px}
+.cap-edit+.cap-short{display:flex}
+dialog.cap-modal{width:min(1170px,96vw)}
+.cap-grid{display:grid;gap:20px;grid-template-columns:minmax(0,1fr) minmax(290px,32%);align-items:start}
+.cap-film{position:sticky;top:0;gap:12px}
+.cap-modal .cap-modes{grid-template-columns:1fr}
+.cap-modal .cap-settings,.cap-modal .cap-format{gap:11px}
+.cap-modal .cap-settings .field{gap:5px}
+.cap-modal .cap-settings .selectwrap,.cap-modal .cap-settings select{width:100%}
+.cap-modal .cap-choice{min-height:36px;padding:8px 11px}
+.cap-modal .db{position:sticky;bottom:0;background:var(--panel);z-index:5;flex-wrap:wrap}
+.cap-modal .db .btn{max-width:100%;white-space:normal}
+.cap-empty{aspect-ratio:16/9;display:grid;place-items:center;background:var(--base);border-radius:12px;color:var(--muted);padding:15px}
+.player.cap-edit .over{display:none}
+.player.cap-edit .art{bottom:47px}
+.player.cap-edit .playerfoot{padding:6px 12px;background:#11131b}
+.player.cap-edit .mediaError{top:3%;pointer-events:none}
+.cap-plane{position:absolute;pointer-events:none;z-index:2}
+.cap-label{position:absolute;transform:translate(-50%,-50%);white-space:pre;text-align:center;line-height:1.26;font-weight:700;touch-action:none;user-select:none;cursor:move;pointer-events:auto;paint-order:stroke fill;outline:1px dashed #ffffffbb;outline-offset:1px;width:max-content;max-width:100%;border-radius:.08em}
+.cap-label:focus-visible,.cap-label:hover{outline:2px solid #baacff}
+.cap-text{pointer-events:none}
+.cap-label [data-grip]{position:absolute;width:18px;height:18px;display:grid;place-items:center;touch-action:none}
+.cap-label [data-grip]:before{content:'';width:9px;height:9px;border-radius:3px;background:white;border:2px solid #795bef;box-shadow:0 1px 3px #0007}
+[data-grip^=n]{top:-10px}[data-grip^=s]{bottom:-10px}[data-grip$=e]{right:-10px}[data-grip$=w]{left:-10px}
+[data-grip=nw],[data-grip=se]{cursor:nwse-resize}[data-grip=ne],[data-grip=sw]{cursor:nesw-resize}
+@media(max-width:900px){.cap-grid{grid-template-columns:minmax(0,1fr)}.cap-film{position:static}.cap-grid .cap-modes,.cap-modes{grid-template-columns:1fr}}
+@media(max-width:480px){.cap-modal .dc{padding:12px}.cap-pair{grid-template-columns:1fr}.cap-edit .controlset{gap:4px}.cap-modal .db .btn{width:100%}.cap-modal .db{position:static}.cap-modal .player{aspect-ratio:1.35}}
+@media(forced-colors:active){.cap-choice[aria-pressed=true]{border:2px solid Highlight}.cap-label [data-grip]:before{background:ButtonText;border-color:Canvas}}

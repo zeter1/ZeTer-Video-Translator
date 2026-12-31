@@ -68,6 +68,10 @@ Compatibility wrappers are not owners. `CODE_MAP v3` has one canonical `primary_
 
 Facades: `pipeline/translator.py`, `pipeline/timeline.py`, `pipeline/tts.py`, `ui/batch.py`, `ui/review.py`, `media/video.py`, `diagnostics/problem_reporting.py`.
 
+For assembly or 99% failures, read `docs/DIAGNOSTIC_EVIDENCE.md` and check the matching session and file. Compare `summary.json` fields `last_failed_assembly` and `assemblies` with `problems.jsonl` by sequence. Check for `diagnostic_health.json` before inferring that an event was absent.
+
+For any reported problem follow [the diagnostic read order](docs/DIAGNOSTIC_EVIDENCE.md#session-diagnostics-schema-6). Match build, session, video and attempt. Check the first failure, recovery evidence, final file state and integrity separately. Compare the same scenario after the change. Use measured repeated incidents and stage durations for improvement proposals. Never infer a cause solely from an issue card or a quiet heartbeat.
+
 ## Compatibility / data safety
 
 Keep historical `import video_translator as vt` and monkeypatch compatibility via `public_api.py` + `core/compat_bridge.py`.

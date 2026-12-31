@@ -250,6 +250,22 @@ def run_subprocess(cmd: list, timeout: int, log=None, cancel_event=None,
         output_high_water = 0
         finished_encoding = False
         duration = None
+
+        def encode_timeout(reason, seconds, stdout, stderr):
+            if heartbeat_cb and progress_path is not None:
+                now = time.monotonic()
+                try:
+                    heartbeat_cb("video_encode_timeout", level="warning", failure_kind=reason,
+                                 timeout_sec=seconds, elapsed_sec=round(now-started_at, 2),
+                                 stalled_sec=round(now-last_advance, 2), near_end=finished_encoding,
+                                 frame=high_water[0], encoded_seconds=high_water[1]/1_000_000,
+                                 output_size=output_high_water,
+                                 stderr_tail=redact_diagnostic_text((stderr or "")[-1500:], max_len=1500))
+                except Exception:
+                    # Always propagate the actual timeout even if diagnostics are unavailable.
+                    pass
+            raise subprocess.TimeoutExpired(cmd, seconds, output=stdout, stderr=stderr)
+
         if progress_path is not None:
             try:
                 duration = float(cmd[cmd.index("-t") + 1])
@@ -267,7 +283,7 @@ def run_subprocess(cmd: list, timeout: int, log=None, cancel_event=None,
                 if remaining <= 0:
                     process.kill()
                     stdout, stderr = process.communicate()
-                    raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr)
+                    encode_timeout("deadline", timeout, stdout, stderr)
                 wait_time = min(0.25, remaining)
             else:
                 wait_time = 0.25
@@ -309,7 +325,7 @@ def run_subprocess(cmd: list, timeout: int, log=None, cancel_event=None,
                     stdout, stderr = process.communicate()
                     if log:
                         log("      ⚠️ FFmpeg: 10 минут без продвижения кадров или размера файла.")
-                    raise subprocess.TimeoutExpired(cmd, 600, output=stdout, stderr=stderr)
+                    encode_timeout("no_progress", 600, stdout, stderr)
             if (log or heartbeat_cb) and now - last_heartbeat_at >= 60:
                 executable = os.path.basename(str(cmd[0])) if cmd else "процесс"
                 elapsed = int(now - started_at)

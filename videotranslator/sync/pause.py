@@ -164,7 +164,7 @@ def make_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: fl
                                   final_dur: float, keep_original: bool,
                                   orig_vol_pct: int, audio_stream_index: int | None = None,
                                   duck_original: bool = False, video_fps: float | None = None,
-                                  *, audio_only: bool = False, mix_plan=None) -> str:
+                                  *, audio_only: bool = False, mix_plan=None, caption_filter="") -> str:
     """
     Создаёт filter_complex_script для ffmpeg.
     Видео расширяется стоп-кадрами, оригинальный фон — тишиной в местах стоп-кадров,
@@ -290,10 +290,11 @@ def make_filter_script_for_pauses(temp_dir: str, pause_plan: list, video_dur: fl
             )
             video_labels[0] = "[vlead]"
 
+        render = "," + caption_filter if caption_filter else ""
         if len(video_labels) == 1:
-            lines.append(f"{video_labels[0]}format=yuv420p[vout]")
+            lines.append(f"{video_labels[0]}format=yuv420p{render}[vout]")
         else:
-            lines.append("".join(video_labels) + f"concat=n={len(video_labels)}:v=1:a=0,format=yuv420p[vout]")
+            lines.append("".join(video_labels) + f"concat=n={len(video_labels)}:v=1:a=0,format=yuv420p{render}[vout]")
 
     # sidechaincompress can finish at different block boundaries when the
     # original and translated streams reach EOF at different sample counts.

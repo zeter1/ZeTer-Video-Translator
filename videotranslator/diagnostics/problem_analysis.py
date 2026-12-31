@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from videotranslator.core.io import atomic_write_json
 from videotranslator.core.diagnostics import compact_exception, diagnostic_signature_value, redact_diagnostic_text
 
 
@@ -15,9 +16,12 @@ class ProblemAnalysisMixin:
     def _problem_family(event: str, details: dict) -> str:
         exception = details.get("exception") if isinstance(details.get("exception"), dict) else {}
         category = str(exception.get("category") or "")
+        event_lower = event.lower()
+        if event_lower in {"video_encode_timeout", "fragment_timeout"} or (
+                details.get("stage") == "final_video_assembly" and category == "timeout"):
+            return "external_process"
         if category:
             return category
-        event_lower = event.lower()
         command = details.get("command")
         if isinstance(command, dict):
             command = command.get("items") or []
@@ -26,6 +30,10 @@ class ProblemAnalysisMixin:
             return "external_ai_exchange"
         if event_lower.startswith("whisper_"):
             return str(details.get("failure_kind") or "whisper_model")
+        if event_lower.startswith(("fragment_", "video_encode", "ffmpeg_", "ffprobe_")):
+            return "external_process"
+        if event_lower.startswith("video_publication"):
+            return "file_pipeline"
         if any(word in event_lower for word in ("network", "timeout", "connection", "http")):
             return "network"
         if "validation" in event_lower and any(word in event_lower for word in ("video", "media", "output")):
@@ -72,10 +80,31 @@ class ProblemAnalysisMixin:
         encoded = json.dumps(basis, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8", errors="replace")).hexdigest()[:20]
 
+    @staticmethod
+    def _scoped_signature(fingerprint, details):
+        key = details.get("run_id") or [details.get(k) for k in (
+            "task_id", "batch_id", "job_id", "file_index", "input_path")]
+        return hashlib.sha256(json.dumps([fingerprint, key], ensure_ascii=False).encode(
+            "utf-8", errors="replace")).hexdigest()[:20]
+
 
     def _record_artifact_error_locked(self, artifact: str, exc: Exception):
-        errors = self._summary["diagnostics_quality"]["artifact_write_errors"]
-        item = {"artifact": artifact, "error": compact_exception(exc)}
+        quality = self._summary["diagnostics_quality"]
+        errors = quality["artifact_write_errors"]
+        item = {"artifact": artifact, "error": type(exc).__name__,
+                "errno": getattr(exc, "errno", None), "winerror": getattr(exc, "winerror", None)}
+        quality["write_failures"] = int(quality.get("write_failures", 0)) + 1
+        quality["integrity"] = "degraded"
+        quality["last_write_failure_sequence"] = self.sequence
+        # A failed summary cannot record its own failure. Write one bounded,
+        # independent marker without the exception message or any file paths.
+        if not errors or errors[-1] != item or quality["write_failures"] % 100 == 0:
+            try:
+                atomic_write_json(self.session_dir / "diagnostic_health.json", {
+                    "session_id": self.session_id, "sequence": self.sequence, "incomplete": True,
+                    "write_failures_at_snapshot": quality["write_failures"], **item})
+            except Exception:
+                quality["health_marker_failed"] = True
         if not errors or errors[-1] != item:
             errors.append(item)
             del errors[:-10]
@@ -117,9 +146,12 @@ class ProblemAnalysisMixin:
                 "will_retry", "worker_still_running", "socket_timeout_sec", "error", "expected_sha256",
                 "observed_sha256", "progress_verified", "action",
                 "source_length", "source_sha256", "source_preview", "source_location",
-                "task_id", "job_id", "batch_id", "operation_id",
+                "task_id", "job_id", "batch_id", "operation_id", "run_id", "video_id",
                 "invalid_count", "rejected_checkpoint_entries", "new_segments", "repeated", "partial", "conflicts", "missing_segments", "jobs",
-                "elapsed_sec", "timeout_sec", "ffmpeg_completed_ok",
+                "elapsed_sec", "timeout_sec", "ffmpeg_completed_ok", "phase", "winerror", "error_type",
+                "candidate_retained", "candidate_bytes", "temp_free_bytes", "destination_free_bytes",
+                "speed", "effective_speed_limit", "pause_extra_sec", "processing_percent", "encode_percent",
+                "near_end", "stalled_sec", "output_size", "encoded_seconds", "frame", "fragment_index",
                 "expected_video_duration_sec", "expected_audio_duration_sec",
                 "source_video_fps", "pause_count", "raw_pause_total_sec",
                 "effective_video_pause_sec", "pause_frame_quantization_delta_sec",
@@ -189,6 +221,18 @@ class ProblemAnalysisMixin:
                 "code_search": ["TranslationMixin.translate_records_batch", "translation_provider_circuit_opened", "translation_provider_probe_failed", "ReusableGoogleTranslator"],
                 "recommended_fix": "Сначала переключить Google endpoint (JSON GTX ↔ mobile/deep-translator) и продолжить на здоровом маршруте. Только если оба endpoint недоступны: не делать поштучный fan-out, использовать pacer, cooldown, один probe, checkpoint и раннее безопасное завершение.",
                 "verification": "Подменить основной endpoint TooManyRequests и убедиться, что тот же сегмент завершается через резервный endpoint без 60-секундного cooldown. Затем отключить оба endpoint: число реальных запросов остаётся ограниченным, остальные сегменты откладываются без fan-out.",
+            },
+            "video_publication": {
+                "likely_cause": "Сбой при сохранении проверенного видео. Причину уточняют этап и код ошибки системы.",
+                "code_search": ["move_checked_result", "publish_video_candidate", "record_publication", "file_proof"],
+                "recommended_fix": "Сверить phase, winerror, errno, размер и свободное место. Проверить, остался ли готовый файл и совпадает ли он с записью в очереди.",
+                "verification": "Проверить занятый путь, отказ записи и повторное сохранение без перезаписи чужого результата.",
+            },
+            "video_assembly_timeout": {
+                "likely_cause": "Сработал общий лимит времени или контроль отсутствия продвижения при сборке.",
+                "code_search": ["run_subprocess", "calc_final_encode_timeout", "build_fragmented_candidate"],
+                "recommended_fix": "Сопоставить failure_kind, время с последнего продвижения, frame, output_size и near_end. Сверить стадию фрагментов, кодер и сообщения FFmpeg.",
+                "verification": "Сравнить остановку кадров с финальным переносом метаданных и работающим кодированием.",
             },
             "media_validation": {
                 "likely_cause": "FFmpeg мог завершиться успешно, но фактические A/V-потоки не совпали с ожидаемой временной моделью или файл потерял поток.",
@@ -268,18 +312,20 @@ class ProblemAnalysisMixin:
         level = str(problem.get("level") or "warning")
         occurrences = int(problem.get("occurrences_total") or problem.get("count") or 1)
         context = problem.get("last_context") or problem.get("context") or {}
-        is_terminal = not context.get("will_retry") and (level == "error" or event.endswith(("_failed", "_crashed")))
+        attempt_only = level != "error" and event in {"video_encoder_attempt_failed", "video_output_validation_failed"}
+        is_terminal = not attempt_only and not context.get("will_retry") and (level == "error" or event.endswith(("_failed", "_crashed")))
         priority = "critical" if event in {"worker_thread_crashed", "application_startup_failed"} else (
             "high" if is_terminal else ("medium" if occurrences >= 3 else "low")
         )
         card = {
             "signature": problem.get("signature") or "",
+            "fingerprint": problem.get("fingerprint") or "",
             "priority": priority,
             "event": event,
             "family": family,
             "state": "terminal_failure" if is_terminal else "retry_or_warning",
             "occurrences_total": occurrences,
-            "stored_samples": int(problem.get("stored_samples") or min(occurrences, 1)),
+            "stored_samples": int(problem.get("stored_samples", 0)),
             "confirmed_evidence": {
                 "message": problem.get("message") or "",
                 "stage": problem.get("stage") or "",
@@ -294,7 +340,11 @@ class ProblemAnalysisMixin:
             "cause_status": "likely_not_proven",
             "do_not_assume": "Предположение становится подтверждённой причиной только после проверки evidence и соседних событий.",
         }
-        if event.startswith("external_ai_"):
+        if event == "video_publication_failed":
+            card["playbook"] = "video_publication"
+        elif event in {"video_encode_timeout", "fragment_timeout"}:
+            card["playbook"] = "video_assembly_timeout"
+        elif event.startswith("external_ai_"):
             card["playbook"] = "external_ai_exchange"
         elif event.startswith("whisper_model_") or family.startswith("whisper_model"):
             card["playbook"] = "whisper_model"
@@ -342,17 +392,36 @@ class ProblemAnalysisMixin:
             key for key, count in (self._summary.get("problem_counts_by_category") or {}).items()
             if int(count or 0) > 0
         }
-        problems = self._summary.get("recent_problems") or []
+        unique = dict(self._pinned)
+        unique.update((p["signature"], p) for p in self._summary.get("recent_problems") or [])
+        problems = list(unique.values())
         repeated = sum(
             max(0, int(item.get("occurrences_total") or item.get("count") or 1) - 1)
             for item in problems
         )
         quality = self._summary.get("diagnostics_quality") or {}
+        cards = [self._issue_card(item) for item in problems]
+        for card in cards:
+            outcome = self.journal.outcomes.get(card["signature"])
+            if outcome:
+                card.update(outcome)
+                if outcome["outcome"] in ("recovered", "cancelled", "waiting"):
+                    card.update(priority="low", state="resolved_or_expected")
+                elif outcome["outcome"] == "impact":
+                    card.update(priority="medium", state="impact")
+                elif outcome["outcome"] == "unknown":
+                    card.update(state="unresolved")
+                elif outcome["outcome"] == "failed":
+                    card.update(state="terminal_failure", priority="critical" if card["priority"] == "critical" else "high")
+                elif outcome["outcome"] == "warning":
+                    card.update(priority="medium" if card["occurrences_total"] >= 3 else "low",
+                                state="retry_or_warning")
         all_issue_cards = sorted(
-            (self._issue_card(item) for item in problems),
+            cards,
             key=lambda item: (
                 {"critical": 0, "high": 1, "medium": 2, "low": 3}.get(item.get("priority"), 4),
-                -int(item.get("occurrences_total") or 0),
+                item["signature"] not in self._pinned,
+                item["confirmed_evidence"].get("first_sequence") or 0,
             ),
         )
         issue_cards = all_issue_cards[:10]
@@ -369,12 +438,16 @@ class ProblemAnalysisMixin:
                 prior_task = prior_context.get("task_id") or prior_context.get("job_id") or prior_context.get("batch_id")
                 same_file = bool(context.get("explicit_input_path") and context.get("explicit_input_path") == prior_context.get("explicit_input_path"))
                 file_conflict = bool(context.get("explicit_input_path") and prior_context.get("explicit_input_path") and not same_file)
-                same_scope = not file_conflict and (bool(task and task == prior_task) or (not task and not prior_task and same_file))
+                run, prior_run = context.get("run_id"), prior_context.get("run_id")
+                same_scope = (run == prior_run if run or prior_run else not file_conflict and (
+                    bool(task and task == prior_task) or (not task and not prior_task and same_file)))
                 if same_scope and 0 < (prior.get("first_sequence") or 0) < sequence and previous["state"] == "terminal_failure" and (prior.get("exception") or prior_context.get("returncode") is not None):
                     candidates.append({"signature": previous["signature"], "event": previous["event"], "sequence": prior["first_sequence"]})
             card["preceding_failure_candidates"] = sorted(candidates, key=lambda x: x["sequence"])[-3:]
             card["causal_confidence"] = "unverified_correlation" if candidates else "unknown"
-            card["reproduction_steps"] = [step for step in (self._summary.get("reproduction_steps") or []) if (step.get("sequence") or 0) <= sequence][-12:]
+            card["reproduction_steps"] = [step for step in (self._summary.get("reproduction_steps") or [])
+                                          if (step.get("sequence") or 0) <= sequence
+                                          and step.get("run_id") == context.get("run_id")][-12:]
 
         observations = []
         if errors:
@@ -518,7 +591,11 @@ class ProblemAnalysisMixin:
         return {
             "generated_at": self._summary.get("updated_at") or "",
             "nature": "Автоматические подтверждённые счётчики и эвристические кандидаты; предложения требуют проверки по исходному коду и полной хронологии.",
-            "result": "errors_detected" if errors else ("warnings_detected" if warnings else "no_problems_detected_yet"),
+            "result": ("errors_detected" if errors else "incomplete_diagnostics" if quality.get("integrity") == "degraded"
+                       else "warnings_detected" if warnings else "no_problems_detected_yet"),
+            "diagnostic_gaps": {key: quality[key] for key in ("errors_without_traceback", "write_failures",
+                                "problems_missing_stage_and_input", "incident_tracking_overflow", "dropped_by_stream",
+                                "health_marker_failed", "truncated_records") if quality.get(key)},
             "confirmed_observations": observations,
             "problem_categories": sorted(categories),
             "primary_issue_signature": issue_cards[0]["signature"] if issue_cards else "",
@@ -531,7 +608,7 @@ class ProblemAnalysisMixin:
                 "git_sha_known": bool((self._summary.get("build_info") or {}).get("git_sha")),
                 "artifact_write_errors": quality.get("artifact_write_errors") or [],
             },
-            "issue_cards_omitted": max(0, len(all_issue_cards) - len(issue_cards)),
+            "issue_cards_omitted": max(0, len(self._problem_signatures_seen) - len(issue_cards)),
             "remediation_playbooks": self._remediation_playbooks(),
             "program_improvement_candidates": program_improvements,
             "logging_improvement_candidates": logging_improvements,

@@ -55,6 +55,8 @@ class UIBatchRecoveryMixin:
             original_volume = 15
         self.var_volume.set(max(0, min(100, original_volume)))
         self.var_review.set(bool(settings.get("review_before_tts")))
+        from videotranslator.subtitles import options
+        self.subtitles = options(settings.get("subtitles"))
         audio = normalize_audio_settings(settings.get("audio") or {})
         if hasattr(self, "var_auto_ru"):
             self.var_auto_ru.set(audio.get("auto_ru") is True)

@@ -16,6 +16,8 @@ import traceback
 import secrets
 from videotranslator.config import DEFAULT_TARGET_LANGUAGE, EDGE_TTS_MAX_TIMEOUT_SEC, EDGE_TTS_MIN_TIMEOUT_SEC, EDGE_VOICE_PRESERVE_SEC, EDGE_VOICE_PROBE_INTERVAL_SEC, NETWORK_CONNECT_TIMEOUT_SEC, NETWORK_READ_TIMEOUT_SEC, TOTAL_MAX_SPEECH_SPEED, TRANSLATION_BATCH_MAX_CHARS, TRANSLATION_BATCH_MAX_SEGMENTS, TRANSLATION_CHECKPOINT_EVERY, TRANSLATION_PROGRESS_EVERY, TRANSLATION_PROVIDER_FAILURE_STREAK_LIMIT, TRANSLATION_PROVIDER_RETRY_COOLDOWN_SEC, TRANSLATION_RATE_LIMIT_COOLDOWN_SEC, TTS_CACHE_MAX_BYTES, TTS_CACHE_ORPHAN_RETENTION_HOURS, TTS_CACHE_PREPARED_RETENTION_HOURS, TTS_CACHE_RECOVERY_RETENTION_DAYS, TTS_CACHE_SCHEMA_VERSION, TTS_CACHE_TARGET_BYTES, TTS_PREPARED_CACHE_SCHEMA_VERSION, get_target_language, normalize_audio_settings
 from videotranslator.core.cancel import CancelledError
+from videotranslator.diagnostics.evidence import exception_locations
+from videotranslator.diagnostics.quality import translation_flags
 from videotranslator.translation.workflow import Job, WAITING, Outcome
 from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain, redact_diagnostic_text
 from videotranslator.core.timefmt import fmt_time
@@ -190,7 +192,7 @@ class ProcessMixin:
     def process(self, input_path: str, output_path: str, voice: str, model_size: str,
                 keep_original: bool, orig_vol_pct: int, target_info: dict | None = None,
                 review_before_tts: bool = False, audio_settings: dict | None = None, *,
-                mix_preview=None, mix_preview_state=None, external=False) -> bool | Outcome:
+                mix_preview=None, mix_preview_state=None, external=False, subtitles=None, reuse_translation=False) -> bool | Outcome:
         video = None
         tts_clip = None
         final_audio = None
@@ -204,10 +206,15 @@ class ProcessMixin:
         audio_recovery_settings = None
 
         self.completed_output_path = ""
+        self.last_file_error = ""
         self._local_translation_route_available = None
 
         try:
             self.target_info = dict(target_info or get_target_language(DEFAULT_TARGET_LANGUAGE))
+            from videotranslator.subtitles import options
+            captions = options(subtitles, strict=True)
+            original = captions["mode"] == "orig"
+            captioned = captions["mode"] != "dub"
             self.audio_settings = normalize_audio_settings(audio_settings)
             job = None
             self.external_guard = None
@@ -227,6 +234,8 @@ class ProcessMixin:
             elif model_size == "auto":
                 from videotranslator.speech.whisper import automatic_whisper_model
                 model_size = automatic_whisper_model(is_cuda_available())
+            if original:
+                mix_preview = mix_preview_state = None
             if automatic:
                 review_before_tts = False
             translation_quality = self.audio_settings.get("translation_quality", "fast")
@@ -277,6 +286,9 @@ class ProcessMixin:
                 output_path=os.path.abspath(output_path),
                 input=input_details,
                 settings={
+                    "result_mode": captions["mode"],
+                    "subtitle_format": captions["format"] if captioned else None,
+                    "reuse_translation": bool(reuse_translation),
                     "voice": voice,
                     "whisper_model": model_size,
                     "target_language": self.target_info.get("code"),
@@ -347,26 +359,29 @@ class ProcessMixin:
 
             self.log(f"\n{'─' * 58}")
             self.log(f"🎬 {os.path.basename(input_path)}")
-            self.log(
-                f"🎙️ {voice}  |  🧠 {model_size}  |  "
-                f"🌐 auto → {self.target_info.get('name', self.target_info.get('code'))}  |  Pause Sync Quality"
-            )
-            self.log(
-                "   🎚️ Аудио: "
-                f"voice {self.audio_settings['voice_volume_pct']}%, "
-                f"HP {self.audio_settings['highpass_hz']}Hz, "
-                f"LP {self.audio_settings['lowpass_hz'] or 'off'}, "
-                f"noise {'on' if self.audio_settings['noise_reduction'] else 'off'}, "
-                f"loudness {self.audio_settings['master_loudness_i']} LUFS, "
-                f"speed≤x{self.speech_speed_limit:.2f}"
-            )
-            mode = self.audio_settings.get("voice_mode", "auto")
-            if mode != "auto":
-                self.log(f"   Закреплён голос — {mode}. Автоматическая замена выключена.")
-            elif automatic and self.hybrid_translation_settings["local_piper_fallback"]:
-                self.log("   Автоматическая озвучка — сначала установленный русский голос, затем сетевой резерв.")
+            if original:
+                self.log("   Оригинальный звук и субтитры перевода. Озвучка и паузы выключены.")
             else:
-                self.log("   Сначала выбранный голос Edge. При ошибке проверим доступный резерв.")
+                self.log(
+                    f"🎙️ {voice}  |  🧠 {model_size}  |  "
+                    f"🌐 auto → {self.target_info.get('name', self.target_info.get('code'))}  |  Pause Sync Quality"
+                )
+                self.log(
+                    "   🎚️ Аудио: "
+                    f"voice {self.audio_settings['voice_volume_pct']}%, "
+                    f"HP {self.audio_settings['highpass_hz']}Hz, "
+                    f"LP {self.audio_settings['lowpass_hz'] or 'off'}, "
+                    f"noise {'on' if self.audio_settings['noise_reduction'] else 'off'}, "
+                    f"loudness {self.audio_settings['master_loudness_i']} LUFS, "
+                    f"speed≤x{self.speech_speed_limit:.2f}"
+                )
+                mode = self.audio_settings.get("voice_mode", "auto")
+                if mode != "auto":
+                    self.log(f"   Закреплён голос — {mode}. Автоматическая замена выключена.")
+                elif automatic and self.hybrid_translation_settings["local_piper_fallback"]:
+                    self.log("   Автоматическая озвучка — сначала установленный русский голос, затем сетевой резерв.")
+                else:
+                    self.log("   Сначала выбранный голос Edge. При ошибке проверим доступный резерв.")
 
             self.ffmpeg = find_ffmpeg()
             self.ffprobe = find_ffprobe(self.ffmpeg)
@@ -399,6 +414,8 @@ class ProcessMixin:
             if external:
                 job = Job(get_translation_checkpoints_dir(), input_path,
                           self.target_info["code"], audio_stream_index, self.cancel.is_set)
+            if reuse_translation and (job is None or not job.snapshot or not job.snapshot.confirmed):
+                raise ValueError("Нет подтверждённого перевода для этого видео и аудиодорожки. Откройте «Перевод с ИИ».")
             try:
                 stage_recovery = StageRecovery(
                     get_translation_checkpoints_dir() / ("external-stages"/Path(job.sha[7:])
@@ -434,6 +451,7 @@ class ProcessMixin:
                 stage_number=1,
                 elapsed_sec=round(time.monotonic() - stage_started_at, 3),
                 media_duration_sec=round(video_dur, 3),
+                audio_stream_index=audio_stream_index,
                 timeout_sec=extract_timeout,
             )
             self._check_cancel()
@@ -529,7 +547,7 @@ class ProcessMixin:
                             use_cuda=use_cuda,
                             initial_prompt=glossary_prompt,
                             cancel_event=self.cancel,
-                            stop_after_detected_languages={"ru"} if not external and target_code == "ru" else None,
+                            stop_after_detected_languages={"ru"} if not external and not captioned and target_code == "ru" else None,
                             event_cb=self._problem,
                         )
                 self._check_cancel()
@@ -597,7 +615,7 @@ class ProcessMixin:
 
             self.log(f"   🌐 Язык: {lang} | Сегментов: {len(segs_raw)}")
             if (
-                not external and self.source_language == "ru"
+                not external and not captioned and self.source_language == "ru"
                 and target_code == "ru"
                 and looks_like_russian_text(full_text)
                 and not result.get("uncertain_language")
@@ -660,9 +678,11 @@ class ProcessMixin:
                 self.external_job_id = snapshot.manifest.job_id
                 self.external_guard = job.guard
                 if not snapshot.confirmed:
+                    self._problem("file_pipeline_waiting", elapsed_sec=round(time.monotonic() - process_started_at, 3))
                     self.set_progress(30, "Ожидает перевода")
                     return WAITING
-                job.require_voice(self)
+                if not original:
+                    job.require_voice(self)
                 translated = job.guard()
                 subtitle_groups = {}  # external rows use the original ASR windows
             else:
@@ -1019,6 +1039,8 @@ class ProcessMixin:
                             value = (results.get(idx) or "").strip()
                             if value:
                                 record["translated"] = value
+                                self._problem("translation_deferred_recovered", segment_index=idx,
+                                              retry_batch=retry_batch_no)
                         retry_categories = {
                             classify_exception(exc) for _idx, _record, exc in retry_failures
                         }
@@ -1069,6 +1091,7 @@ class ProcessMixin:
 # CODEX-PHASE VT3D TRANSLATION_INTEGRITY — reject incomplete translation before TTS
                 failed_indices = [idx for idx, _record, _exc in failed_records]
                 if failed_indices:
+                    self._problem("translation_quality", **translation_flags(translated))
                     preview = ", ".join(str(idx) for idx in failed_indices[:20])
                     if len(failed_indices) > 20:
                         preview += ", ..."
@@ -1199,6 +1222,7 @@ class ProcessMixin:
                         segment["translated"] = ""
 
                 if invalid_translation_outputs:
+                    self._problem("translation_quality", **translation_flags(translated))
                     self._save_checkpoint(checkpoint_path, input_path, lang, translated)
                     self._problem(
                         "translation_integrity_invalid_provider_response",
@@ -1226,6 +1250,7 @@ class ProcessMixin:
                     if (segment.get("source") or "").strip() and not (segment.get("translated") or "").strip()
                 ]
                 if missing_translation_indices:
+                    self._problem("translation_quality", **translation_flags(translated))
                     self._save_checkpoint(checkpoint_path, input_path, lang, translated)
                     self._problem(
                         "translation_integrity_failed",
@@ -1242,71 +1267,77 @@ class ProcessMixin:
                 write_translated_text_file(output_path, translated, lang, self.target_info, log=self.log)
 
 # CODEX-PHASE VT5 TTS_TIMELINE — speech generation + Pause Sync timeline
-            # Шаг 4: TTS + таймлайн
-            self.current_stage = "tts_and_timeline"
-            stage_started_at = time.monotonic()
-            self._problem("stage_started", message="Озвучка и синхронизация сегментов.", stage_number=4)
-            self.set_progress(53, "Генерация озвучки...")
-            self.log("\n🗣️ Шаг 4/5: Озвучка и синхронизация...")
-            audio_recovery_settings = build_audio_recovery_settings(
-                voice, self.target_info, self.audio_settings, video_dur, translated,
-                neutral_version=voice_artifact_version(self.audio_settings),
-            )
-            cached_audio = None
-            if stage_recovery is not None:
-                try:
-                    cached_audio = stage_recovery.load_audio(audio_recovery_settings)
-                except CancelledError:
-                    raise
-                except Exception as exc:
-                    self.log(f"   ⚠️ Контрольная точка озвучки недоступна: {exc}")
-            if cached_audio is not None:
-                tts_wav, pause_plan, final_dur, saved_stats = cached_audio
-                with self.tts_stats_lock:
-                    self.tts_stats = saved_stats
-                self.set_progress(87, "Озвучка восстановлена")
-                self.log("   💾 Готовая озвучка и Pause Sync восстановлены.")
-                self._problem("voice_checkpoint_restored", message="Готовая озвучка восстановлена.")
+            self._problem("translation_quality", **translation_flags(translated))
+            if original:
+                self._check_cancel()
+                tts_wav, pause_plan, final_dur = None, [], video_dur
+                self.set_progress(84, "Подготовка субтитров перевода...")
             else:
-                tts_wav, pause_plan, final_dur = self.build_timeline(translated, video_dur, voice)
+                # Шаг 4: TTS + таймлайн
+                self.current_stage = "tts_and_timeline"
+                stage_started_at = time.monotonic()
+                self._problem("stage_started", message="Озвучка и синхронизация сегментов.", stage_number=4)
+                self.set_progress(53, "Генерация озвучки...")
+                self.log("\n🗣️ Шаг 4/5: Озвучка и синхронизация...")
+                audio_recovery_settings = build_audio_recovery_settings(
+                    voice, self.target_info, self.audio_settings, video_dur, translated,
+                    neutral_version=voice_artifact_version(self.audio_settings),
+                )
+                cached_audio = None
                 if stage_recovery is not None:
                     try:
-                        stage_recovery.save_audio(audio_recovery_settings, tts_wav, pause_plan,
-                                                  final_dur, dict(self.tts_stats))
+                        cached_audio = stage_recovery.load_audio(audio_recovery_settings)
                     except CancelledError:
                         raise
                     except Exception as exc:
-                        self.log(f"   ⚠️ Не удалось сохранить готовую озвучку: {exc}")
-            self._problem(
-                "stage_finished",
-                message="Озвучка и синхронизация завершены.",
-                stage_number=4,
-                elapsed_sec=round(time.monotonic() - stage_started_at, 3),
-                pause_count=len(pause_plan or []),
-                final_duration_sec=round(float(final_dur or 0.0), 3),
-                tts=dict(self.tts_stats),
-            )
-            self._check_cancel()
+                        self.log(f"   ⚠️ Контрольная точка озвучки недоступна: {exc}")
+                if cached_audio is not None:
+                    tts_wav, pause_plan, final_dur, saved_stats = cached_audio
+                    with self.tts_stats_lock:
+                        self.tts_stats = saved_stats
+                    self.set_progress(87, "Озвучка восстановлена")
+                    self.log("   💾 Готовая озвучка и Pause Sync восстановлены.")
+                    self._problem("voice_checkpoint_restored", message="Готовая озвучка восстановлена.")
+                else:
+                    tts_wav, pause_plan, final_dur = self.build_timeline(translated, video_dur, voice)
+                    if stage_recovery is not None:
+                        try:
+                            stage_recovery.save_audio(audio_recovery_settings, tts_wav, pause_plan,
+                                                      final_dur, dict(self.tts_stats))
+                        except CancelledError:
+                            raise
+                        except Exception as exc:
+                            self.log(f"   ⚠️ Не удалось сохранить готовую озвучку: {exc}")
+                self._problem(
+                    "stage_finished",
+                    message="Озвучка и синхронизация завершены.",
+                    stage_number=4,
+                    elapsed_sec=round(time.monotonic() - stage_started_at, 3),
+                    pause_count=len(pause_plan or []),
+                    final_duration_sec=round(float(final_dur or 0.0), 3),
+                    tts=dict(self.tts_stats),
+                )
+                self._check_cancel()
 
-            # A confirmed external translation must not be invalidated by Pause Sync.
-            # Keep long pauses as a quality advisory; manual revision remains optional.
-            if job:
-                long_pauses = [p for p in (pause_plan or []) if p.get("duration", 0) >= 1.5]
-                if long_pauses:
-                    longest = max(p["duration"] for p in long_pauses)
-                    self.log(
-                        f"   ℹ️ Pause Sync: длинных пауз {len(long_pauses)}, "
-                        f"максимум {longest:.3f}с. Адаптация необязательна; продолжаем сборку MP4."
-                    )
-                    self._problem(
-                        "pause_sync_adaptation_advisory",
-                        message="Длинные паузы: адаптация перевода необязательна, сборка продолжается.",
-                        pause_count=len(long_pauses),
-                        max_pause_sec=round(longest, 3),
-                        blocking=False,
-                    )
+                # A confirmed external translation must not be invalidated by Pause Sync.
+                # Keep long pauses as a quality advisory; manual revision remains optional.
+                if job:
+                    long_pauses = [p for p in (pause_plan or []) if p.get("duration", 0) >= 1.5]
+                    if long_pauses:
+                        longest = max(p["duration"] for p in long_pauses)
+                        self.log(
+                            f"   ℹ️ Pause Sync: длинных пауз {len(long_pauses)}, "
+                            f"максимум {longest:.3f}с. Адаптация необязательна; продолжаем сборку MP4."
+                        )
+                        self._problem(
+                            "pause_sync_adaptation_advisory",
+                            message="Длинные паузы: адаптация перевода необязательна, сборка продолжается.",
+                            pause_count=len(long_pauses),
+                            max_pause_sec=round(longest, 3),
+                            blocking=False,
+                        )
             accepted_mix_plan = None
-            if should_review_mix(self.audio_settings, mix_preview):
+            if not original and should_review_mix(self.audio_settings, mix_preview):
                 self.current_stage = "mix_preview"
                 self.set_progress(87, "Предпрослушивание аудиомикса")
                 plan = resolve_preview_plan(
@@ -1366,7 +1397,7 @@ class ProcessMixin:
             stage_started_at = time.monotonic()
             self._problem("stage_started", message="Сборка и проверка итогового MP4.", stage_number=5)
             self.set_progress(88, "Сборка видео...")
-            self.log(f"\n🎬 Шаг 5/5: Запись MP4 с видеорядом и озвучкой ({self.target_info.get('name', 'перевод')})...")
+            self.log("🎬 Запись MP4 с исходным звуком и субтитрами перевода" if original else f"\n🎬 Шаг 5/5: Запись MP4 с видеорядом и озвучкой ({self.target_info.get('name', 'перевод')})...")
 
             fragment_attempt = False
             fragment_total = fragment_reused = 0
@@ -1382,6 +1413,22 @@ class ProcessMixin:
                     attempt_seconds = 0.0
                     attempt_percent = 88
                     self.set_progress(88, f"Сборка MP4: проверка фрагментов (0/{fragment_total})")
+                elif event == "video_encoder_attempt_started":
+                    attempt_seconds = 0.0
+                    attempt_percent = 88
+                    self.set_progress(88, "Запись видео в MP4…")
+                elif event == "video_output_validation_started":
+                    self.set_progress(99, "Проверяю видео, звук и длительность дорожек…")
+                elif event == "video_publication":
+                    status = {
+                        "preparing": "Подготовка к сохранению MP4…",
+                        "track": "Добавляю и проверяю дорожку субтитров…",
+                        "srt": "Сохраняю файл субтитров…",
+                        "publish": "Сохраняю проверенное видео…",
+                        "verify_saved": "Проверяю сохранённый MP4…",
+                        "saved": "Видео сохранено. Завершаю обработку…",
+                    }
+                    self.set_progress(99, status[details["phase"]])
                 elif event == "fragment_probe_started":
                     self.set_progress(88, "Проверка кадров для сборки по частям. У длинных видео это займёт несколько минут.")
                 elif event == "fragment_reused":
@@ -1415,7 +1462,10 @@ class ProcessMixin:
                     remaining = max(0, final_dur - attempt_seconds) / rate if not fragment_attempt and math.isfinite(rate) and rate > 0 else None
                     eta = fmt_time(remaining) if remaining is not None and math.isfinite(remaining) else "—"
                     attempt_percent = max(attempt_percent, 88 + min(11, int(fraction * 12)))
-                    status = f"Сборка MP4: {fraction:.1%} | {speed} | осталось {eta}"
+                    details["processing_percent"] = attempt_percent
+                    details["encode_percent"] = round(fraction * 100, 2)
+                    status = (f"Запись видео: {fraction:.1%} | скорость записи видео {speed} | осталось {eta}"
+                              if fraction < .9995 else "Завершаю запись видео. Впереди проверка и сохранение MP4…")
                     if fragment_attempt:
                         status += f" | восстановлено {fragment_reused}/{fragment_total}"
                     self.set_progress(attempt_percent, status)
@@ -1423,6 +1473,8 @@ class ProcessMixin:
 
             if job:
                 job.guard()
+            subtitle_rows = subtitle_segments(translated, subtitle_groups) if subtitle_groups else translated
+            caption_args = dict(caption_spec=(captions, subtitle_rows, target_code)) if captioned else {}
             final_path = _assemble_with_mixer_settings(
                 self.audio_settings,
                 self.ffmpeg,
@@ -1440,11 +1492,13 @@ class ProcessMixin:
                 cancel_event=self.cancel,
                 diagnostic=final_diagnostic,
                 audio_stream_index=audio_stream_index,
+                **caption_args,
                 **({"accepted_mix_plan": accepted_mix_plan} if accepted_mix_plan is not None else {}),
             )
 
 # CODEX-PHASE VT7 REPORTS — translated text + segment/pause diagnostics
             self.completed_output_path = final_path
+            self._problem("video_reports_started")
             write_translation_report(
                 final_path,
                 translated,
@@ -1457,7 +1511,7 @@ class ProcessMixin:
             )
             subtitle_paths = write_subtitle_files(
                 final_path,
-                subtitle_segments(translated, subtitle_groups) if subtitle_groups else translated,
+                subtitle_rows,
                 pause_plan,
                 source_lang=lang,
                 target_info=self.target_info,
@@ -1537,6 +1591,7 @@ class ProcessMixin:
         except Exception as exc:
             if isinstance(exc, FinalVideoSaveError):
                 preserve_temp = True
+            self.last_file_error = compact_exception(exc, max_len=1000)
             self.log(f"\n❌ ОШИБКА: {exc}")
             self.log(traceback.format_exc())
             self._problem(
@@ -1551,6 +1606,7 @@ class ProcessMixin:
                     "message": compact_exception(exc, max_len=2000),
                     "chain": exception_chain(exc),
                     "traceback": redact_diagnostic_text(traceback.format_exc()),
+                    "source_frames": exception_locations(exc),
                 },
             )
             return False

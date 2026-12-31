@@ -12,17 +12,19 @@ from videotranslator.core.paths import get_translated_texts_dir
 from videotranslator.core.timefmt import fmt_time
 
 
-def make_unique_output_path(folder: str, base_name: str, suffix: str = "_TR", ext: str = ".mp4") -> str:
+def make_unique_output_path(folder: str, base_name: str, suffix: str = "_TR", ext: str = ".mp4", *, with_srt=False) -> str:
     """Не даёт случайно перезаписать готовый результат."""
+    def available(path):
+        return not os.path.lexists(path) and not (with_srt and os.path.lexists(os.path.splitext(path)[0]+".srt"))
     safe_base = base_name.strip() or "video"
     candidate = os.path.join(folder, f"{safe_base}{suffix}{ext}")
-    if not os.path.exists(candidate):
+    if available(candidate):
         return candidate
 
     idx = 2
     while True:
         candidate = os.path.join(folder, f"{safe_base}{suffix}_{idx}{ext}")
-        if not os.path.exists(candidate):
+        if available(candidate):
             return candidate
         idx += 1
 

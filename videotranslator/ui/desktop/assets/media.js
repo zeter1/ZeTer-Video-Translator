@@ -36,6 +36,7 @@ function attachMedia(previous,position=0){
      probed.add(v.dataset.id);requested.add(v.dataset.id);send('player',v.dataset.id)
    }
    waveform(fig,clip(v.dataset.id).levels)
+   capBind(fig)
    function update(){
      const duration=Number.isFinite(v.duration)?v.duration:0
      const seek=$('input',fig)
@@ -73,6 +74,7 @@ function updateClip([id,c]){
      $('.backdrop',el).innerHTML=imageFor(id)
      const video=$('video',el)
      if(c.poster)video.poster=c.poster
+     drawCaptions(el)
    }else el.innerHTML=imageFor(id)
  })
  $$(`[data-info="${id}"]`).forEach(el=>el.textContent=info(c))
@@ -87,12 +89,13 @@ function player(id,kind='home'){
  return `<figure class="player ${ed?'tiny':''}" data-kind="${kind}" data-poster="${id}">
  <div class="art"><div class="backdrop" hidden>${imageFor(id)}</div><video data-id="${id}" preload="metadata" playsinline controlslist="nodownload" disablepictureinpicture ${c.poster?'poster="'+c.poster+'"':''}></video></div>
  <div class="over"><div class="stamp">${ic(ed?'Captions':'Video',15)} ${ed?'Фрагмент':modal?'Просмотр':'Исходное видео'}</div><span class="qmark">${esc(c.res||'')}</span></div>
+ ${['home','captions'].includes(kind)?capOverlay():''}
  <div class="mediaError small" hidden>Встроенный плеер не смог открыть видео</div>
  ${ed?`<div class="subtitles"><span id="caption">${esc(review.lines[s.phrase].text)}</span></div>`:''}
  <figcaption class="playerfoot"><div class="flex controlset">${ib('play','Воспроизвести','Play','','mediaPlay',20)}<span class="timeA tabnums">00:00</span>
  <div class="scrub" style="--pct:0%"><input type="range" min="0" max="1" step="0.05" value="0" aria-label="Позиция в видео" data-k="seek"></div>
  <span class="timeB tabnums">${tm(c.dur||0)}</span>${ib('mute','Выключить звук','AudioLines','','',17)}
- ${ed?'':ib(modal?'close':'expand',modal?'Свернуть':'Увеличить кадр',modal?'Minimize':'Maximize',id,'',17)}</div></figcaption></figure>`
+ ${ed||kind==='captions'?'':ib(modal?'close':'expand',modal?'Свернуть':'Увеличить кадр',modal?'Minimize':'Maximize',id,'',17)}</div></figcaption></figure>`
 }
 inps.seek=el=>{const v=$('video',el.closest('.player'));if(v.readyState)v.currentTime=+el.value}
 function closeMovie(){
@@ -111,8 +114,9 @@ Object.assign(actions,{
    const v=$('video',b.closest('.player'));v.muted=!v.muted;b.innerHTML=ic(v.muted?'VolumeX':'AudioLines',17)
    b.title=v.muted?'Включить звук':'Выключить звук';b.setAttribute('aria-label',b.title)
  },
- expand:id=>{
+ expand:(id,b)=>{
    const v=$('video');v?.pause()
+   if(b.closest('.player').dataset.kind==='home'&&capDefault().mode!=='dub'&&capDefault().format==='burn')return actions.capOpen()
    box('movie','Просмотр видео',player(id,'movie'),'','wide')
    attachMedia(v?.dataset.id,v?.currentTime||0)
  }

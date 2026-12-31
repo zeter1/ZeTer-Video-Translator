@@ -134,3 +134,9 @@ Synthetic regression scope: language confidence and original timestamps, worker 
 ## 2026-12-31 — ASR seams / voice quality
 
 Whisper overlap uses word-time core ownership and matching timestamp/text de-duplication, with exact-core fallback when word timing is unavailable. Quiet-boundary selection is a PCM energy heuristic, not speech detection. The local tempo cap uses Pause Sync for any remaining deficit. Rubber Band requests preserved formants; atempo remains the fallback. Quality measurements are bounded samples, not speaker verification or a listening test. Existing caches and external translation payloads are not invalidated. Real musical speech and subjective listening are not proven by synthetic tests.
+
+## Translated captions and assembly evidence
+
+Run `python -m unittest discover -s tests -p test_caption_output.py` with `VT_RUN_MEDIA_TESTS=1` and FFmpeg/ffprobe available in the isolated environment. The media checks use generated color frames and tones, a delayed second track, Pause Sync, a Matroska file with unequal streams, a rejected save and three opacity levels. They inspect decoded pixels, signal frequency and subtitle cue times. Run the same discovery command with `test_assembly_diagnostics.py` to check the on-disk summary, sampled JSONL, ZIP export and simulated write failures. Run `node tests/test_desktop_home_layout.js` for the desktop templates.
+
+For a manual WebView2 check, open a video, select original sound and burnt-in subtitles, enter a numeric size, move the text and drag a corner. Vary background transparency. Reopen a completed file from Tasks, switch to another mode and verify the first copy remains intact. For a reported failure obtain the ZIP of the matching session and the version from the affected computer.

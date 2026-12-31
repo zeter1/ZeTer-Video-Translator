@@ -49,8 +49,10 @@ function markHelp(event){
 document.addEventListener('pointerover',markHelp)
 document.addEventListener('focusin',markHelp)
 function exchangeKeys(){return $$('[data-job]:checked',$dlg).map(el=>el.dataset.job)}
-let exchangeHistory=false
+let exchangeHistory=false,lastExchange=null
 function showExchange(p){
+ lastExchange=p
+ if(opened==='captions'&&captionDialog?.exchange){captionDialog.exchange=p;return}
  if(opened&&opened!=='exchange'){
    note('Речь распознана. Откройте «Перевод с ИИ» в разделе «Задачи».')
    return
@@ -65,7 +67,7 @@ function showExchange(p){
    let tip=desc
    if(off)tip=p.busy?'Дождитесь окончания обработки.':!p.rows.length?'Сначала выберите видео и распознайте речь.':
      label==='Вернуть версию'?'Выберите одно видео с сохранённой историей.':
-     label==='Озвучить и собрать'?'Выберите одно ожидающее видео с полным переводом на русский.':
+     label==='Озвучить и собрать'?'Выберите одно ожидающее видео с полным переводом.':
      label==='Исправить текст'?'Выберите одно видео.':
      label.startsWith('Проверить')?'Сначала загрузите все реплики.':'Эта команда нужна, когда остались непереведённые реплики.'
    if(label==='Скачать недостающие задания'&&!p.busy){
@@ -81,17 +83,19 @@ function showExchange(p){
          `Переведено ${done} из ${total} реплик. В новое задание войдут только пропущенные реплики (${total-done}). Готовый перевод сохранится. Если есть ещё ответы, сначала загрузите их на шаге 3.`
    }
    if(['Удалить выбранные','Вернуть в список','Очистить завершённые','Скачать задание на перевод ChatGPT/CODEX'].includes(label))tip=desc
-   const shown=label==='Показать завершённые'&&p.history?'Показать активные':label
+   if(label==='Озвучить и собрать'&&p.assembly&&p.assembly!=='Озвучить и собрать'&&!off)tip='Посмотреть перевод на кадре и проверить настройки перед сборкой.'
+   const shown=label==='Озвучить и собрать'&&p.assembly?p.assembly:label==='Показать завершённые'&&p.history?'Показать активные':label
    return `<span class="exControl" data-tip="${esc(tip)}" title="${esc(tip)}"><button type="button" class="btn ${primary&&!off?'primary':''}" ${act('exAction',label)} aria-describedby="exchangeHelp" aria-disabled="${off}">${ic(icon,16)}${esc(shown)}</button></span>`
  }
- const headings=['Видео','Длина','Языки','Части','Реплики','Перевод','Озвучка']
+ const headings=['Видео','Длина','Языки','Части','Реплики','Перевод','Сборка']
  const rows=p.rows.map(r=>`<tr class="${r.selected?'picked':''}">${r.cells.map((val,i)=>`<td>${i===0?`<label class="inline"><input type="checkbox" data-job="${esc(r.id)}" ${r.selected?'checked':''} ${p.busy?'disabled':''}><b class="ellipsis" title="${esc(val)}">${esc(val)}</b></label>`:i===5?tag(esc(val),val==='Проверьте текст'||val==='Подтверждено'?'good':val==='Частично'?'warn':'violet'):esc(val)}</td>`).join('')}</tr>`).join('')
  const body=`<section class="stack exBody">
  <div class="exLead">${ic('Languages',24,'violet')}<div class="stretch stack-sm gap4"><strong>${esc(p.busy?'Обработка…':p.title)}</strong><p class="small muted">${esc(p.tip)}</p></div></div>
  <div class="subhead wrap"><h3>${p.history?'История':'Видео'} · ${p.rows.length}</h3><div class="flex wrap gap8">${action('Лимиты и термины')}${action('Обновить')}</div></div>
  <div class="flex wrap gap8">${action('Показать завершённые')}${p.history?action('Вернуть в список')+action('Очистить завершённые'):action('Удалить выбранные')}<span class="dim small">${p.hidden?'В истории: '+p.hidden:''}</span></div>
  ${rows?`<div class="exTable"><table><thead><tr>${headings.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>`:p.busy?'':p.history?empty('History','История пуста','Готовые и скрытые задания появятся здесь.'):empty('Clapperboard','Нет активных заданий','Можно открыть историю или добавить видео на главном экране.',btn('exStart','Выбрать видео','FolderOpen','','primary'))}
- <div class="dim small" role="status">${esc(p.hint)}</div>
+ <div class="between wrap"><div class="dim small" role="status">${esc(p.hint)}</div>
+ ${!p.busy&&(p.history?p.rebuild:!p.disabled.includes('Озвучить и собрать'))?btn('captionPreview',p.history?'Собрать заново':'Предпросмотр и оформление','Captions','',p.history?'primary':'flat'):''}</div>
  ${p.history?'':p.groups.map(([name,labels],i)=>`<div class="exLine ${stage===i+1?'current':''}"><strong><span>${i+1}</span>${esc(name.slice(1).trim())}</strong><div class="exActions">${labels.map((label,j)=>action(label,stage===i+1&&(i===0||i===2&&j===0||i===3&&j===3||i===1&&j===(p.title.includes('Qwen')?0:1)))).join('')}</div></div>`).join('')}
  </section>`
  box('exchange','Перевод с ИИ',body,`<div class="inline stretch small muted">${ic('Info',17,'violet')}<span id="exchangeHelp" aria-live="polite">ChatGPT/CODEX: загрузите полученный ZIP кнопкой «Загрузить выполненное задание». Qwen: выберите или перетащите JSON.</span></div>${finishBox('Закрыть')}`,'exchange',prev)
@@ -116,7 +120,12 @@ document.addEventListener('drop',async e=>{
    $('#exchangeHelp').textContent='Нужны файлы JSON в UTF-8. Большие группы загрузите кнопкой «Загрузить выполненное задание».'
  }
 })
-actions.exAction=(name,b)=>{if(b.getAttribute('aria-disabled')!=='true')send('exchange',[name,exchangeKeys()])}
+actions.captionPreview=()=>send('exchange',['captionPreview',exchangeKeys()])
+actions.exAction=(name,b)=>{
+ if(b.getAttribute('aria-disabled')==='true')return
+ if(name==='Озвучить и собрать'&&lastExchange.assembly&&lastExchange.assembly!==name)return actions.captionPreview()
+ send('exchange',[name,exchangeKeys()])
+}
 actions.exStart=()=>{closeBox();go('home');send('pick')}
 $dlg.addEventListener('change',e=>{if(e.target.matches('[data-job]'))send('exchange',['select',exchangeKeys()])})
 $dlg.addEventListener('click',e=>{

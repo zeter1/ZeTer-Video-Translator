@@ -85,6 +85,13 @@ class UIBatchStartMixin:
             "original_volume_pct": volume,
             "audio": audio_settings,
         }
+        from videotranslator.subtitles import job_options
+        subtitles = job_options(self)
+        if target_info.get("code") != "ru":
+            from videotranslator.subtitles import options
+            subtitles = dict(options(getattr(self, "subtitles", None)), mode="orig")
+        if subtitles:
+            settings["subtitles"] = subtitles
         runtime = {
             "voice": voice,
             "model": model,

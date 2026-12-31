@@ -11,7 +11,7 @@ import sys
 import tkinter as tk
 from videotranslator.core.diagnostics import classify_exception, compact_exception, redact_diagnostic_text
 from videotranslator.diagnostics.problem_logger import ProblemLogger
-from videotranslator.diagnostics.evidence import DiagnosticObserver, export_diagnostics, previous_diagnostic_session, queue_evidence
+from videotranslator.diagnostics.evidence import SESSION, DiagnosticObserver, export_diagnostics, previous_diagnostic_session, queue_evidence
 from videotranslator.ui.app_updates import check_for_updates
 from videotranslator.ui.layout import UILayoutMixin
 from videotranslator.ui.network import UINetworkMixin
@@ -162,18 +162,30 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
             self._diagnostic_observer = None
             self._problem("diagnostic_observer_start_failed", level="warning", message=compact_exception(exc))
 
-    def _export_diagnostics(self):
+    def _export_diagnostics(self, *, task_id=None):
         from tkinter import filedialog, messagebox
         if not self.problem_logger or self._diagnostic_export_running:
             return
-        if not messagebox.askyesno("Диагностика", "Архив содержит технические сообщения и может содержать имена файлов или личные сведения. Проверьте его перед отправкой. Продолжить?", parent=self.root):
-            return
         logger = self.problem_logger
-        session_id = logger.session_id
-        try:
-            previous_id = previous_diagnostic_session(logger.root_dir, session_id)
-        except OSError:
-            previous_id = None
+        previous_id = None
+        if task_id is not None:
+            task = self._task_snapshot(task_id)
+            session_id = (task.get("batch_state") or {}).get("diagnostic_session_id")
+            if (task.get("status") not in {"failed", "interrupted"} or not isinstance(session_id, str)
+                    or len(session_id)>96 or not SESSION.fullmatch("session_" + session_id)):
+                messagebox.showinfo("Диагностика", "Сеанс этой задачи недоступен. "
+                                    "Выберите нужный запуск в разделе «Журнал».", parent=self.root)
+                return
+        else:
+            session_id = logger.session_id
+            try:
+                previous_id = previous_diagnostic_session(logger.root_dir, session_id)
+            except OSError:
+                previous_id = None
+        scope = ("Будут сохранены журналы всего сеанса, в котором выполнялась задача. "
+                 if task_id is not None else "")
+        if not messagebox.askyesno("Диагностика", scope + "Архив содержит технические сообщения и может содержать имена файлов или личные сведения. Проверьте его перед отправкой. Продолжить?", parent=self.root):
+            return
         if previous_id:
             previous = messagebox.askyesnocancel("Диагностика", "Сохранить предыдущую сессию (например, после сбоя)?\nДа — предыдущую; Нет — текущую.", parent=self.root)
             if previous is None:
@@ -198,6 +210,10 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
             error = ""
             try:
                 export_diagnostics(logger.root_dir, session_id, target)
+            except FileNotFoundError as exc:
+                error = ("Не найдены журналы этого сеанса. Проверьте срок хранения и доступность папки сохранения."
+                         if task_id is not None else compact_exception(exc, max_len=1000))
+                self._problem("diagnostics_export_failed", level="warning", message=error)
             except Exception as exc:
                 error = compact_exception(exc, max_len=1000)
                 self._problem("diagnostics_export_failed", level="warning", message=error)

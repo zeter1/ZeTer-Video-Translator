@@ -9,6 +9,10 @@ The architecture is optimized for **owner locality**, not maximum file count.
 
 ## Primary feature boundaries
 
+Translated captions use `subtitles.py` for option validation and defaults. Missing settings keep voice-only jobs compatible. The WebView2 editor in `ui/desktop/assets/captions.js` uses coordinates relative to the picture and a reference height of 1080. The Python owner `ui/qwen.py` checks the selected job and generation again before confirmation. A repeat creates a new task from the selected output and a confirmed translation. Per-file overrides take precedence over batch settings.
+
+`pipeline/process.py` skips synthesis and Pause Sync for original audio. `media/captions.py` prepares translated cues, applies pause offsets for dubbing, lays out ASS or validates MP4 subtitle round trips. `media/final_video.py` burns text after timeline changes and validates selected streams before saving. Burning uses a single full encode. The separate SRT digest is bound to the completion receipt. Opening an earlier task cannot replace an existing output.
+
 On Windows, `ui/desktop/host.py` embeds WebView2 in the Tk window. `ui/desktop/assets/` supplies the local document without a listening server. The renderer sends commands to a bounded queue. `ui/desktop/__init__.py` dispatches them on the Tk thread to the existing task, settings, model and translation owners. `ui/desktop/preview.py` serves selected media by temporary identifiers. Startup falls back to the classic UI if the runtime is unavailable. Use `--classic` to request it explicitly.
 
 `ui/desktop/review.py` and `ui/review_window.py` share the review text helpers in `ui/review_text.py`. `ui/dialogs.py` presents confirmations, warnings and errors. `ui/surfaces.py` shares theme and window styling with the task monitor and notifications. The notification panel keeps the last 60 entries in memory, even with popups disabled.

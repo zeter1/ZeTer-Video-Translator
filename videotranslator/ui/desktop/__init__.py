@@ -43,7 +43,7 @@ def open_dir(path):
 
 
 class Desktop(Window, Samples):
-    scripts = ("ui", "main", "media", "home", "queue", "editor", "library", "models", "more", "exchange", "events")
+    scripts = ("ui", "main", "media", "captions", "home", "queue", "editor", "library", "models", "more", "exchange", "events")
 
     def __init__(self, app):
         self.media = Media()
@@ -299,7 +299,8 @@ class Desktop(Window, Samples):
                     self.post("pronError", str(exc))
                     return
             set_option(a, obj)
-            self.form()
+            if obj[0] != "subtitles":
+                self.form()
         elif command == "say" and isinstance(obj, str) and len(obj) <= 400:
             self.post("say", russian_speech(obj, a.pronunciation))
         elif command in ("preview", "player"):
@@ -318,7 +319,16 @@ class Desktop(Window, Samples):
                 panel.command(obj)
         elif command == "qwen":
             from ..qwen import show
-            show(a)
+            panel = show(a)
+            if panel and isinstance(obj, list) and len(obj)==2 and type(obj[1]) is int:
+                task = a._task_snapshot(obj[0])
+                rows = (task or {}).get("batch_state", {}).get("files", [])
+                if (0 <= obj[1] < len(rows) and rows[obj[1]].get("external_job")
+                        and rows[obj[1]].get("status") == "succeeded"):
+                    panel.replay_source = (obj[0], obj[1], rows[obj[1]]["external_job"])
+                    panel.history = True
+                    panel.requested = [rows[obj[1]]["external_job"]]
+                    panel.buttons["Показать завершённые"].configure(text="Показать активные")
         elif command == "pickFolder":
             a.add_files(folder=True)
         elif command == "launch":
@@ -349,7 +359,10 @@ class Desktop(Window, Samples):
         elif command == "stop":
             self.stop_audio()
         elif command == "exportDiagnostics":
-            self.app._export_diagnostics()
+            if obj is None:
+                a._export_diagnostics()
+            elif isinstance(obj, str) and 0 < len(obj) <= 256:
+                a._export_diagnostics(task_id=obj)
         elif command == "clearLog":
             a._clear_log()
             self.events.clear()

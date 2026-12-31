@@ -52,7 +52,9 @@ class UISettingsMixin:
             language_label = self.combo_language.get() or DEFAULT_TARGET_LANGUAGE
             target_info = get_target_language(language_label)
             voices = get_voice_options(language_label)
+            from videotranslator.subtitles import options
             data = {
+                "subtitles": options(getattr(self, "subtitles", None)),
                 "language_default_version": SETTINGS_LANGUAGE_VERSION,
                 "light_theme": getattr(self, "light_theme", False),
                 "show_notifications": getattr(self, "show_notifications", True),
@@ -123,6 +125,8 @@ class UISettingsMixin:
             self._refresh_voice_list(language_label, preferred_voice_code=data.get("voice_code"))
             if hasattr(self, "var_auto_ru"):
                 self.var_auto_ru.set(data.get("auto_ru") is not False)
+            from videotranslator.subtitles import options
+            self.subtitles = options(data.get("subtitles"))
             self.light_theme = data.get("light_theme") is True
             self.show_notifications = data.get("show_notifications") is not False
             mode = data.get("voice_mode")

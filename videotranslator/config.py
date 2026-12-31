@@ -112,7 +112,7 @@ NORMAL_LOG_MAX_FILES = 80
 PROBLEM_SESSION_STALE_SEC = 15 * 60
 
 
-PROBLEM_LOG_SCHEMA_VERSION = 5
+PROBLEM_LOG_SCHEMA_VERSION = 6
 
 
 PROBLEM_MANIFEST_SCHEMA_VERSION = 1
@@ -125,6 +125,8 @@ PROBLEM_REPORT_REFRESH_SEC = 10
 
 
 PROBLEM_REPEAT_SAMPLE_EVENTS = {
+    "tts_phrase_quality", "video_encode_progress",
+    "tts_preparation_progress", "translation_deferred_recovered",
     "activity_heartbeat",
     "manual_review_still_waiting",
     "runtime_error_log",
@@ -226,7 +228,7 @@ WHISPER_WORD_TIMESTAMPS = True
 WHISPER_HALLUCINATION_SILENCE_THRESHOLD_SEC = 2.0
 
 
-APP_DIAGNOSTIC_VERSION = "2026.12.31.45"
+APP_DIAGNOSTIC_VERSION = "2027.01.01.47"
 
 
 BATCH_RECOVERY_SCHEMA_VERSION = 1

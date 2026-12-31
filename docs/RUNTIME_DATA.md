@@ -2,7 +2,7 @@
 
 These paths are mutable runtime evidence and should not be treated as source code:
 
-- `Логи проблем/YYYY-MM-DD/` — text application logs and structured session diagnostics for Codex (local calendar date); the root retains the latest-session pointer and guide;
+- `Логи проблем/YYYY-MM-DD/` — text logs and structured session diagnostics by local date. The root holds the guide and [session selectors](DIAGNOSTIC_EVIDENCE.md#session-diagnostics-schema-6).
 - `logs/` — legacy text logs from older builds, preserved without automatic relocation;
 - `translated_texts/` — translated text/checkpoints;
 - `tts_cache/` — persistent recovery cache;
@@ -58,4 +58,4 @@ Under the existing translation checkpoints directory, stage-recovery-v1 contains
 
 ## Daily diagnostics
 
-At midnight the next event/write rotates to the new local date, retaining the session ID and sequence; summary counters remain cumulative. Recovery reads all dated chunks for the same session. If the new path is unavailable, the logger retains the old file and retries on subsequent events. Historical flat logs and unrelated files are not moved or deleted by the layout migration. The existing retention policy still applies to owned logs.
+At midnight the next event rotates to the new local date. The session ID, processing attempt ID, sequence and cumulative counters continue. Recovery reads all dated chunks for the same session. If the new path is unavailable, the logger retains the old file and retries on subsequent events. See [storage and export](DIAGNOSTIC_EVIDENCE.md#storage-and-export) for retention and size limits.

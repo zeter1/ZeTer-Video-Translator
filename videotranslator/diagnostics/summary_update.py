@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from .assembly import update_assembly
 from videotranslator.config import PROBLEM_REPORT_REFRESH_SEC
 from videotranslator.core.io import atomic_write_json, atomic_write_text
 
@@ -14,8 +15,10 @@ class ProblemSummaryMixin:
         event = str(record.get("event") or "")
         details = record.get("details") or {}
         timestamp = record.get("timestamp") or ""
+        update_assembly(self._summary, record)
         self._summary["updated_at"] = record.get("timestamp") or ""
         self._summary["last_event"] = {
+            "run_id": record.get("run_id"),
             "event": event,
             "level": level,
             "message": record.get("message") or "",
@@ -29,6 +32,7 @@ class ProblemSummaryMixin:
         if event.startswith("desktop_") or event.startswith("external_ai_") or event.startswith("batch_") or event.startswith("file_pipeline_") or event in {"stage_started", "stage_finished", "app_close_requested"} or level == "error":
             steps = self._summary.setdefault("reproduction_steps", [])
             steps.append({"sequence": record.get("sequence"), "timestamp": timestamp, "event": event,
+                          "run_id": record.get("run_id"),
                           "level": level, "stage": details.get("stage"), "action": details.get("action"),
                           "operation": details.get("operation"), "task_id": details.get("task_id"),
                           "file_index": details.get("file_index")})
@@ -57,6 +61,7 @@ class ProblemSummaryMixin:
                     for key in ("failure_kind", "error", "http_status", "errno", "will_retry", "retry_delay_sec"):
                         model.pop(key, None)
         if event == "file_pipeline_started":
+            self._summary["pause_sync"] = {}
             self._summary.pop("asr_quality", None)
             self._summary.pop("tts_phrase_quality", None)
             self._summary.pop("tts_quality", None)
@@ -96,6 +101,7 @@ class ProblemSummaryMixin:
             self._summary["batch"] = {
                 "status": "running",
                 "batch_id": details.get("batch_id") or "",
+                "task_id": details.get("task_id") or "",
                 "resumed": bool(details.get("resumed")),
                 "total": total,
                 "started": 0,
@@ -129,6 +135,16 @@ class ProblemSummaryMixin:
                 file_status = details["file_status"]
             if file_status == "WAITING_EXTERNAL_TRANSLATION":
                 self._summary["current_file"]["status"] = file_status
+            if details.get("missing") or details.get("resumed_verified_output") or (
+                    record.get("run_id") and record["run_id"] != self._summary["current_file"].get("run_id")):
+                self._summary["current_file"] = {
+                    "run_id": record.get("run_id"), "status": file_status, "stage": "batch",
+                    "input_path": details.get("input_path") or "", "output_path": details.get("output_path") or ""}
+                self._summary["current_stage"] = "batch"
+                self._summary["current_input_path"] = details.get("input_path") or ""
+                for key in ("pause_sync", "asr_quality", "tts_quality", "tts_phrase_quality",
+                            "selected_video_encoder", "whisper_model", "whisper_asr", "tts_voice", "tts_cache"):
+                    self._summary[key] = {}
             for item in batch.get("files", []):
                 if int(item.get("file_index") or 0) == index:
                     item.update({
@@ -163,6 +179,7 @@ class ProblemSummaryMixin:
             self._summary["whisper_asr"] = {}
             settings = details.get("settings") or {}
             self._summary["current_file"] = {
+                "run_id": record.get("run_id"),
                 "status": "running",
                 "stage": details.get("stage") or "initialization",
                 "input_path": details.get("input_path") or self._summary.get("current_input_path") or "",
@@ -176,7 +193,7 @@ class ProblemSummaryMixin:
                 "fallback_provider": "",
                 "voice_may_differ": False,
             }
-        elif event in {"file_pipeline_finished", "file_pipeline_failed", "file_pipeline_cancelled"}:
+        elif event in {"file_pipeline_finished", "file_pipeline_failed", "file_pipeline_cancelled", "file_pipeline_waiting"}:
             self._summary["current_file"]["status"] = event.removeprefix("file_pipeline_")
             self._summary["current_file"]["elapsed_sec"] = details.get("elapsed_sec")
             if details.get("final_path"):
@@ -343,6 +360,8 @@ class ProblemSummaryMixin:
                         quality.get("errors_without_traceback") or 0
                     ) + 1
             existing = next((item for item in recent if item.get("signature") == signature), None)
+            if not existing:
+                existing = self._pinned.get(signature)
             if existing is None and occurrence > 1:
                 quality["problem_signatures_outside_recent_window"] = int(
                     quality.get("problem_signatures_outside_recent_window") or 0
@@ -367,18 +386,20 @@ class ProblemSummaryMixin:
                     "last_exception_message": compact_exception.get("message") or "",
                     "last_context": context,
                 })
-                recent.remove(existing)
+                if existing in recent:
+                    recent.remove(existing)
                 recent.append(existing)
             else:
                 recent.append({
                     "signature": signature,
+                    "fingerprint": diagnostic.get("fingerprint"),
                     "first_timestamp": timestamp,
                     "last_timestamp": timestamp,
                     "first_sequence": record.get("sequence"),
                     "last_sequence": record.get("sequence"),
                     "count": occurrence,
                     "occurrences_total": occurrence,
-                    "stored_samples": 0,
+                    "stored_samples": self._samples.get(signature, 0),
                     "event": event,
                     "level": level,
                     "message": message,
@@ -390,6 +411,11 @@ class ProblemSummaryMixin:
                     "exception": compact_exception,
                     "context": context,
                 })
+            if level == "error" and signature not in self._pinned:
+                # Keep the first causal clue and seven subsequent distinct errors.
+                if len(self._pinned) == 8:
+                    del self._pinned[list(self._pinned)[1]]
+                self._pinned[signature] = recent[-1]
             del recent[:-20]
 
     def _sync_stored_sample_locked(self, record: dict):
@@ -403,19 +429,34 @@ class ProblemSummaryMixin:
         )
         if item:
             item["stored_samples"] = int(item.get("stored_samples") or 0) + 1
+            self._samples[signature] = item["stored_samples"]
 
     def _write_summary_locked(self, force: bool = False):
         now = time.monotonic()
         if not force and now - self._last_summary_write < 1.0:
             return
+        if self.journal.dirty:
+            snapshot = self.journal.snapshot()
+            self._summary["file_results"] = {k: v for k, v in snapshot.items() if k != "runs"}
+            self._summary["file_results"]["recent"] = snapshot["runs"][-25:]
+            try:
+                atomic_write_json(self.session_dir / "files_summary.json", {
+                    "schema_version": self._summary["schema_version"], "session_id": self.session_id,
+                    "sequence": self.sequence, **snapshot})
+                self.journal.dirty = False
+            except (OSError, ValueError, TypeError) as exc:
+                self._record_artifact_error_locked("files_summary.json", exc)
         self._summary["codex_analysis"] = self._build_codex_analysis_locked()
         atomic_write_json(self.summary_path, self._summary)
-        artifact_errors_before = len(
-            self._summary["diagnostics_quality"].get("artifact_write_errors") or []
-        )
+        artifact_errors_before = self._summary["diagnostics_quality"].get("write_failures", 0)
         session_terminal = self._summary.get("session_status") != "running"
+        # A user may collect evidence immediately, before the next refresh or GUI close.
+        terminal_failure = (self._summary.get("last_event") or {}).get("event") in {
+            "file_pipeline_failed", "video_publication_failed", "worker_thread_crashed",
+            "unexpected_batch_file_exception", "batch_finished", "file_pipeline_finished", "batch_file_finished",
+            "file_pipeline_cancelled", "file_pipeline_waiting"}
         refresh_readable_artifacts = (
-            session_terminal
+            session_terminal or terminal_failure or bool(self._pending_indexes)
             or not self.report_path.exists()
             or now - self._last_report_write >= PROBLEM_REPORT_REFRESH_SEC
         )
@@ -433,10 +474,10 @@ class ProblemSummaryMixin:
             self._write_latest_index_locked()
         except Exception as exc:
             self._record_artifact_error_locked("latest_session.json", exc)
-        if len(self._summary["diagnostics_quality"].get("artifact_write_errors") or []) > artifact_errors_before:
+        if self._summary["diagnostics_quality"].get("write_failures", 0) > artifact_errors_before:
             self._summary["codex_analysis"] = self._build_codex_analysis_locked()
             try:
                 atomic_write_json(self.summary_path, self._summary)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._record_artifact_error_locked("summary.json", exc)
         self._last_summary_write = now

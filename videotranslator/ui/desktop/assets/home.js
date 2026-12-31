@@ -18,7 +18,7 @@ function voiceField(){
 function home(){
  const n=s.files.length
  return `<div class="studio"><section class="source stack" aria-label="Исходные видео">
- ${n?player(s.current)+`<div class="fileheading between wrap"><div class="flex gap8"><h2>Видео</h2><span class="badge">${n}</span><span class="dim small tabnums inline">${ic('Clock3',15)} <span id="total">${total()}</span></span></div><div class="flex gap6">${btn('pick','Добавить видео','FolderOpen','','smallbtn flat')}${ib('listMenu','Действия со списком','Ellipsis')}</div></div>
+ ${n?player(s.current)+`<div class="cap-short between wrap"><span class="small muted">Пример субтитров · перетащите текст или потяните за угол</span>${btn('capOpen','Оформление','SlidersHorizontal','','smallbtn')}</div><div class="fileheading between wrap"><div class="flex gap8"><h2>Видео</h2><span class="badge">${n}</span><span class="dim small tabnums inline">${ic('Clock3',15)} <span id="total">${total()}</span></span></div><div class="flex gap6">${btn('pick','Добавить видео','FolderOpen','','smallbtn flat')}${ib('listMenu','Действия со списком','Ellipsis')}</div></div>
  <div class="files">${s.files.map(fileRow).join('')}</div><div class="flex wrap gap8">${btn('pickFolder','Добавить папку','FolderOpen')}</div>`:emptyFiles()}</section>${options()}</div>`
 }
 function shortFolder(path){
@@ -28,16 +28,18 @@ function shortFolder(path){
  return parts[0]+'\\…\\'+parts.slice(-2).join('\\')
 }
 function options(){
+ const c=capDefault()
  const n=s.files.length,CTA=state.blocked?'Обслуживание моделей…':state.running||active()?'Добавить в очередь':'Распознать речь'
  return `<section class="panel setup stack">
  <h2>Параметры перевода</h2>
  <div class="field"><span class="slabel">Язык видео</span><div class="langbox">${ic('ScanLine',18,'dim')}Автоопределение языка</div></div>
  ${field('Перевести на',pick('lang',s.languages,s.lang,'Перевести на'))}
- ${field('Голос озвучки',voiceField())}
+ ${capPanel(c,s.lang==='Русский')}
+ ${c.mode==='orig'?'':field('Голос озвучки',voiceField())}
  ${field('Распознавание речи',pick('quality',s.models,s.quality,'Распознавание речи'))}
  <div class="stack-sm gap4">${link('speechModels','Распознавание речи · Модели','Cpu')}<span class="small dim">Автовыбор учитывает память, видеокарту и установленные модели. TinyASR: английский, русский, украинский; для остальных языков нужен Whisper.</span></div>
  ${field('Папка результата',`<button class="folder touch flex" ${act('folder')} title="${esc(s.folder||'Выбрать папку…')}">${ic('Folder',19,'violet')}<span class="stretch">${esc(s.folder||'Выбрать папку…')}</span>${ic('PencilLine',16,'dim')}</button>`)}
- <div class="hr"></div><h3>Звук и темп речи</h3>${soundFields()}
+ ${c.mode==='orig'?hint('AudioLines','Сохранятся исходные голоса, музыка и темп видео.'):'<div class="hr"></div><h3>Звук и темп речи</h3>'+soundFields()}
  <div class="hr"></div>
  <button class="btn primary big launch" ${act('launch')} ${n&&!state.blocked?'':'disabled'}>${ic('Languages',21)} ${CTA} ${ic('ArrowRight',18)}</button>
 
@@ -70,7 +72,7 @@ Object.assign(actions,{
  pick:()=>send('pick'), folder:()=>send('folder'),
  choose:id=>{if(id!==s.current){s.current=id;render()}}, remove:v=>send('remove',v),
  launch:(_,b)=>{
-   if(target()==='Русский'&&!$('.setup [data-k="local"]')?.value)return note('Выберите голос озвучки или установите его в разделе «Модели».')
+   if(capDefault().mode!=='orig'&&target()==='Русский'&&!$('.setup [data-k="local"]')?.value)return note('Выберите голос озвучки или установите его в разделе «Модели».')
    b.disabled=true;$('video')?.pause();if(voicePlaying)send('stop');send('launch')},
  listMenu:()=>confirmBox('Список видео','Сами файлы и задания в очереди останутся на месте.','clearFiles','','Очистить список','danger'),
  clearFiles:()=>{closeBox();send('clear')},

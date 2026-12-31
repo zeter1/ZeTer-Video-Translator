@@ -8,6 +8,7 @@ from tkinter import messagebox
 from videotranslator.config import (MODELS_MAP, SPEECH_SPEED_LIMITS, get_voice_options,
                                     get_language_labels, APP_DIAGNOSTIC_VERSION)
 from videotranslator.models.catalog import get_catalog, voice_choices
+from videotranslator.subtitles import FONTS, options
 from videotranslator.translation.context import TOPIC_PROFILES
 from videotranslator.tts.pronunciation import parse_pronunciation, russian_speech
 from videotranslator.sync.pause import normalize_tts_text
@@ -27,7 +28,8 @@ def read_form(a):
     prefs.update({k:int(float(getattr(a,v[0]).get())) for k,v in RANGES.items()})
     prefs.update(mixer_form(a))
     mode = a.var_translation_quality.get() if hasattr(a,"var_translation_quality") else "fast"
-    return dict(prefs,translationQuality=mode,
+    return dict(prefs,translationQuality=mode, subtitles=options(getattr(a,"subtitles",None)),
+                captionFonts=list(FONTS),
                 translationProfile=a.var_translation_profile.get() if hasattr(a,"var_translation_profile") else "auto",
                 contextOnlineConsent=(mode == "smart" and hasattr(a,"var_translation_context_online_consent")
                                       and a.var_translation_context_online_consent.get() is True),
@@ -76,9 +78,15 @@ def set_option(a, item):
                     style_monitor(monitor.window, a.root)
         else:
             a.show_notifications=v
+    elif k=="subtitles" and isinstance(v, dict):
+        a.subtitles = options(v, strict=True)
+        if a.combo_language.get() != "Русский":
+            a.subtitles["mode"] = "orig"
     elif k=="lang" and v in get_language_labels():
         a.combo_language.set(v)
         a._refresh_voice_list(v)
+        if v!="Русский":
+            a.subtitles = dict(options(getattr(a, "subtitles", None)), mode="orig")
         if v!="Русский" and a.voice_mode=="piper":
             a.voice_mode="auto"
     elif k=="edge" and v in get_voice_options(a.combo_language.get()):
@@ -113,7 +121,7 @@ def set_option(a, item):
         a.pronunciation=v
     else:
         raise ValueError("option")
-    if k in RANGES or k=="pron":
+    if k in RANGES or k in ("pron","subtitles"):
         a._schedule_settings_save()
     else:
         a.save_settings()

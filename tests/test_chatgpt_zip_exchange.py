@@ -112,7 +112,7 @@ import os
 import time
 import threading
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 @unittest.skipUnless(os.environ.get("CP76_GUI") == "1", "isolated GUI opt-in")
@@ -130,7 +130,7 @@ class ChatGPTZipGuiTests(unittest.TestCase):
             root = tk.Tk()
             root.withdraw()
             try:
-                panel = Panel(SimpleNamespace(root=root, _task_queue_state={"tasks": []}), base)
+                panel = Panel(SimpleNamespace(root=root, _problem=Mock(), _task_queue_state={"tasks": []}), base)
                 def settle():
                     end = time.monotonic() + 8
                     while panel.busy and time.monotonic() < end:
@@ -168,6 +168,8 @@ class ChatGPTZipGuiTests(unittest.TestCase):
                     settle()
                     self.assertIn("*.zip", str(choose.call_args.kwargs["filetypes"]))
                 self.assertEqual(job.store.read().status, "READY_FOR_REVIEW")
+                self.assertEqual([c.args[0] for c in panel.app._problem.call_args_list],
+                                 ["external_ai_import_validated", "external_ai_import_applied"])
                 self.assertIn("5 из 5", panel.table.item(panel.table.get_children()[0], "values"))
                 panel.close()
             finally:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 import os
+from .assembly import assembly_report
+from .runs import run_report, OUTCOMES
 from videotranslator.config import APP_DIAGNOSTIC_VERSION, PROBLEM_INDEX_SCHEMA_VERSION, PROBLEM_LOG_MAX_FILES, PROBLEM_LOG_RETENTION_DAYS, PROBLEM_LOG_SCHEMA_VERSION, PROBLEM_MANIFEST_SCHEMA_VERSION
 from videotranslator.core.io import atomic_write_json
 from videotranslator.diagnostics.files import problem_log_relative_path
@@ -24,7 +26,11 @@ class ProblemReportRenderMixin:
             "encoding": "UTF-8",
             "files": {
                 "report.md": "Краткий читаемый отчёт и порядок анализа.",
+                "diagnostic_health.json": "При сбое записи журнала сохраняется код ошибки и номер события.",
                 "summary.json": "Машиночитаемое текущее состояние, группы проблем и подсказки.",
+                "files_summary.json": "Состояние видео за сеанс, отдельные попытки и итоги.",
+                "incidents.jsonl": "История проблемы и её исход по run_id, signature, first_sequence.",
+                "quality.jsonl": "Метки времени исходника и проверки дорожек без реплик.",
                 "problems.jsonl": "Warning/error; первые примеры и контрольные повторы, одна JSON-запись на строку.",
                 "events.jsonl": "Информационная временная шкала без дублирования warning/error; объединяется с problems.jsonl по sequence.",
                 "manifest.json": "Описание этой папки и схемы артефактов.",
@@ -43,8 +49,8 @@ class ProblemReportRenderMixin:
             },
             "retention": {
                 "days": PROBLEM_LOG_RETENTION_DAYS,
-                "max_sessions": PROBLEM_LOG_MAX_FILES,
-                "scope": "Удаляются только папки с marker artifact_type=video_translator_problem_session.",
+                "max_expired_sessions_per_cleanup": PROBLEM_LOG_MAX_FILES,
+                "scope": "Закрытые сессии старше 120 суток с проверенным манифестом и без посторонних файлов.",
             },
             "validation_boundaries": [
                 "Отчёт не доказывает визуальную корректность GUI.",
@@ -64,6 +70,9 @@ class ProblemReportRenderMixin:
             "problems": problem_log_relative_path(self.root_dir, self.problem_path),
             "events": problem_log_relative_path(self.root_dir, self.path),
             "manifest": problem_log_relative_path(self.root_dir, self.manifest_path),
+            **{name: problem_log_relative_path(self.root_dir, self.session_dir / filename)
+               for name, filename in self._summary["artifacts"].items()
+               if name in ("files_summary", "incidents", "quality")},
         }
         index = {
             "schema_version": PROBLEM_INDEX_SCHEMA_VERSION,
@@ -73,9 +82,16 @@ class ProblemReportRenderMixin:
             "status": self._summary.get("session_status") or self._summary.get("status"),
             "session_dir": problem_log_relative_path(self.root_dir, self.session_dir),
             "files": files,
-            "start_here": files["report"],
+            "start_here": files["report"] if self.report_path.is_file() else files["summary"],
         }
         atomic_write_json(self.latest_index_path, index)
+        for kind, anchor in list(self._pending_indexes.items()):
+            name = f"latest_{kind}_session.json"
+            try:
+                atomic_write_json(self.root_dir / name, {**index, "kind": kind, **anchor})
+                del self._pending_indexes[kind]
+            except OSError as exc:
+                self._record_artifact_error_locked(name, exc)
 
     @staticmethod
     def _markdown_cell(value) -> str:
@@ -104,6 +120,13 @@ class ProblemReportRenderMixin:
             "",
         ]
         lines.extend(f"- {item}" for item in analysis.get("confirmed_observations") or [])
+        if quality.get("artifact_write_errors"):
+            lines.append("- Часть журнала записать не удалось. См. diagnostic_health.json и diagnostics_quality.")
+        if analysis.get("diagnostic_gaps"):
+            lines.append("- Пробелы в диагностике — " + ", ".join(
+                f"{key} = {value}" for key, value in analysis["diagnostic_gaps"].items()))
+        lines.extend(run_report(summary))
+        lines.extend(assembly_report(summary))
         lines.extend([
             "",
             "## Пакет и текущий файл",
@@ -176,7 +199,7 @@ class ProblemReportRenderMixin:
                         event=self._markdown_cell(item.get("event")),
                         category=self._markdown_cell(item.get("category") or item.get("family")),
                         count=int(item.get("occurrences_total") or item.get("count") or 1),
-                        stored=int(item.get("stored_samples") or 1),
+                        stored=int(item.get("stored_samples", 0)),
                         stage=self._markdown_cell(item.get("stage")),
                         message=self._markdown_cell(item.get("message")),
                     )
@@ -194,6 +217,18 @@ class ProblemReportRenderMixin:
                 playbook = playbooks.get(playbook_name) or {}
                 context = evidence.get("context") if isinstance(evidence.get("context"), dict) else {}
                 tech_parts = []
+                for key in ("run_id", "video_id", "segment_index", "tts_segment_index"):
+                    if context.get(key) is not None:
+                        tech_parts.append(f"{key}={context[key]}")
+                origin = context.get("source_location") or {}
+                if card.get("outcome_segment") is not None:
+                    tech_parts.append(f"фраза итогового события {card['outcome_segment']}")
+                frames = (evidence.get("exception") or {}).get("source_frames") or []
+                if frames:
+                    failure = frames[-1]
+                    tech_parts.append(f"исключение {failure['file']}:{failure.get('line')} {failure.get('function')}")
+                if origin.get("file"):
+                    tech_parts.append(f"{origin['file']}:{origin.get('line')} {origin.get('function')}")
                 if context.get("return_code") is not None or context.get("returncode") is not None:
                     tech_parts.append(f"return_code={context.get('return_code', context.get('returncode'))}")
                 if context.get("ffmpeg_completed_ok") is not None:
@@ -234,11 +269,12 @@ class ProblemReportRenderMixin:
                 lines.extend([
                     f"### {index}. {card.get('event', 'unknown')} — {card.get('priority', 'medium')}",
                     "",
+                    f"- Исход — {OUTCOMES.get(card.get('outcome'), 'не установлен')}. Первое событие №{evidence.get('first_sequence')}, последнее №{evidence.get('last_sequence')}, итог №{card.get('outcome_sequence', '—')}.",
                     f"- Сигнатура: `{card.get('signature') or 'нет'}`; всего: {int(card.get('occurrences_total') or 0)}; сохранено строк: {int(card.get('stored_samples') or 0)}.",
                     f"- Подтверждено логом: {evidence.get('message') or 'сообщение отсутствует'} Этап: `{evidence.get('stage') or 'не указан'}`.",
                     *( [f"- Технический контекст: `{' | '.join(tech_parts)}`."] if tech_parts else [] ),
                     f"- Сценарий исправления: `{playbook_name}`.",
-                    f"- Вероятная причина: {playbook.get('likely_cause') or 'требует анализа'}",
+                    f"- Гипотеза для проверки — {playbook.get('likely_cause') or 'требует анализа'}",
                     f"- Где искать в коде: `{', '.join(playbook.get('code_search') or [])}`.",
                     f"- Как исправлять: {playbook.get('recommended_fix') or ''}",
                     f"- Как проверить: {playbook.get('verification') or ''}",
