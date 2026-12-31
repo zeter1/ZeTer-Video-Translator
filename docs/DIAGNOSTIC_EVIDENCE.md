@@ -20,3 +20,6 @@ NVIDIA sampling is optional through nvidia-smi with a three-second timeout; no n
 - Packaged self-test checks embedded build identity, observer, queue evidence and ZIP integrity. Native abort test uses a child Python process; no forced shutdown of the user's machine. Actual hard-kill recovery and AMD/Intel live counters remain unverified.
 
 A read-only PID existence check inspects the previous observer marker. An absent process without a clean summary is interruption evidence, not proof of a kill/crash. A present/reused PID is ambiguous. Child-process tests exercise hard termination and native abort without touching the workstation.
+
+## Retention v3 (2026.12.31.43)
+Structured diagnostic sessions: 300 unique IDs, 120 days. Daily fragments of the same session are grouped; cleanup only applies to owned session folders. Ordinary text-log retention remains unchanged.
