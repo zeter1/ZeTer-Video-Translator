@@ -11,16 +11,16 @@
 </p>
 
 <h1 align="center">ZeTer Video Translator</h1>
-<p align="center"><strong>AI-assisted video translation and dubbing</strong></p>
-<p align="center">Watch foreign-language tutorials, courses, lectures and interviews with Russian narration.</p>
+<p align="center"><strong>AI-assisted video translation, dubbing and subtitle creation</strong></p>
+<p align="center">Watch foreign-language tutorials, courses, lectures and interviews with Russian narration or translated subtitles while retaining the original audio.</p>
 <p align="center"><a href="https://github.com/zeter1/ZeTer-Video-Translator/releases"><img alt="Download for Windows — Releases page" src="https://img.shields.io/badge/Windows-Download_EXE-167D56?style=for-the-badge&amp;logo=windows&amp;logoColor=white"></a></p>
 <p align="center"><a href="CHANGELOG.md">Changelog</a> · <a href="https://dkoles.com">Author website</a> · <a href="https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101">Development services</a></p>
 
-ZeTer Video Translator is a Windows application that turns local recordings into MP4 files with translated narration. Speech recognition runs on your PC, text translation takes place in an external AI service of your choice, and the application handles narration and video assembly. Use it for tutorials, courses, lectures, interviews and technical demonstrations.
+ZeTer Video Translator is a Windows application that turns local recordings into MP4 files with translated narration, subtitles or both. Speech recognition runs on your PC, text translation takes place in an external AI service of your choice, and the application handles narration and video assembly. Use it for tutorials, courses, lectures, interviews and technical demonstrations.
 
 > **Current workflow:** the new user-facing workflow does not require a built-in machine translation engine. You manually send the exported task to ChatGPT, Codex or Qwen and import the response. Access to or a subscription for external services is not included in the EXE.
 
-[Download](https://github.com/zeter1/ZeTer-Video-Translator/releases) · [Quick start](#quick-start) · [Features](#features) · [How it works](#how-it-works) · [Interface](#interface) · [Languages](#supported-languages) · [Models](#models-and-requirements) · [Updates](#updates) · [FAQ](#faq) · [Settings](#settings-reference) · [Multiple videos](#processing-multiple-videos)
+[Download](https://github.com/zeter1/ZeTer-Video-Translator/releases) · [Quick start](#quick-start) · [Features](#features) · [Subtitles](#creating-subtitles) · [How it works](#how-it-works) · [Interface](#interface) · [Languages](#supported-languages) · [Models](#models-and-requirements) · [Updates](#updates) · [FAQ](#faq) · [Settings](#settings-reference) · [Multiple videos](#processing-multiple-videos)
 
 
 
@@ -28,12 +28,12 @@ ZeTer Video Translator is a Windows application that turns local recordings into
 
 ## What you will get
 
-**Foreign-language source video → finished MP4 with Russian narration.** Choose a voice, review the translation before assembly and save the result to your folder. The original file is not replaced.
+**Foreign-language source video → finished MP4 with narration, subtitles or both.** Choose a mode, optionally select a voice and subtitle appearance, review the translation and save the result to your folder. The original file is not replaced.
 
 | What you need | What the app does |
 |---|---|
 | A local video | Extracts and recognizes speech |
-| An installed ASR model and voice | Prepares text and narrates the reviewed translation |
+| An installed ASR model and a voice (if narration is needed) | Prepares text, creates subtitles and/or narrates the reviewed translation |
 | Access to ChatGPT, Codex or Qwen | Exports tasks and validates returned files |
 | Free disk space | Assembles the MP4 using Pause Sync |
 
@@ -64,7 +64,7 @@ ZeTer Video Translator is a Windows application that turns local recordings into
 | 📦 File exchange | ZIP export for ChatGPT/Codex, ZIP/JSON import with structure, ID and completeness checks; a separate Qwen profile |
 | 🔊 Narration | Russian narration: local Silero and Piper voices; online Microsoft Edge TTS voices with separate consent |
 | 🎬 Pause Sync | Aligns translated narration with on-screen activity |
-| 📝 Subtitles | Source and translated SRT files in the applicable assembly workflow |
+| 📝 Subtitles | Translated subtitles with original audio or narration: burned-in text, a selectable MP4 track or a separate SRT file; appearance controls and preview |
 | 📁 Queue and history | Multiple videos, progress tracking, persistent translations and compatible checkpoint recovery |
 | 🔄 Updates | Stable-release checks and notifications; users replace the EXE themselves |
 
@@ -146,7 +146,8 @@ For your first run, leave audio settings at their defaults and fill in the main 
 | Setting | Recommendation |
 |---|---|
 | Source language («Язык видео») | Detected automatically |
-| Target language («Перевести на») | Russian for narrated video; other languages for text translation |
+| Target language («Перевести на») | Russian for narration or subtitles; other available languages for subtitles without narration |
+| Translation mode | Narration only, original audio with subtitles, or narration with subtitles (see [instructions](#creating-subtitles)) |
 | Narration voice («Голос озвучки») | Choose an installed local voice or an online Edge voice |
 | Speech recognition («Распознавание речи») | Auto, based on hardware and installed models |
 | Output folder («Папка результата») | Choose where to save the finished video |
@@ -156,7 +157,7 @@ For your first run, leave audio settings at their defaults and fill in the main 
 | Preview mix before MP4 assembly | Enable to check audio for a single video |
 
 > [!IMPORTANT]
-> The current interface supports narration in Russian only. Text translation is available for other target languages. TinyASR supports English, Russian and Ukrainian; choose Whisper for other source languages.
+> The current interface supports narration in Russian only. For other target languages, use original audio with translated subtitles. TinyASR supports English, Russian and Ukrainian; choose Whisper for other source languages.
 
 Pause Sync uses available pauses and can hold a video frame to avoid cutting off narration. The output duration may differ from the original.
 
@@ -230,7 +231,7 @@ Use Limits and terminology («Лимиты и термины») to adjust part s
 4. After successful completion, open the selected output folder and play the MP4. SRT subtitles are also available in the applicable workflow.
 5. Check the beginning, middle and end of the video for intelligible narration aligned with on-screen activity.
 
-**Result:** a finished video with new narration. The original file remains intact.
+**Result:** a finished video with new narration. The original file remains intact. For a subtitled output, use the corresponding action in the [subtitle instructions](#creating-subtitles).
 
 ### Troubleshooting
 
@@ -275,6 +276,38 @@ The **active** list in “AI translation” is not a list of every video. Comple
 In “Задачи” (Tasks), open the finished video folder, go to the text, retry a failed or stopped task, or open its log. After restarting, check saved state and do not delete working data. Recovery depends on checkpoint compatibility.
 
 See [runtime data](docs/RUNTIME_DATA.md) and [restart recovery](docs/RESTART_RECOVERY.md).
+
+## Creating subtitles
+
+In the modern interface, you can translate a video while retaining its original voices, music and sounds, or combine Russian narration with translated subtitles. Original-audio mode does not require a narration voice model.
+
+### Choose a mode
+
+| Mode (Russian UI) | Result |
+|---|---|
+| Original audio and subtitles («Оригинал и субтитры») | Original soundtrack and translated subtitles; no speech synthesis or Pause Sync holds |
+| Narration and subtitles («Озвучка и субтитры») | Russian narration and translated subtitles; timestamps account for Pause Sync holds |
+| Narration only («Только озвучка») | Translated narration without adding subtitles to the MP4 |
+
+### Subtitle formats
+
+| Format | How it works |
+|---|---|
+| Burn into video («Вшить в видео») | Text becomes part of the picture, always visible and cannot be switched off; the video must be re-encoded |
+| Selectable MP4 track («Отключаемая дорожка MP4») | Subtitles are stored inside the MP4 and can be switched on or off in a compatible player |
+| Separate SRT file («Отдельный файл SRT») | A text file with timestamps is saved alongside the MP4 and can be opened in a player or editor |
+
+For burned-in subtitles, open Appearance and preview («Оформление и предпросмотр»). Adjust font, size, text and outline colors, outline thickness, background box and opacity, one or two lines, and position. Drag the text or resize it by a corner. Before translation, the preview shows sample text. For an MP4 subtitle track or SRT, the player controls appearance and position.
+
+### Create a subtitled video
+
+1. Add your video and select the output folder and target language.
+2. Choose original audio with subtitles or narration with subtitles, then select a format. Narration requires Russian as the target language and an available voice.
+3. Recognize speech, export the AI task, import the translation and review it.
+4. Click Assemble video with subtitles («Собрать видео с субтитрами») or Narrate and add subtitles («Озвучить и добавить субтитры»), depending on the selected mode.
+5. Open the finished MP4 and check text and synchronization; load the separate SRT into the player if needed.
+
+You can reassemble a video from history with new settings using a compatible saved translation, without repeating recognition. The source file is not replaced.
 
 ## Practical scenarios
 
@@ -358,6 +391,7 @@ Alternative light interface theme.
 | TinyASR recognition | English, Russian and Ukrainian |
 | Text translation | Target languages available in the interface; quality depends on the external AI |
 | Video narration | Russian in the current interface |
+| Translated subtitles | Available target languages; non-Russian targets use original audio |
 
 Text translation into other languages does not imply narration support for those languages. Choose Whisper for source languages outside TinyASR's supported list.
 
@@ -498,6 +532,8 @@ A file ending in `.partial.mp4` is not a confirmed final result. If saving fails
 | Checkpoint | Saved stage result usable for recovery under compatible conditions |
 
 ## FAQ
+
+**Can I create subtitles without narration?** Yes. Choose original audio with subtitles, then select burned-in text, a selectable MP4 track or a separate SRT. [See instructions](#creating-subtitles).
 
 **Do I need to upload my original video to ChatGPT or Qwen?** No. In the described workflow, you submit the exported text task; the video itself is processed locally.
 
