@@ -70,7 +70,7 @@ ZeTer Video Translator is a Windows application that turns local recordings into
 
 ## How it works
 
-**Video → Speech recognition → External AI translation → Translation review → Narration → Finished MP4**
+**Video → Speech recognition → External AI translation → Translation review → Narration and/or subtitles → Finished MP4**
 
 The diagram below shows the full workflow, including file exchange with the AI service.
 
