@@ -26,3 +26,6 @@ Structured diagnostic sessions: 300 unique IDs, 120 days. Daily fragments of the
 
 ## Thread ownership (2026.12.31.44)
 The GUI thread publishes bounded JSON queue snapshots at observer intervals with a nonblocking queue lock. The observer retains only the JSON and its original timestamp, not a bound App callback or Tcl variables; a busy queue does not overwrite the last captured data. A frozen GUI can leave an older snapshot, which is explicitly timestamped. Observer shutdown is requested on GUI close. CI full regression uses verbose names and faulthandler; no gate is skipped.
+
+## CI Tcl isolation (2026.12.31.45)
+Run `python tools/run_regression.py` for the full suite, or add `--coverage` for merged branch coverage. Tk/Tcl test modules and imports of their test fixtures execute in separate processes. All children rediscover the same suite; the parent verifies the executed count equals the discovered count and the baseline, and fails on any nonzero exit or timeout. No platform skip conditions changed. Existing media and packaged model gates remain mandatory. This targets the observed cross-test Tcl lifetime risk; it does not prove a specific production crash is fixed.

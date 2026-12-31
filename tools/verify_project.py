@@ -183,7 +183,7 @@ def check_tests():
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT)
     result = subprocess.run(
-        [sys.executable, "-X", "faulthandler", "-m", "unittest", "discover", "-v", "-s", "tests", "-p", "test_*.py"],
+        [sys.executable, "-X", "faulthandler", str(ROOT / "tools" / "run_regression.py")],
         cwd=ROOT,
         env=env,
         capture_output=True,
@@ -192,7 +192,7 @@ def check_tests():
     if result.returncode:
         raise RuntimeError((result.stdout + "\n" + result.stderr)[-12000:])
     combined = result.stdout + result.stderr
-    count = re.search(r"Ran (\d+) tests?", combined)
+    count = re.search(r"REGRESSION TOTAL: (\d+) tests", combined)
     if count is None or int(count.group(1)) < 43:
         raise RuntimeError("regression suite did not run the minimum baseline of 43 tests")
     print(combined.strip())

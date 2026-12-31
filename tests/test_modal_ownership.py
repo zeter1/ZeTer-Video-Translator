@@ -1,5 +1,6 @@
 """Real Windows Tk ownership regression; uses only synthetic windows."""
 import ctypes
+import gc
 import sys
 import tkinter as tk
 import unittest
@@ -12,6 +13,10 @@ from videotranslator.ui import dialogs
 
 @unittest.skipUnless(sys.platform == "win32", "Windows HWND semantics")
 class ModalOwnershipTests(unittest.TestCase):
+    def tearDown(self):
+        # Reclaim any widget/callback cycles on the creating thread.
+        gc.collect()
+
     def test_import_confirmation_is_owned_and_cancel_unlocks_parent(self):
         root = tk.Tk()
         root.title("ZeTer synthetic modal regression")
@@ -92,11 +97,15 @@ class ModalOwnershipTests(unittest.TestCase):
             if popup is None:
                 root.after(30, confirm)
                 return
-            def descendants(w):
-                for child in w.winfo_children():
-                    yield child
-                    yield from descendants(child)
-            button = next(w for w in descendants(popup) if isinstance(w, ttk.Button) and w.cget("text") == "\u0414\u0430")
+            pending = list(popup.winfo_children())
+            button = None
+            while pending:
+                widget = pending.pop()
+                if isinstance(widget, ttk.Button) and widget.cget("text") == "\u0414\u0430":
+                    button = widget
+                    break
+                pending.extend(widget.winfo_children())
+            self.assertIsNotNone(button)
             button.invoke()
         root.after(150, confirm)
         def watchdog():
