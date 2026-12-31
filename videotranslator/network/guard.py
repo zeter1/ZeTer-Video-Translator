@@ -91,6 +91,11 @@ class NetworkStormGuard:
             self.probe_in_flight = True
             return "probe"
 
+    def abandon_probe(self) -> None:
+        """Release a claimed recovery slot when its caller cancels."""
+        with self.lock:
+            self.probe_in_flight = False
+
     def record_failure(self, component: str, exc: Exception) -> bool:
         """Возвращает True, если подробность этой ошибки ещё следует записать."""
         now = self.clock()

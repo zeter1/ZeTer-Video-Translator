@@ -255,6 +255,8 @@ def recognize(wav, cancel, *, progress=None, event_cb=None):
                 if event_cb:
                     event_cb("tinyasr_worker_failed", level="warning", returncode=child.returncode,
                              stderr=detail, processed_frames=monitor.done, total_frames=frames)
+                if not child.returncode:
+                    raise ValueError("TinyASR: превышен безопасный предел размера результата (16 МБ)")
                 raise ValueError(f"TinyASR/Node.js (код {child.returncode}): {detail}")
             output.seek(0)
             data = json.load(output)

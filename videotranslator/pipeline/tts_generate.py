@@ -261,6 +261,8 @@ class TTSGenerateMixin:
                         if not os.path.exists(path) or os.path.getsize(path) <= 200:
                             raise RuntimeError("TTS создал пустой файл")
                     except CancelledError:
+                        if mode == "probe":
+                            guard.abandon_probe()
                         raise
                     except Exception as exc:
                         guard.record_failure("edge_tts", exc)

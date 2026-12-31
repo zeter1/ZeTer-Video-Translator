@@ -81,7 +81,7 @@ class WorkflowTests(unittest.TestCase):
     def test_explicit_tinyasr_bypasses_whisper(self):
         self.args = (*self.args[:3], "tinyasr", *self.args[4:])
         self.tr.set_progress = Mock()
-        def recognized(*args, progress):
+        def recognized(*args, progress, event_cb=None):
             progress(16000*60, 16000*120, 15)
             return self.transcribe_video.return_value
         with patch("videotranslator.speech.local_asr.available", return_value=True), patch(
@@ -94,6 +94,16 @@ class WorkflowTests(unittest.TestCase):
                                 for c in self.tr.set_progress.call_args_list))
             self.get_whisper_model.assert_not_called()
             self.transcribe_video.assert_not_called()
+
+    def test_explicit_tinyasr_failure_uses_local_whisper(self):
+        self.args = (*self.args[:3], "tinyasr", *self.args[4:])
+        with patch("videotranslator.speech.local_asr.available", return_value=True), patch(
+                "videotranslator.speech.local_asr.node_runtime.find", return_value=("24", "node")), patch(
+                "videotranslator.speech.local_asr.recognize", side_effect=ValueError("language unknown")), patch(
+                "videotranslator.speech.local_asr.select_automatic", return_value=(True, "base", "test selection")):
+            self.assertIs(self.run_job(), WAITING, self.logs[-5:])
+            self.assertEqual(self.get_whisper_model.call_args.args[0], "base")
+            self.assertTrue(self.get_whisper_model.call_args.kwargs["local_only"])
 
     def test_automatic_tinyasr_fallback_uses_selected_whisper(self):
         self.args = (*self.args[:3], "auto", *self.args[4:])

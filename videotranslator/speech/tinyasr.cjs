@@ -41,8 +41,13 @@ function detect(){
   const out=x.tinyasr_alloc(n*4), last=Math.max(0,+count-size)
   // Scan beginning, then offsets up to 10 minutes and the entire remaining
   // timeline. Confidence consensus is a heuristic, not a speech/VAD guarantee.
-  const offsets=[...new Set([0,...Array.from({length:10},(_,i)=>Math.min(last,(i+1)*960000)),
+  const candidates=[...new Set([0,...Array.from({length:10},(_,i)=>Math.min(last,(i+1)*960000)),
     ...Array.from({length:16},(_,i)=>Math.floor(last*i/15))])].sort((a,b)=>a-b)
+  const offsets=[]
+  for(const offset of candidates){
+    if(!offsets.length || offset-offsets[offsets.length-1]>=size/2) offsets.push(offset)
+  }
+  if(last && offsets[offsets.length-1]!==last && last-offsets[offsets.length-1]>=size/4) offsets.push(last)
   const samples=[], votes=new Map()
   try {
     for(const offset of offsets){
@@ -55,8 +60,9 @@ function detect(){
         if(rms<0.0005){ samples.push({offset_sec:offset/16000,silent:true}); continue }
         if(x.tinylid_predict(h,p,size,16000,0,out)!==0) throw Error('language')
         const probs=new Float32Array(x.memory.buffer,out,n).slice()
-        const prob=Math.max(...probs), lang=str(x.tinylid_language(h,probs.indexOf(prob)))
+        const prob=Math.max(...probs)
         if(!Number.isFinite(prob)) continue
+        const lang=str(x.tinylid_language(h,probs.indexOf(prob)))
         samples.push({offset_sec:offset/16000,lang,prob})
         if(prob>=0.50){
           const vote=votes.get(lang)||{lang,count:0,weight:0}
