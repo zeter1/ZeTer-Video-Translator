@@ -80,6 +80,14 @@ Do not delete source videos. Final success requires verified MP4 video+audio. Re
 
 Follow [the version procedure](docs/ARCHITECTURE.md#application-version) once per delivered update and record the same version in the root CHANGELOG.
 
+## Обязательное ведение истории изменений
+
+- Единственный журнал версий — `CHANGELOG.md` на русском языке. Не создавайте отдельные CHANGELOG-файлы. `RELEASE_NOTES_RU.md` описывает конкретный выпуск, а не дублирует всю историю.
+- Перед правками прочитайте [правила ведения CHANGELOG](docs/CHANGELOG_GUIDE.md) и используйте [шаблон записи](docs/CHANGELOG_TEMPLATE.md).
+- Каждую новую версию описывайте с причиной, понятным результатом для пользователя, конкретными техническими изменениями, совместимостью, проверками и известными ограничениями. Не выдавайте планы или неподтверждённую публикацию за факт.
+- Сверьте запись с фактическим diff и результатами тестирования. Сохраняйте историю и доказательства, не придумывайте отсутствующие даты, номера или результаты. Документационные изменения не требуют нового EXE.
+- Перед передачей работы запустите `python tools/verify_changelog.py` и `python tools/test_verify_changelog.py`. Не ослабляйте проверки и не изменяйте защищённые README без отдельного разрешения владельца.
+
 ## Verification truthfulness
 
 `verify_task.py` runs static/import plus exact mapped regression selectors. If a task-card has no exact test, do not claim targeted coverage; use the full suite when behavior changed.

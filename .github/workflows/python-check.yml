@@ -32,6 +32,22 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Verify Russian changelog structure and version
+        shell: pwsh
+        env:
+          CHANGELOG_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ($env:CHANGELOG_BASE -and $env:CHANGELOG_BASE -notmatch "^0+$") {
+            git fetch --no-tags --depth=1 origin $env:CHANGELOG_BASE
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python tools/verify_changelog.py --base $env:CHANGELOG_BASE
+          } else {
+            python tools/verify_changelog.py
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test_verify_changelog.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Install runtime dependencies
         shell: pwsh
         run: |
