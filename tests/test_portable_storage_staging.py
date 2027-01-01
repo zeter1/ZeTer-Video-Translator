@@ -307,5 +307,121 @@ os._exit(0)
         self.assertEqual([path], list(self.source.iterdir()))
 
 
+
+    def test_mixed_directory_retains_wal_and_ordinary_files(self):
+        from videotranslator.core.storage_staging import stage_mixed_directory
+        nested = self.source / "данные"
+        nested.mkdir()
+        (nested / "empty").mkdir()
+        (nested / "settings.json").write_bytes(b'{"voice":"local"}')
+        db = nested / "jobs.db"
+        script = """
+import os, sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("PRAGMA journal_mode=WAL")
+c.execute("PRAGMA wal_autocheckpoint=0")
+c.execute("CREATE TABLE jobs (id INTEGER)")
+c.execute("INSERT INTO jobs VALUES (48)")
+c.commit()
+os._exit(0)
+"""
+        subprocess.run([sys.executable, "-c", script, str(db)], check=True, timeout=30)
+        wal = Path(str(db) + "-wal")
+        before = (db.read_bytes(), wal.read_bytes())
+        relative = db.relative_to(self.source)
+        result = stage_mixed_directory(self.source, self.staging,
+                                       databases=[relative], reserve_bytes=0)
+        self.assertEqual(before, (db.read_bytes(), wal.read_bytes()))
+        copied = result.directory / relative
+        connection = sqlite3.connect(copied)
+        try:
+            self.assertEqual([(48,)], connection.execute("SELECT id FROM jobs").fetchall())
+        finally:
+            connection.close()
+        self.assertFalse(Path(str(copied) + "-wal").exists())
+        self.assertFalse(Path(str(copied) + "-shm").exists())
+        self.assertTrue((result.directory / "данные" / "empty").is_dir())
+        self.assertEqual(b'{"voice":"local"}',
+                         (result.directory / "данные" / "settings.json").read_bytes())
+        self.assertEqual({relative.as_posix(), "данные/settings.json"},
+                         {entry.relative_path for entry in result.files})
+        for entry in result.files:
+            payload = (result.directory / entry.relative_path).read_bytes()
+            self.assertEqual(entry.sha256, hashlib.sha256(payload).hexdigest())
+            self.assertEqual(entry.size, len(payload))
+
+    def test_mixed_directory_rejects_unknown_sidecar_and_invalid_paths(self):
+        from videotranslator.core.storage_staging import stage_mixed_directory
+        db = self.source / "jobs.db"
+        connection = sqlite3.connect(db)
+        connection.execute("CREATE TABLE jobs (id INTEGER)")
+        connection.close()
+        foreign = self.source / "other-wal"
+        foreign.write_bytes(b"foreign")
+        for paths in ([Path("jobs.db")], [Path("../jobs.db")], [db], [Path("missing.db")]):
+            with self.subTest(paths=paths), self.assertRaises(StagingError):
+                stage_mixed_directory(self.source, self.staging,
+                                      databases=paths, reserve_bytes=0)
+            self.assertEqual([], list(self.staging.iterdir()))
+        self.assertEqual(b"foreign", foreign.read_bytes())
+        foreign.unlink()
+        for paths in ([], [Path("missing.db")], [Path("jobs.db"), Path("jobs.db")]):
+            with self.subTest(paths=paths), self.assertRaises(StagingError):
+                stage_mixed_directory(self.source, self.staging,
+                                      databases=paths, reserve_bytes=0)
+        self.assertEqual([], list(self.staging.iterdir()))
+
+    def test_mixed_directory_checks_total_space_and_source_mutation(self):
+        from videotranslator.core import storage_staging
+        db = self.source / "jobs.db"
+        connection = sqlite3.connect(db)
+        connection.execute("CREATE TABLE jobs (id INTEGER)")
+        connection.close()
+        ordinary = self.source / "settings.json"
+        ordinary.write_bytes(b"old")
+        before = db.read_bytes()
+        with patch.object(storage_staging.shutil, "disk_usage") as usage:
+            usage.return_value.free = 2 * len(before) + 2
+            with self.assertRaises(StagingError):
+                storage_staging.stage_mixed_directory(self.source, self.staging,
+                                                      databases=["jobs.db"], reserve_bytes=0)
+        original = storage_staging.stage_sqlite_database
+        def mutate(*args, **kwargs):
+            result = original(*args, **kwargs)
+            ordinary.write_bytes(b"modified")
+            return result
+        with patch.object(storage_staging, "stage_sqlite_database", side_effect=mutate):
+            with self.assertRaises(StagingError):
+                storage_staging.stage_mixed_directory(self.source, self.staging,
+                                                      databases=["jobs.db"], reserve_bytes=0)
+        self.assertEqual(before, db.read_bytes())
+        self.assertEqual([], list(self.staging.iterdir()))
+
+    def test_mixed_queue_rejects_expired_scope_during_database_backup(self):
+        from videotranslator.core import storage_staging
+        from videotranslator.core.storage_locks import QueueMigrationLocks
+        root = self.root / "runtime"
+        queue = root / "translated_texts"
+        with QueueMigrationLocks([root]) as scope:
+            lock = scope.owned_lock_path(root)
+            db = queue / "jobs.db"
+            connection = sqlite3.connect(db)
+            connection.execute("CREATE TABLE jobs (id INTEGER)")
+            connection.close()
+            before = db.read_bytes()
+            original = storage_staging.stage_sqlite_database
+            def expire(*args, **kwargs):
+                result = original(*args, **kwargs)
+                scope.__exit__(None, None, None)
+                return result
+            with patch.object(storage_staging, "stage_sqlite_database", side_effect=expire):
+                with self.assertRaises(StagingError):
+                    storage_staging.stage_mixed_directory(queue, self.staging,
+                        databases=["jobs.db"], reserve_bytes=0, queue_locks=scope)
+            self.assertEqual(before, db.read_bytes())
+            self.assertEqual([], list(self.staging.iterdir()))
+            self.assertTrue(lock.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
