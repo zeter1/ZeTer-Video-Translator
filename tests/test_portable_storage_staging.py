@@ -268,7 +268,7 @@ os._exit(0)
     def test_stage_file_rejects_special_names_and_sqlite_header(self):
         from videotranslator.core.storage_staging import stage_file
         for name, data in ((".application.lock", b"lock"), ("jobs.db", b"db"),
-                           ("jobs-wal", b"wal"), ("settings.json", b"SQLite format 3\\x00")):
+                           ("jobs-wal", b"wal"), ("settings.json", b"SQLite format 3\x00")):
             with self.subTest(name=name):
                 path = self.source / name
                 path.write_bytes(data)
