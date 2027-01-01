@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from videotranslator.ui import dialogs as messagebox
 from copy import deepcopy
+import tkinter as tk
 import time
 from videotranslator.config import DEFAULT_TARGET_LANGUAGE, MODELS_MAP, SETTINGS_LANGUAGE_VERSION, SPEECH_SPEED_LIMITS, TARGET_LANGUAGES, TOTAL_MAX_SPEECH_SPEED, get_target_language, get_target_language_by_code, get_voice_options
 from videotranslator.core.diagnostics import classify_exception, compact_exception
@@ -248,6 +249,17 @@ class UISettingsMixin:
                 self.file_logger.close()
         except Exception:
             pass
+        if getattr(self, "_storage_import_request", None):
+            # Leave Tk and the session journal alive for the offline copy. This
+            # application owns the interpreter. No scheduled task may restart.
+            self.root.withdraw()
+            for child in self.root.winfo_children():
+                if isinstance(child, tk.Toplevel):
+                    child.withdraw()
+            for timer in self.root.tk.splitlist(self.root.tk.call("after", "info")):
+                self.root.tk.call("after", "cancel", timer)
+            self.root.quit()
+            return
         try:
             if self.problem_logger:
                 self.problem_logger.close()

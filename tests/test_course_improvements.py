@@ -410,6 +410,75 @@ class AutomaticWindowTests(unittest.TestCase):
         self.assertEqual(app._requested_model_installs, [("piper-dmitri-ru","")])
         self.assertFalse(self.errors)
 
+    def test_import_shutdown_stops_scheduled_dispatch_before_releasing_lock(self):
+        import tkinter as tk
+        from videotranslator.ui.app import App
+        app = self.app
+        app._storage_import_request = {"source": "fixture"}
+        app._closing = True
+        app.problem_logger = Mock()
+        app.file_logger = None
+        app._close_vpn_notice = Mock()
+        app._task_dispatch_after_id = None
+        app._ui_pump = None
+        app._settings_save_after_id = None
+        app._diagnostic_observer = None
+        app.desktop = None
+        popup = tk.Toplevel(self.root)
+        called = Mock()
+        self.root.after(0, called)
+        App._finalize_close(app)
+        self.root.update()
+        called.assert_not_called()
+        self.assertEqual(popup.state(), "withdrawn")
+        app.problem_logger.close.assert_not_called()
+
+    def test_exchange_editor_keeps_edits_across_segments_and_themes(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from types import SimpleNamespace as NS
+        from videotranslator.ui.qwen import Panel
+        from videotranslator.ui.surfaces import palette
+
+        def walk(w):
+            for child in w.winfo_children():
+                yield child
+                yield from walk(child)
+
+        panel = object.__new__(Panel)
+        panel.app, panel.owner = self.app, self.root
+        panel.busy = panel.history = False
+        panel.table, panel.work = Mock(), Mock()
+        rows = [NS(id=i, start_ms=i*1000, end_ms=i*1000+900, source="Hello") for i in (1, 2)]
+        snapshot = NS(manifest=NS(segments=rows), generation=7, translations={1:"Раз", 2:"Два"})
+        store, video = Mock(), NS(name="Пример.mp4")
+        panel.current = lambda: (store, video, snapshot, None)
+        for light in (True, False):
+            self.app.light_theme = light
+            self.root._vt_desktop = NS(app=self.app)
+            panel.edit()
+            win = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+            win.geometry("570x430")
+            self.root.update()
+            boxes = [w for w in walk(win) if isinstance(w, tk.Text)]
+            buttons = {w.cget("text"):w for w in walk(win) if isinstance(w, ttk.Button)}
+            self.assertEqual(len(boxes), 2)
+            self.assertEqual(str(boxes[1].cget("insertbackground")), palette(self.root).fg)
+            self.assertEqual(str(buttons["Сохранить"].cget("style")), "ZMain.TButton")
+            for widget in [*boxes, *buttons.values()]:
+                self.assertTrue(widget.winfo_ismapped())
+                self.assertLessEqual(widget.winfo_rootx()+widget.winfo_width(),
+                                     win.winfo_rootx()+win.winfo_width())
+            boxes[1].insert("end", "!")
+            buttons["Далее"].invoke()
+            self.assertEqual(boxes[1].get("1.0", "end-1c"), "Два")
+            buttons["Назад"].invoke()
+            buttons["Сохранить"].invoke()
+            self.assertEqual(panel.work.call_args.args[:2],
+                             (store.edit_translations, ({1:"Раз!", 2:"Два"}, video, 7)))
+            panel.work.reset_mock()
+        self.assertFalse(self.errors)
+
     def test_priority_review_rejects_empty_and_saves_explicit_skip(self):
         import tkinter as tk
         from tkinter import ttk

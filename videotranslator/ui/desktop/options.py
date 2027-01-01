@@ -70,6 +70,9 @@ def set_option(a, item):
             a.light_theme=v
             from videotranslator.ui.surfaces import style_monitor, titlebar
             titlebar(a.root, light=v)
+            storage = getattr(a, "_storage_window", None)
+            if storage is not None and storage.winfo_exists():
+                style_monitor(storage, a.root)
             notices = getattr(a.root, "_translation_notifications", None)
             if notices and notices.window.winfo_exists():
                 notices.refresh_theme()

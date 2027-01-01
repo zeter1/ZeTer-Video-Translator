@@ -9,7 +9,7 @@ import queue
 import os
 import sys
 import tkinter as tk
-from videotranslator.core.paths import legacy_settings_path
+from videotranslator.core.paths import settings_path
 from videotranslator.core.diagnostics import classify_exception, compact_exception, redact_diagnostic_text
 from videotranslator.diagnostics.problem_logger import ProblemLogger
 from videotranslator.diagnostics.evidence import SESSION, DiagnosticObserver, export_diagnostics, previous_diagnostic_session, queue_evidence
@@ -48,7 +48,7 @@ class App(UILayoutMixin, UINetworkMixin, UIQueueMixin, UIBatchMixin, UITasksMixi
         self.root.minsize(690, 540)
         self.root.resizable(True, True)
 
-        self.config_file = legacy_settings_path()
+        self.config_file = settings_path()
         self.video_files = []
         self._cancel_event = threading.Event()
         self._processing = False

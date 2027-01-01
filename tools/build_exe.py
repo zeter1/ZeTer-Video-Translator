@@ -104,6 +104,7 @@ def main() -> None:
         "PyInstaller",
         "--noconfirm",
         "--clean",
+        "--noupx",  # Native wheels are verified byte for byte after extraction.
         mode,
         window,
         "--name",

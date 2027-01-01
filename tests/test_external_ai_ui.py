@@ -52,6 +52,12 @@ class QwenPanelTests(unittest.TestCase):
                     "Озвучить и собрать", "Загрузить выполненное задание"):
             self.assertEqual(p.buttons[key].cget("text"), key)
             self.assertTrue(p.buttons[key].winfo_ismapped())
+        p.win.geometry("940x530")
+        self.root.update()
+        for name, button in p.buttons.items():
+            self.assertTrue(button.winfo_ismapped(), name)
+            self.assertGreaterEqual(button.winfo_height(), button.winfo_reqheight(), name)
+        self.assertGreaterEqual(p.table.winfo_height(), 50)
         self.assertTrue(p.buttons["Озвучить и собрать"].instate(["disabled"]))
         with patch("videotranslator.ui.qwen.messagebox.showinfo"), patch("videotranslator.ui.qwen.filedialog.askopenfilenames", return_value=files[::-1]), patch(
                 "videotranslator.ui.qwen.messagebox.askyesno", return_value=True):

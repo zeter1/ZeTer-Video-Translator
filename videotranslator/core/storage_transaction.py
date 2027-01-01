@@ -160,8 +160,8 @@ def prepare_migration(entries, *, destination: Path, staging_parent: Path,
 
     owner_guard and schema_validator are trusted application callbacks, not
     values read from the manifest/UI. They must prove ownership and schema for
-    every category. This API has no production caller until those contracts
-    exist. The original source and live destinations are never modified.
+    every category. storage_import supplies these for a private snapshot.
+    The original source and live destinations are never modified.
     """
     if not callable(owner_guard) or not callable(schema_validator):
         raise StagingError("Missing application migration proof")
@@ -553,8 +553,8 @@ def publish_prepared_migration(root, entries, *, destination, staging_parent,
     """Publish a verified prepared transaction; durable intent precedes all moves.
 
     A failed or interrupted move leaves publishing state, never a successful
-    commit. Recovery must run before loading any live state. No production
-    callers are authorized until the application supplies real writer proof.
+    commit. Recovery must run before loading any live state. Production
+    snapshots are published inside a private, non-selectable root.
     """
     destination, staging_parent = Path(destination).absolute(), Path(staging_parent).absolute()
     entries = tuple(entries)

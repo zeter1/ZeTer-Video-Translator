@@ -129,6 +129,18 @@ class QueueMigrationLocks:
             raise StorageLockError('Cannot verify queue lock identity') from exc
         return path
 
+    def seal_private_import(self, root: Path):
+        """End only the private scope once all staged writes/readback are complete.
+
+        Windows refuses a directory rename with an open descendant. The private
+        path is never a selectable live root. Source locks remain held.
+        """
+        root = Path(root).absolute()
+        if not root.name.startswith(".vt-import-") or len(self._locks) < 2:
+            raise StorageLockError("Not a private import destination")
+        self.owned_lock_path(root)
+        self._locks.pop(root).release()
+
     def is_empty_queue_scaffold(self, root: Path) -> bool:
         path = self.owned_lock_path(root)
         checkpoints = path.parent

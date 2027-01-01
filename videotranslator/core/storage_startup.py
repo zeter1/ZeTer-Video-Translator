@@ -42,6 +42,9 @@ def find_startup_transaction_blockers(roots=None) -> tuple[StorageStartupBlocker
         try:
             backup = Path(candidate).expanduser().absolute() / "backups"
             root = _validated_storage_path(candidate)
+            if any(part.casefold().startswith(".vt-import-") for part in root.parts):
+                blockers.append(StorageStartupBlocker(root, "временная папка импорта"))
+                continue
             backup = root / "backups"
             if backup in seen:
                 continue
@@ -70,6 +73,7 @@ class LegacyQueueSelection:
     reason: str
     known_roots: tuple[Path, ...]
     override: Path | None
+    manual: bool = False
 
     @property
     def translated(self):
@@ -84,6 +88,13 @@ class LegacyQueueSelectionError(RuntimeError):
     pass
 
 
+class QueueConflict(LegacyQueueSelectionError):
+    def __init__(self, roots):
+        self.roots = roots
+        super().__init__("Найдены разные папки с данными переводов. Автоматическое объединение запрещено:\n" +
+                         "\n".join(str(root) for root in roots))
+
+
 def _startup_queue_roots():
     raw = str(os.environ.get("VIDEO_TRANSLATOR_RUNTIME_DIR") or "").strip()
     override = _validated_storage_path(raw) if raw else None
@@ -91,6 +102,8 @@ def _startup_queue_roots():
         paths.get_program_dir(), paths._default_runtime_root(), override
     ) if p is not None))
     for index, root in enumerate(roots):
+        if any(part.lower().startswith(".vt-import-") for part in root.parts):
+            raise LegacyQueueSelectionError("Рабочую копию незавершённого импорта запускать нельзя.")
         queue = root / "translated_texts"
         for other in roots[index + 1:]:
             other_queue = other / "translated_texts"
@@ -136,11 +149,7 @@ def _existing_queue_choice(roots, override):
                 "\n".join(str(root) for root in populated))
         return override, "explicit_override"
     if len(populated) > 1:
-        raise LegacyQueueSelectionError(
-            "Найдены разные папки с данными переводов. Автоматическое объединение запрещено:\n" +
-            "\n".join(str(root) for root in populated) +
-            "\nУкажите нужный существующий корень через VIDEO_TRANSLATOR_RUNTIME_DIR "
-            "для запуска этой копии программы.")
+        raise QueueConflict(populated)
     if populated:
         return populated[0], "existing_legacy_queue"
     return None, None
@@ -153,25 +162,32 @@ def _probe_queue(root):
             and paths._directory_is_writable(checkpoints))
 
 
-def select_startup_queue() -> LegacyQueueSelection:
+def select_startup_queue(*, manual=None) -> LegacyQueueSelection:
     """Select and retain an existing queue, or choose a writable clean queue.
 
     No bytes are imported or moved. Only the chosen queue's writable scaffold
     may be created (or an empty failed portable probe before fallback).
     """
     roots, override = _startup_queue_roots()
-    chosen, reason = _existing_queue_choice(roots, override)
+    if manual is not None:
+        if override is not None or manual not in roots or not _queue_has_state(manual):
+            raise LegacyQueueSelectionError("Выбранная очередь больше недоступна.")
+        chosen, reason = manual, "manual_choice"
+    else:
+        chosen, reason = _existing_queue_choice(roots, override)
     if chosen is not None:
         if not _probe_queue(chosen):
             raise LegacyQueueSelectionError(
                 f"Существующая или явно заданная очередь недоступна для записи: {chosen}. "
                 "Пустая очередь в другом месте не будет создана.")
-        return LegacyQueueSelection(chosen, reason, roots, override)
-    for index, candidate in enumerate(roots):
-        if _probe_queue(candidate):
-            return LegacyQueueSelection(candidate,
-                "portable_queue" if index == 0 else "fallback_queue", roots, override)
-    raise LegacyQueueSelectionError("Нет доступной для записи папки очереди.")
+        return LegacyQueueSelection(chosen, reason, roots, override, manual is not None)
+    try:
+        storage = paths.select_runtime_storage(roots[0], paths._default_runtime_root(),
+            models_override=os.environ.get("VIDEO_TRANSLATOR_MODELS_DIR"))
+    except OSError as exc:
+        raise LegacyQueueSelectionError("Нет доступной для записи папки данных.") from exc
+    return LegacyQueueSelection(storage.root,
+        "portable_queue" if storage.mode == "portable" else "fallback_queue", roots, override)
 
 
 def verify_startup_queue(selection: LegacyQueueSelection, lock):
@@ -179,7 +195,10 @@ def verify_startup_queue(selection: LegacyQueueSelection, lock):
     roots, override = _startup_queue_roots()
     if (roots, override) != (selection.known_roots, selection.override):
         raise LegacyQueueSelectionError("Расположение очередей изменилось во время запуска.")
-    chosen, _ = _existing_queue_choice(roots, override)
+    if selection.manual and (override is not None or selection.root not in roots
+                             or not _queue_has_state(selection.root)):
+        raise LegacyQueueSelectionError("Выбранная очередь изменилась.")
+    chosen, _ = _existing_queue_choice(roots, selection.root if selection.manual else override)
     if chosen is not None and chosen != selection.root:
         raise LegacyQueueSelectionError("Во время запуска обнаружены данные в другой папке очереди.")
     path = _validated_storage_path(selection.lock_path, directory=False)

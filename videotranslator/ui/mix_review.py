@@ -224,7 +224,7 @@ class TkMixReview:
         self.window = tk.Toplevel(app.root)
         self.window.title("Предпрослушивание аудиомикса")
         self.window.transient(app.root)
-        self.window.geometry("540x410")
+        self.window.geometry("590x470")
         self.window.protocol("WM_DELETE_WINDOW", self.end)
         self.closed = False
         self.window.bind("<Destroy>", self.destroyed, add="+")
@@ -279,8 +279,10 @@ class TkMixReview:
         foot.pack(fill="x", side="bottom")
         ttk.Button(foot, text="Отмена", command=self.end).pack(side="left")
         ttk.Button(foot, text="Обновить", command=self.request).pack(side="left", padx=8)
-        self.accept = ttk.Button(foot, text="Собрать видео", command=self.finish, state="disabled")
+        self.accept = ttk.Button(foot, text="Собрать видео", style="ZMain.TButton", command=self.finish, state="disabled")
         self.accept.pack(side="right")
+        from .surfaces import style_monitor
+        style_monitor(self.window, app.root)
         self.window.grab_set()
         try:
             c.request("mix")

@@ -76,17 +76,23 @@ def legacy_models_dir(root=None) -> Path:
     This preserves the historical behavior, including relative explicit paths.
     Migration preflight must validate those paths separately before moving data.
     """
+    if root is None and (active := active_storage()):
+        return active.models
     configured_root = os.environ.get("VIDEO_TRANSLATOR_MODELS_DIR") if root is None else None
     return Path(root or configured_root or legacy_default_models_dir()).expanduser()
 
 
 def legacy_whisper_cache_dir() -> Path:
     """Actual Whisper/ASR download cache; preserve historical XDG precedence."""
+    if active := active_storage():
+        return active.whisper
     return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "whisper"
 
 
 def legacy_tinyasr_dir() -> Path:
     """Actual TinyASR location; retain historical relative override semantics."""
+    if active := active_storage():
+        return active.models / "tinyasr"
     return Path(os.environ.get("VIDEO_TRANSLATOR_MODELS_DIR") or legacy_default_models_dir()) / "tinyasr"
 
 
@@ -151,7 +157,13 @@ def _directory_is_writable(path: Path) -> bool:
 
 
 def _get_runtime_subdir(name: str) -> Path:
-    """Resolve one mutable runtime directory with a portable-first policy."""
+    """Bootstrap pins the GUI root. Standalone library callers retain old behavior."""
+    if active := active_storage():
+        if name == "tts_cache":
+            cache = _validated_storage_path(active.cache)
+            cache.mkdir(parents=True, exist_ok=True)
+            return cache
+        return active.selection.directory(name)
     configured = str(os.environ.get("VIDEO_TRANSLATOR_RUNTIME_DIR") or "").strip()
     if not configured:
         primary = get_program_dir() / name
@@ -185,6 +197,7 @@ class _LegacyQueueBinding:
     checkpoints: Path
     translated_identity: os.stat_result
     checkpoints_identity: os.stat_result
+    storage: ActiveStorage
 
     def checked(self):
         for path, identity in ((self.translated, self.translated_identity),
@@ -209,7 +222,8 @@ def pin_legacy_queue(translated: Path) -> _LegacyQueueBinding:
         raise RuntimeError("Runtime queue is already bound")
     translated = _validated_storage_path(translated)
     checkpoints = _validated_storage_path(translated / "Контрольные точки")
-    binding = _LegacyQueueBinding(translated, checkpoints, translated.lstat(), checkpoints.lstat())
+    binding = _LegacyQueueBinding(translated, checkpoints, translated.lstat(), checkpoints.lstat(),
+                                  _bind_storage(translated.parent))
     binding.checked()
     _legacy_queue_binding = binding
     return binding
@@ -246,6 +260,8 @@ def get_translation_glossary_path() -> Path:
     reading that file when it exists, but new/protected installations fall back to
     the per-user runtime root instead of failing under Program Files ACLs.
     """
+    if active := active_storage():
+        return active.glossary
     primary = get_program_dir() / "translation_glossary.json"
     if primary.exists():
         return primary
@@ -264,8 +280,7 @@ def get_tts_cache_dir() -> Path:
     return _get_runtime_subdir("tts_cache")
 
 
-# Candidate storage selection. Do not bind the existing getters to this plan
-# until legacy discovery/migration and instance locking are integrated at startup.
+# One immutable storage selection per GUI instance.
 
 _STORAGE_CATEGORIES = (
     "settings", "models", "translated_texts", "translated_texts/Контрольные точки",
@@ -345,3 +360,92 @@ def select_runtime_storage(
     except (OSError, RuntimeError) as exc:
         # A caller must check for legacy state before activating this selection.
         return RuntimeStorageSelection(probe(fallback_dir), "fallback", str(exc), explicit_models)
+
+
+@dataclass(frozen=True)
+class ActiveStorage:
+    selection: RuntimeStorageSelection
+    settings: Path
+    glossary: Path
+    models: Path
+    whisper: Path
+    cache: Path
+    retained: tuple[str, ...]
+
+
+def active_storage() -> ActiveStorage | None:
+    binding = _legacy_queue_binding
+    return binding.checked().storage if binding else None
+
+
+def settings_path() -> Path:
+    active = active_storage()
+    return active.settings if active else legacy_settings_path()
+
+
+def work_directory() -> Path | None:
+    active = active_storage()
+    return active.selection.directory("work") if active else None
+
+
+def _bind_storage(root: Path) -> ActiveStorage:
+    """Bind under the acquired queue lock. Never move shared legacy data implicitly."""
+    explicit = bool(os.environ.get("VIDEO_TRANSLATOR_RUNTIME_DIR", "").strip())
+    portable = root == get_program_dir()
+    mode = "configured" if explicit else "portable" if portable else "fallback"
+    models_override = os.environ.get("VIDEO_TRANSLATOR_MODELS_DIR")
+    selected = select_runtime_storage(root, root, configured=root, models_override=models_override)
+    selection = RuntimeStorageSelection(root, mode, "queue_lock", selected.models_override)
+    roots = tuple(dict.fromkeys((root, get_program_dir(), _default_runtime_root())))
+    retained = []
+
+    def choose(label, target, others, *, directory=False):
+        for candidate in dict.fromkeys((target, *others)):
+            path = _validated_storage_path(candidate, directory=directory)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if directory:
+                if not any(child.name != ".manager.lock" for child in path.iterdir()):
+                    continue
+            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError("Unsafe settings file")
+            if path != target:
+                retained.append(label)
+            return path
+        return target
+
+    name = legacy_settings_path().name
+    settings = choose("settings", root / "settings" / name,
+                      [*(p / "settings" / name for p in roots), legacy_settings_path()])
+    glossary = choose("glossary", root / "settings/translation_glossary.json",
+                      [*(p / "settings/translation_glossary.json" for p in roots),
+                       *(p / "translation_glossary.json" for p in roots)])
+    models = selected.models_override or choose("models", root / "models",
+        [*(p / "models" for p in roots), legacy_default_models_dir()], directory=True)
+    old_whisper = legacy_whisper_cache_dir()
+    whisper = (_validated_storage_path(old_whisper) if os.environ.get("XDG_CACHE_HOME")
+               else choose("whisper", models / "whisper", [old_whisper], directory=True))
+    cache = choose("tts_cache", root / "tts_cache",
+                   [] if explicit else [p / "tts_cache" for p in roots], directory=True)
+    return ActiveStorage(selection, settings, glossary, models, whisper, cache, tuple(retained))
+
+
+
+def configure_library_storage(active: ActiveStorage) -> dict[str, str]:
+    """Process-local defaults only. Keep explicit and existing third-party stores."""
+    defaults = {}
+    home = Path.home()
+    old_argos = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share") / "argos-translate"
+    if (not os.environ.get("ARGOS_TRANSLATE_PACKAGE_DIR") and not os.environ.get("ARGOS_PACKAGES_DIR")
+            and not old_argos.exists() and not os.environ.get("XDG_DATA_HOME")):
+        defaults["ARGOS_PACKAGES_DIR"] = defaults["ARGOS_TRANSLATE_PACKAGE_DIR"] = str(active.models / "argos")
+    if not os.environ.get("XDG_CACHE_HOME"):
+        for key, name in (("TORCH_HOME", "torch"), ("HF_HUB_CACHE", "huggingface/hub")):
+            if key not in os.environ and not (home / ".cache" / name).exists():
+                if key == "HF_HUB_CACHE" and ("HF_HOME" in os.environ or "HUGGINGFACE_HUB_CACHE" in os.environ):
+                    continue
+                defaults[key] = str(active.models / name)
+    os.environ.update(defaults)
+    return defaults

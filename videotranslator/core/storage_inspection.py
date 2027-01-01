@@ -26,7 +26,7 @@ class StorageMeasurement:
 
 def storage_locations(*, program_dir, known_roots, config_file=None, models_root=None,
                       queue_lock_path=None, logs_root=None, whisper_cache=None,
-                      tinyasr_dir=None, selected_old_dir=None):
+                      tinyasr_dir=None, selected_old_dir=None, active=None):
     """Build only known application locations; no getters that probe or mkdir.
 
     Observed owner paths take precedence over candidate/legacy locations.
@@ -45,6 +45,12 @@ def storage_locations(*, program_dir, known_roots, config_file=None, models_root
         rows.append(StorageLocation(label, path, role, directory, measure))
 
     add("Папка программы", program_dir, "Каталог запуска", measure=False)
+    if active:
+        add("Папка данных", active.selection.root, "Активное хранилище", measure=False)
+        add("Словарь", active.glossary, "Фактический путь", directory=False)
+        add("Кэш озвучивания", active.cache, "Фактический путь")
+        for label, name in (("Рабочие файлы", "work"), ("Резервные копии", "backups")):
+            add(label, active.selection.path_for(name), "Активное хранилище")
     add("Настройки", config_file, "Фактический путь", directory=False)
     add("Модели", models_root, "Менеджер моделей")
     add("Whisper", whisper_cache, "Действующее правило ASR")

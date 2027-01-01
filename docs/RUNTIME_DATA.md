@@ -1,39 +1,41 @@
-# RUNTIME DATA
+# Данные ZeTer Video Translator
 
-These paths are mutable runtime evidence and should not be treated as source code:
+## Где искать данные
 
-- `Логи проблем/YYYY-MM-DD/` — text logs and structured session diagnostics by local date. The root holds the guide and [session selectors](DIAGNOSTIC_EVIDENCE.md#session-diagnostics-schema-6).
-- `logs/` — legacy text logs from older builds, preserved without automatic relocation;
-- `translated_texts/` — translated text/checkpoints;
-- `tts_cache/` — persistent recovery cache;
-- `work/` — runtime work files if present;
-- `__pycache__/` — generated Python cache.
-- `~/.video_translator_models/` — постоянное пользовательское хранилище локальных Marian/Argos/Piper данных и manifest/maintenance state. Оно специально находится вне каталога версии приложения, чтобы обновление/распаковка нового архива не требовали повторной установки голосов. Можно явно перенести через `VIDEO_TRANSLATOR_MODELS_DIR`.
+Откройте «Настройки» → «Хранение данных». В классическом режиме используйте одноимённую кнопку. В строках с фактическими путями показано, откуда программа читает и куда записывает данные. Известные прежние папки перечислены отдельно. Дважды щёлкните строку, чтобы открыть папку. Размеры вложенных папок пересекаются.
 
-Do not package live user logs/cache/output into a source refactor artifact unless explicitly requested.
+При чистом запуске в доступной для записи папке структура рядом с EXE такая.
 
-Final publication may create an owned `.vt-video-*.partial.mp4` in the output directory. Handled failures remove this staging copy while retaining the original completed candidate; sudden termination can leave the staging copy. It is not a published result and must not be treated as one. No automatic scan/deletion of old staging files is introduced.
+| Путь | Назначение |
+| --- | --- |
+| `settings/.video_translator_max_quality_sync.json` | Настройки приложения |
+| `settings/translation_glossary.json` | Словарь перевода |
+| `translated_texts/` | Сохранённые тексты |
+| `translated_texts/Контрольные точки/` | Очередь, состояние пакета, внешние задания ИИ, SQLite, переводы, распознавание, звук и фрагменты |
+| `models/` | Локальные модели, голоса, манифесты, загружаемые компоненты и поддерживаемые кэши |
+| `tts_cache/` | Кэш озвучки |
+| `work/` | Рабочие файлы обработки, в том числе сохранённые при ошибке записи готовые кандидаты |
+| `Логи проблем/YYYY-MM-DD/` | Отчёты и [диагностика](DIAGNOSTIC_EVIDENCE.md#session-diagnostics-schema-6) |
+| `backups/` | Журнал проверенного импорта |
 
-If saving a completed MP4 fails, the pipeline retains the system-temp `video_translator_*` job directory and prints the candidate path. This exception to ordinary cleanup preserves recovery material and detaches the directory from later jobs. Recovery is manual; copy the candidate to a safe location before OS temp cleanup. Retained directories may contain large WAV intermediates. A candidate moved successfully but rejected by the destination check remains at the destination for inspection and is not claimed to be valid.
+Некоторые файлы появятся только после использования функции. Путь исходного видео и выбранная папка вывода остаются внешними. Оставляйте свободное место для временных WAV, фрагментов и незавершённых копий.
 
-## Writable runtime location (pass 6)
+## Правила выбора
 
-Mutable runtime directories keep the existing portable behavior **when the application
-directory is really writable**. Before choosing that location, the program now proves write
-access with a small create/delete probe instead of relying on the current working directory
-or `os.access`.
+До загрузки очереди [storage_startup.py](../videotranslator/core/storage_startup.py) проверяет папку программы, прежнее расположение в `%LOCALAPPDATA%\VideoTranslatorPRO` (вне Windows — `~/.video_translator`) и явный `VIDEO_TRANSLATOR_RUNTIME_DIR`. У существующей очереди приоритет перед чистым запуском. Если найдены две очереди, требуется выбор для текущего запуска. Явный путь имеет приоритет, но пустой путь при обнаруженной очереди вызывает остановку. Недоступная существующая очередь также останавливает запуск. Автоматического слияния нет.
 
-If the application/EXE is installed into a protected location (for example `Program Files`),
-`Логи проблем/`, `translated_texts/` and `tts_cache/` automatically move to a
-per-user writable root:
+Для чистой установки программа пробует запись в каталоги рядом с EXE. Если это невозможно, открывает резервную папку профиля и показывает окно хранения. В исходниках опорная папка определяется по модулю. Текущий рабочий каталог и каталог распаковки PyInstaller не определяют корень. Если EXE находится во временной папке, перенесите его и данные в постоянное место до очистки временных файлов.
 
-- Windows: `%LOCALAPPDATA%\VideoTranslatorPRO\...`;
-- non-Windows source/testing fallback: `~/.video_translator/...`.
+[paths.py](../videotranslator/core/paths.py) закрепляет выбор под блокировкой очереди. Существующие настройки в профиле, прежний словарь рядом с программой, кэш и `~/.video_translator_models` могут продолжать использоваться на месте. Явный `VIDEO_TRANSLATOR_MODELS_DIR` задаёт отдельную папку менеджера моделей. Указывайте абсолютные пути. Для Whisper сохраняется приоритет `XDG_CACHE_HOME/whisper` и прежнего `~/.cache/whisper`. Учитываются настройки библиотек Argos, XDG, Hugging Face и Torch. Независимые системные кэши, временная распаковка EXE, WebView2 и общие ресурсы сторонних библиотек могут оставаться в профиле Windows. Старые `logs/` остаются на месте.
 
-`VIDEO_TRANSLATOR_RUNTIME_DIR` explicitly overrides that root. The persistent local model
-store remains independent and continues to use `~/.video_translator_models/` (or
-`VIDEO_TRANSLATOR_MODELS_DIR`). This split prevents an EXE installed under a read-only
-directory from failing while creating diagnostics, checkpoints or TTS recovery cache.
+## Копирование в отдельную папку на Windows
+
+1. Завершите текущую обработку и закройте другие экземпляры. При необходимости нажмите «Старая папка…», укажите каталог, содержащий `translated_texts`, и дождитесь оценки размеров. Предпросмотр ничего не переносит.
+2. Для текущей очереди можно дополнительно включить локальные модели и кэш. Выбор выключен по умолчанию. Явно переопределённые модели и сторонние папки останутся по прежним путям. При копировании сторонней очереди данные текущего профиля не добавляются.
+3. Выберите «Импорт копии…» и отдельное место вне источника, где ещё нет папки `ZeTer Data`. Проверьте пути. После подтверждения приложение закроется и начнёт копирование. Поддерживаются только собственные доверенные данные.
+4. После сообщения об успехе поместите EXE в созданную папку или укажите её в `VIDEO_TRANSLATOR_RUNTIME_DIR` при следующем запуске. Сверьте задачи, модели и файлы. Не обрабатывайте одну задачу одновременно из двух копий. Для возврата закройте программу и запустите исходную копию с исходными настройками путей.
+
+[storage_import.py](../videotranslator/core/storage_import.py) использует блокировки очередей, защиту файлов Windows от записи и повторную инвентаризацию. Проверяются свободное место, SHA-256, форматы и копии SQLite. Закрытая рабочая папка `.vt-import-*` становится `ZeTer Data` только после проверки результата. При отказе, отмене или сбое исходная очередь остаётся на месте. Устраните причину и начните новый импорт. Остатки прерванной попытки могут занимать место. Не запускайте их и не переименовывайте вручную. Неизвестные схемы, незавершённые транзакции, неподдерживаемые ссылки или активная запись могут заблокировать копирование. Если проблемы только с кэшем или моделями, снимите флажок и оставьте прежние файлы доступными. Журнал в `backups` не заменяет полную резервную копию.
 
 Corrupt persistent JSON is no longer silently disposable: settings and glossary loading
 preserve a timestamped `*.corrupt.*.json` copy before a later successful save can replace
@@ -54,7 +56,7 @@ in the directory are not part of that policy.
 
 ## Restart recovery (2026-12-18)
 
-Under the existing translation checkpoints directory, stage-recovery-v1 contains completed ASR JSON and validated master WAV/Pause Sync manifests. It is runtime data, not source. Preserve it across restarts. Completed jobs remove only their exact checkpoints; interrupted jobs retain them. The 32 GiB admission limit and 1 GiB free-space reserve do not evict existing data. Do not mix these checkpoints with source archives or delete them during ordinary TTS cache cleanup. MP4 fragment recovery is not implemented yet; see RESTART_RECOVERY.md.
+Under the existing translation checkpoints directory, stage-recovery-v1 contains completed ASR JSON and validated master WAV/Pause Sync manifests. It is runtime data, not source. Preserve it across restarts. Completed jobs remove only their exact checkpoints; interrupted jobs retain them. The 32 GiB admission limit and 1 GiB free-space reserve do not evict existing data. Do not mix these checkpoints with source archives or delete them during ordinary TTS cache cleanup. For MP4 fragment reuse see [RESTART_RECOVERY.md](RESTART_RECOVERY.md).
 
 ## Daily diagnostics
 

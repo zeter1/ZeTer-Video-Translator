@@ -75,10 +75,8 @@ class RuntimeModelManager:
     MARIAN_FILES = MARIAN_MODEL_FILES
 
     def __init__(self, root=None):
-        # Model data deliberately lives outside the application/install folder.
-        # Replacing the source tree or installing a newer EXE therefore does not
-        # remove already downloaded voices/models.  Tests may still pass an
-        # isolated root explicitly.
+        # Use the store pinned at startup, retaining explicit or legacy models.
+        # Replacing the EXE leaves this directory untouched.
         self.root = legacy_models_dir(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self._maintenance_state_path = self.root / "manager_state.json"

@@ -4,7 +4,8 @@ from pathlib import Path
 import queue
 import threading
 import tkinter as tk
-from tkinter import ttk, filedialog, simpledialog
+from tkinter import ttk, filedialog
+from .surfaces import style_monitor
 from . import dialogs as messagebox
 from .exchange_visibility import Visibility, job_states, hidden_jobs, finished_jobs
 import webbrowser
@@ -132,17 +133,19 @@ class Panel:
         self.action(toolbar, "Удалить выбранные", self.archive_selected, "left")
         self.action(toolbar, "Вернуть в список", self.restore_selected, "left")
         self.action(toolbar, "Очистить завершённые", self.clear_completed, "left")
-        header = tk.Frame(body, bg="#ede9fe", padx=14, pady=10)
-        header.pack(fill="x", pady=12)
+        header = tk.Frame(body, bg="#ede9fe", padx=14, pady=7)
+        header.pack(fill="x", pady=7)
         self.step = tk.Label(header, bg="#ede9fe", fg="#48279a", font=("Segoe UI", 12, "bold"))
         self.step.pack(anchor="w")
         self.tip = tk.Label(header, bg="#ede9fe", fg="#22203d", justify="left", wraplength=875,
                             font=("Segoe UI", 10))
         self.tip.pack(anchor="w")
         wrap = ttk.Frame(body)
+        # Only the list consumes spare space. Keep all four action rows visible
+        # when the instructions wrap or the window is at its minimum height.
         wrap.pack(fill="both", expand=True)
         columns = ["Видео", "Длина", "Языки", "Части", "Сегменты", "Перевод", "Озвучка"]
-        tree = self.table = ttk.Treeview(wrap, columns=columns, show="headings", height=7)
+        tree = self.table = ttk.Treeview(wrap, columns=columns, show="headings", height=1)
         for label, width in zip(columns, (190, 65, 78, 82, 103, 180, 125)):
             tree.heading(label, text=label)
             tree.column(label, width=width, minwidth=55)
@@ -171,13 +174,14 @@ class Panel:
         for title, group in groups:
             row = ttk.Frame(body)
             row.pack(fill="x", pady=3)
-            marker = ttk.Label(row, text=title, width=15, font=("Segoe UI", 10, "bold"))
+            marker = ttk.Label(row, text=title, width=13, font=("Segoe UI", 10, "bold"))
             marker.grid(row=0, column=0, sticky="w")
             self.markers.append(marker)
             for i, (label, fn) in enumerate(group, 1):
                 row.columnconfigure(i, weight=1)
                 self.buttons[label] = ttk.Button(row, text=label, command=fn)
-                self.buttons[label].grid(row=0, column=i, padx=3, ipady=5, sticky="ew")
+                self.buttons[label].grid(row=0, column=i, padx=3, sticky="ew")
+        self.buttons["Озвучить и собрать"].configure(style="ZMain.TButton")
         chatgpt = self.buttons["Скачать задание на перевод ChatGPT/CODEX"]
         for event in ("<Enter>", "<FocusIn>"):
             chatgpt.bind(event, lambda _: self.hint.config(text=CHATGPT_ZIP_HELP))
@@ -190,6 +194,8 @@ class Panel:
             missing.bind(event, lambda _: self.selection())
         ttk.Label(body, text="При загрузке задания в чат его текст получит выбранный сервис. Видео остаётся на компьютере.",
                   foreground="#555").pack(anchor="w", pady=(8,0))
+        if not self.desktop:
+            style_monitor(w, app.root)
         self.refresh()
         self.watch_timer = self.win.after(1500, self.watch)
 
@@ -486,6 +492,9 @@ class Panel:
     def limits(self):
         win = tk.Toplevel(self.owner)
         win.title("Оценочные лимиты для одного чата")
+        frame = ttk.Frame(win, padding=18)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
         fields = {}
         profile = Profile()
         service = tk.StringVar(value="qwen")
@@ -495,19 +504,19 @@ class Panel:
                 entry.delete(0, "end")
                 entry.insert(0, getattr(p, k))
         for i, (key, title) in enumerate((("qwen", "Qwen"), ("chatgpt", "ChatGPT/CODEX"))):
-            ttk.Radiobutton(win, text=title, value=key, variable=service, command=select).grid(row=0,column=i,pady=8)
+            ttk.Radiobutton(frame, text=title, value=key, variable=service, command=select).grid(row=0,column=i,pady=8)
         for i, (key, label) in enumerate(zip(asdict(profile), ("MD, символов", "MD, байт", "Ответ, символов",
                                                              "Ответ, байт", "Строк", "Резерв, %"))):
-            ttk.Label(win, text=label).grid(row=i+1, column=0, padx=10, pady=4, sticky="w")
-            fields[key] = ttk.Entry(win)
+            ttk.Label(frame, text=label).grid(row=i+1, column=0, padx=10, pady=7, sticky="w")
+            fields[key] = ttk.Entry(frame)
             fields[key].insert(0, getattr(profile, key))
             fields[key].grid(row=i+1, column=1, padx=10)
-        ttk.Label(win, text="Имена и термины").grid(row=7, column=0)
-        terms = ttk.Entry(win)
+        ttk.Label(frame, text="Имена и термины").grid(row=7, column=0)
+        terms = ttk.Entry(frame)
         terms.insert(0, self.terms or "")
         terms.grid(row=7, column=1)
         select()
-        ttk.Label(win, text="Оценка на одну часть с запасом. Доступный объём зависит от вашего тарифа и модели.",
+        ttk.Label(frame, text="Оценка на одну часть с запасом. Доступный объём зависит от вашего тарифа и модели.",
                   wraplength=330).grid(row=8,columnspan=2,padx=10,pady=8)
         def save():
             try:
@@ -517,8 +526,9 @@ class Panel:
                 return
             self.terms = terms.get()
             win.destroy()
-        ttk.Button(win, text="Применить для следующего экспорта", command=save).grid(
-            row=9, columnspan=2, pady=10, padx=10)
+        ttk.Button(frame, text="Применить для следующего экспорта", style="ZMain.TButton",
+                   command=save).grid(row=9, columnspan=2, pady=(8, 0), sticky="ew")
+        style_monitor(win, self.app.root)
 
     def smaller(self):
         s = self.current()[2]
@@ -648,17 +658,33 @@ class Panel:
         originals = {x.id:x.source for x in rows}
         translations = dict(s.translations)
         index = [0]
-        title = ttk.Label(win)
-        title.pack(pady=8)
+        win.geometry(f"{min(790, win.winfo_screenwidth()-60)}x{min(590, win.winfo_screenheight()-100)}")
+        win.minsize(550, 410)
+        win.columnconfigure(0, weight=1)
+        header = ttk.Frame(win, style="ZBase.TFrame")
+        header.grid(row=0, sticky="ew", padx=20, pady=(14, 10))
+        ttk.Label(header, text="Проверка текста", style="ZHeading.TLabel").pack(side="left")
+        title = ttk.Label(header, style="ZTime.TLabel")
+        title.pack(side="right")
         boxes = []
-        for label in ("Распознанная речь", "Перевод"):
-            ttk.Label(win, text=label).pack(anchor="w", padx=12)
-            box = tk.Text(win, height=6, width=74, wrap="word", undo=True)
-            box.pack(fill="both", expand=True, padx=12, pady=5)
+        for i, label in enumerate(("Распознанная речь", "Перевод"), 1):
+            win.rowconfigure(i, weight=1, uniform="text")
+            card = ttk.Frame(win, style="ZCard.TFrame", padding=(15, 11, 15, 13))
+            card.grid(row=i, sticky="nsew", padx=18, pady=5)
+            card.rowconfigure(1, weight=1)
+            card.columnconfigure(0, weight=1)
+            ttk.Label(card, text=label, style="ZSection.TLabel").grid(row=0, sticky="w", pady=(0, 7))
+            box = tk.Text(card, height=2, width=1, wrap="word", undo=True)
+            box.grid(row=1, column=0, sticky="nsew")
+            scroll = ttk.Scrollbar(card, command=box.yview)
+            scroll.grid(row=1, column=1, sticky="ns")
+            box.configure(yscrollcommand=scroll.set)
             boxes.append(box)
         def display():
             x = rows[index[0]]
-            title.config(text=f"{index[0]+1} из {len(rows)} · {x.start_ms/1000:g} – {x.end_ms/1000:g} с")
+            back.configure(state="normal" if index[0] else "disabled")
+            forward.configure(state="normal" if index[0]+1 < len(rows) else "disabled")
+            title.config(text=f"Реплика {index[0]+1} из {len(rows)} · {x.start_ms/1000:g} – {x.end_ms/1000:g} с")
             for box, data in zip(boxes, (originals, translations)):
                 box.delete("1.0", "end")
                 box.insert("1.0", data.get(x.id, ""))
@@ -680,17 +706,47 @@ class Panel:
             win.destroy()
             self.work(store.revise if edits else store.edit_translations,
                       (edits or translations, video, s.generation), lambda _: self.refresh())
-        for label, action in (("Назад", lambda: move(-1)), ("Далее", lambda: move(1)), ("Сохранить", save)):
-            ttk.Button(win, text=label, command=action).pack(side="left", padx=12, pady=12)
+        footer = ttk.Frame(win, style="ZCard.TFrame", padding=(14, 10))
+        footer.grid(row=3, sticky="ew", padx=18, pady=(7, 16))
+        back = ttk.Button(footer, text="Назад", command=lambda: move(-1))
+        forward = ttk.Button(footer, text="Далее", command=lambda: move(1))
+        back.pack(side="left")
+        forward.pack(side="left", padx=8)
+        ttk.Button(footer, text="Сохранить", style="ZMain.TButton", command=save).pack(side="right")
+        ttk.Button(footer, text="Отмена", command=win.destroy).pack(side="right", padx=8)
         display()
+        style_monitor(win, self.app.root)
+        boxes[1].focus_set()
 
     def rollback(self):
         store, video, s, _ = self.current()
         if s.generation:
-            n = simpledialog.askinteger("История", f"Вернуть версию от 0 до {s.generation-1}?",
-                                        parent=self.owner, minvalue=0, maxvalue=s.generation-1)
-            if n is not None:
+            win = tk.Toplevel(self.owner)
+            win.title("История перевода")
+            card = ttk.Frame(win, padding=20)
+            card.pack(fill="both", expand=True)
+            ttk.Label(card, text="Восстановить версию", style="ZSection.TLabel").pack(anchor="w")
+            ttk.Label(card, text=f"Номер версии от 0 до {s.generation-1}").pack(anchor="w", pady=(10, 4))
+            entry = ttk.Spinbox(card, from_=0, to=s.generation-1, width=26)
+            entry.set(s.generation-1)
+            entry.pack(fill="x", pady=(0, 14))
+
+            def restore():
+                try:
+                    n = int(entry.get())
+                    if not 0 <= n < s.generation:
+                        raise ValueError
+                except ValueError:
+                    messagebox.showwarning("История", "Проверьте номер версии.", parent=win)
+                    return
+                win.destroy()
                 self.work(store.rollback, (n, video, s.generation), lambda _: self.refresh())
+
+            ttk.Button(card, text="Восстановить", style="ZMain.TButton", command=restore).pack(side="right")
+            ttk.Button(card, text="Отмена", command=win.destroy).pack(side="left", padx=(0, 12))
+            style_monitor(win, self.app.root)
+            win.grab_set()
+            entry.focus_set()
 
     def _owner(self, jid, statuses):
         return next((t for t in reversed(self.tasks()) if t.get("status") in statuses

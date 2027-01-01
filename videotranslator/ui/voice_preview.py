@@ -201,6 +201,8 @@ def voice_dialog(app):
         dialog.destroy()
 
     preview_bar(panel, lambda: sample.get("1.0", "end-1c"), edge, options, speed.get).pack(anchor="w", pady=8)
-    ttk.Button(panel, text="Сохранить", command=save).pack(side="right")
+    ttk.Button(panel, text="Сохранить", style="ZMain.TButton", command=save).pack(side="right")
     ttk.Button(panel, text="Отмена", command=dialog.destroy).pack(side="right", padx=8)
+    from .surfaces import style_monitor
+    style_monitor(dialog, app.root)
     dialog.grab_set()

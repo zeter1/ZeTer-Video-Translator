@@ -706,6 +706,28 @@ class UITasksMixin:
         task_id = task_id or self._selected_task_id()
         if not task_id:
             return
+        replacements = {}
+        snapshot = self._task_snapshot(task_id)
+        if snapshot.get("status") == "failed" and not caption_change:
+            from tkinter import filedialog
+            previous_batch = snapshot.get("batch_state") or {}
+            for index, row in enumerate(previous_batch.get("files", [])):
+                if row.get("status") != "missing":
+                    continue
+                old = row["input"].get("path", "")
+                if not old or os.path.isfile(old):
+                    continue
+                if not row.get("source_proof") or previous_batch.get("external"):
+                    messagebox.showwarning("Исходник не найден",
+                        "Восстановите файл по прежнему пути или добавьте видео как новую задачу. "
+                        "Без подтверждённой контрольной суммы или для задания внешнего ИИ "
+                        "замена пути недоступна.")
+                    return False
+                candidate = filedialog.askopenfilename(parent=self.root,
+                    title=f"Укажите исходник {os.path.basename(old)} для проверки SHA-256")
+                if not candidate:
+                    return False
+                replacements[index] = candidate
         already_completed = False
         persisted = False
         with self._task_queue_lock:
@@ -714,6 +736,8 @@ class UITasksMixin:
             task = find_task(self._task_queue_state, task_id)
             if not task or str(task.get("status") or "") == "running":
                 return
+            if replacements and (task != snapshot or self._closing):
+                return False
             if str(task.get("status") or "") == "completed":
                 already_completed = True
             else:
@@ -721,6 +745,8 @@ class UITasksMixin:
                 task["finished_at"] = ""
                 task["updated_at"] = _now_iso()
                 batch = task.get("batch_state") or {}
+                for index, candidate in replacements.items():
+                    batch["files"][index]["requested_source"] = candidate
                 if caption_change:
                     jid, style = caption_change
                     items = [e for e in batch["files"] if e.get("external_job")==jid and e.get("status")!="succeeded"]

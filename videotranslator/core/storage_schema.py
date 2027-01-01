@@ -243,3 +243,87 @@ def validate_known_stage_formats(item, stage) -> tuple[str, ...]:
     verify_staged_directory(stage.directory, stage.files,
                             tuple(p for p in item.directories if p != "."))
     return tuple(checked)
+
+
+def validate_import_formats(item, stage):
+    """Accept only recognized queue formats, validated media pairs and text exports."""
+    from videotranslator.recovery.stages import _digest, _valid_asr, _valid_pauses, _check_audio
+    from videotranslator.recovery.fragments import SCHEMA
+    from videotranslator.recovery.translation import translation_segment_key
+    from videotranslator.config import voice_artifact_version
+
+    checked = set(validate_known_stage_formats(item, stage))
+    if item.entry.category == "settings":
+        return len(stage.files) == 1 and stage.files[0].relative_path == ".video_translator_max_quality_sync.json"
+    files = {f.relative_path: f for f in stage.files}
+    if item.entry.category == "models":
+        _require(".manager.lock" in files, "Missing model store lock")
+        for name in (*item.directories, *files):
+            rel = PurePosixPath(name)
+            _require(not any(p.endswith((".staging", ".previous", ".part", ".tmp"))
+                             or p == ".staging_manifest.json" for p in rel.parts),
+                     "Model transaction in progress")
+            if rel.name == "install_manifest.json":
+                manifest = _object(stage.directory / name)
+                _require(manifest.get("schema") == 1 and _identity(manifest.get("model_id"))
+                         and re.fullmatch(r"[a-f0-9]{64}", manifest.get("catalog_fingerprint", "")),
+                         "Invalid model manifest")
+            elif name == "manager_state.json":
+                _object(stage.directory / name)
+        return True
+    if item.entry.category == "tts_cache":
+        from videotranslator.config import TTS_CACHE_SCHEMA_VERSION
+        for name, file in files.items():
+            _require(file.size and re.fullmatch(r"[a-f0-9]{64}\.(json|mp3|wav)", name),
+                     "Unknown or unfinished cache entry")
+            stem = PurePosixPath(name).stem
+            if name.endswith(".json"):
+                _require(_object(stage.directory / name).get("schema_version") == TTS_CACHE_SCHEMA_VERSION
+                         and any(stem+ext in files for ext in (".mp3", ".wav")), "Invalid cache metadata")
+            else:
+                _require(stem+".json" in files, "Incomplete cache entry")
+        return True
+    for name in files:
+        if name in checked:
+            continue
+        rel = PurePosixPath(name)
+        if len(rel.parts) == 1 and rel.suffix.lower() in {".txt", ".srt"}:
+            checked.add(name)
+            continue
+        if rel.parts[0] != _CHECKPOINTS or rel.suffix != ".json":
+            continue
+        data = _object(stage.directory / name)
+        if len(rel.parts) == 2:
+            segments = data.get("segments")
+            _require(data.get("schema_version") == 1 and isinstance(segments, list)
+                     and isinstance(data.get("input"), dict)
+                     and all(isinstance(s, dict) and isinstance(s.get("translated"), str)
+                             and s.get("key") == translation_segment_key(s["start"], s["end"], s["source"])
+                             for s in segments), "Invalid translation checkpoint")
+        elif rel.parts[1] in {"stage-recovery-v1", "external-stages"}:
+            payload = data.get("payload")
+            _require(isinstance(payload, dict) and data.get("hash") == _digest(payload),
+                     "Invalid recovery checksum")
+            if rel.name == "asr.json":
+                _require(_valid_asr(payload["result"]) and isinstance(payload["features"], dict),
+                         "Invalid recognition")
+            else:
+                fragment = re.fullmatch(r"fragment-[0-9]{8}", rel.stem)
+                media = rel.with_suffix(".mp4" if fragment else ".wav").as_posix()
+                file = files.get(media)
+                _require(file and file.size > 0 and file.size == payload.get("size")
+                         and file.sha256 == payload.get("sha256"), "Invalid media checksum")
+                if fragment:
+                    _require(payload.get("schema") == SCHEMA and payload.get("index") == int(rel.stem[9:])
+                             and isinstance(payload.get("stream"), dict), "Invalid fragment")
+                else:
+                    duration = float(payload["duration"])
+                    _require(re.fullmatch(r"[a-f0-9]{64}", rel.stem)
+                             and _valid_pauses(payload["pauses"], duration), "Invalid voice checkpoint")
+                    _check_audio(stage.directory / media, duration, neutral_version=voice_artifact_version(payload))
+                checked.add(media)
+        else:
+            continue
+        checked.add(name)
+    _require(checked == set(files), "Unknown or incomplete checkpoint")
+    return True
