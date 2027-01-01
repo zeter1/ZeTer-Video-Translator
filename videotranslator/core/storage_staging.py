@@ -188,6 +188,41 @@ def stage_directory(source: Path, staging_parent: Path, *, reserve_bytes: int = 
         raise
 
 
+
+def stage_file(source: Path, staging_parent: Path, *,
+               reserve_bytes: int = 1024 ** 3) -> StagedDirectory:
+    """Stage a standalone ordinary file (e.g. settings/glossary), not a DB.
+
+    Caller must exclude all writers and validate the application schema.
+    Never replace the source or publish the staged file.
+    """
+    source = Path(source).absolute()
+    staging_parent = Path(staging_parent).absolute()
+    if reserve_bytes < 0:
+        raise ValueError("Negative space reserve")
+    info = _checked_stat(source)
+    if not stat.S_ISREG(info.st_mode) or not stat.S_ISDIR(_checked_stat(staging_parent).st_mode):
+        raise StagingError("Expected ordinary file and existing staging directory")
+    if source.is_relative_to(staging_parent) or staging_parent.is_relative_to(source.parent):
+        raise StagingError("Overlapping source and staging paths")
+    name = source.name.lower()
+    if (name == ".application.lock" or
+            name.endswith(("-wal", "-shm", "-journal", ".db", ".sqlite", ".sqlite3"))):
+        raise StagingError("Database or queue lock requires dedicated migration")
+    signature = _signature(info)
+    if shutil.disk_usage(staging_parent).free < signature[3] + reserve_bytes:
+        raise StagingError("Insufficient space for staging")
+    stage = Path(tempfile.mkdtemp(prefix=".vt-migration-", dir=staging_parent))
+    try:
+        result = _copy_verified(source, stage / source.name, signature)
+        _require_signature(_signature(_checked_stat(source)), signature,
+                           "Source changed after staging")
+        return StagedDirectory(stage, (result,))
+    except Exception as exc:
+        _cleanup_failed_stage(stage, exc)
+        raise
+
+
 def _sqlite_inventory(source: Path):
     entries = {}
     for suffix in ("", "-wal", "-shm", "-journal"):
