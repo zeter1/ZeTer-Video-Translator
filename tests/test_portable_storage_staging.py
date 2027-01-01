@@ -1,5 +1,7 @@
 import hashlib
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -80,26 +82,36 @@ class StorageStagingTests(unittest.TestCase):
 
     def test_sqlite_backup_retains_committed_wal_rows(self):
         db = self.source / "задачи.sqlite3"
-        with sqlite3.connect(db) as connection:
-            self.addCleanup(connection.close)
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA wal_autocheckpoint=0")
-            connection.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, status TEXT)")
-            connection.execute("INSERT INTO tasks VALUES (7, 'interrupted')")
-            connection.execute("PRAGMA user_version=48")
-            connection.commit()
-            wal = Path(str(db) + "-wal")
-            original = (db.read_bytes(), wal.read_bytes())
-            result = stage_sqlite_database(db, self.staging, reserve_bytes=0)
-            self.assertEqual(original, (db.read_bytes(), wal.read_bytes()))
-            copy = result.directory / db.name
-            with sqlite3.connect(copy) as restored:
-                self.assertEqual([(7, "interrupted")], restored.execute("SELECT * FROM tasks").fetchall())
-                self.assertEqual((48,), restored.execute("PRAGMA user_version").fetchone())
-                self.assertEqual(("ok",), restored.execute("PRAGMA quick_check").fetchone())
-            restored.close()
-            self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), result.files[0].sha256)
-            self.assertEqual([copy], list(result.directory.iterdir()))
+        # A committed WAL left by an abruptly exited writer is a quiescent
+        # source. An open SQLite writer in this process is not: on Windows
+        # last-write metadata may differ between its open handle and the path.
+        script = """
+import os
+import sqlite3
+import sys
+connection = sqlite3.connect(sys.argv[1])
+connection.execute("PRAGMA journal_mode=WAL")
+connection.execute("PRAGMA wal_autocheckpoint=0")
+connection.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, status TEXT)")
+connection.execute("INSERT INTO tasks VALUES (7, 'interrupted')")
+connection.execute("PRAGMA user_version=48")
+connection.commit()
+os._exit(0)
+"""
+        subprocess.run([sys.executable, "-c", script, str(db)], check=True, timeout=30)
+        wal = Path(str(db) + "-wal")
+        self.assertGreater(wal.stat().st_size, 32)
+        original = (db.read_bytes(), wal.read_bytes())
+        result = stage_sqlite_database(db, self.staging, reserve_bytes=0)
+        self.assertEqual(original, (db.read_bytes(), wal.read_bytes()))
+        copy = result.directory / db.name
+        with sqlite3.connect(copy) as restored:
+            self.assertEqual([(7, "interrupted")], restored.execute("SELECT * FROM tasks").fetchall())
+            self.assertEqual((48,), restored.execute("PRAGMA user_version").fetchone())
+            self.assertEqual(("ok",), restored.execute("PRAGMA quick_check").fetchone())
+        restored.close()
+        self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), result.files[0].sha256)
+        self.assertEqual([copy], list(result.directory.iterdir()))
 
     def test_invalid_sqlite_does_not_leave_stage(self):
         db = self.source / "broken.db"
