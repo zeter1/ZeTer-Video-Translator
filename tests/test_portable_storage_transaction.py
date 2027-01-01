@@ -8,6 +8,7 @@ from videotranslator.core.storage_migration import discover_legacy_storage
 from videotranslator.core.storage_transaction import (
     inspect_transaction, prepare_migration, revalidate_prepared_migration,
     publish_prepared_migration, rollback_interrupted_publication,
+    verify_committed_publication,
 )
 from videotranslator.core.storage_staging import StagingError
 
@@ -196,6 +197,110 @@ class StorageTransactionTests(unittest.TestCase):
             self.assertEqual(before.st_ino, scope.owned_lock_path(self.dest).stat().st_ino)
             self.assertEqual("{}", (lock.parent / "translation_tasks.json").read_text(encoding="utf-8"))
             self.assertEqual("{}", (old_cp / "translation_tasks.json").read_text(encoding="utf-8"))
+
+
+    def committed_readback(self, prepared):
+        options = self.options()
+        options.pop("schema_validator")
+        return verify_committed_publication(prepared.directory, self.entries(), **options)
+
+    def test_committed_readback_rejects_live_corruption(self):
+        prepared = self.prepare()
+        publish_prepared_migration(prepared.directory, self.entries(), **self.options())
+        result = self.committed_readback(prepared)
+        self.assertEqual("committed", result.state)
+        self.assertFalse(result.may_activate)
+        target = self.dest / "work" / self.source.name
+        target.write_bytes(b"corrupted")
+        with self.assertRaises(StagingError):
+            self.committed_readback(prepared)
+        self.assertEqual(b"corrupted", target.read_bytes())
+        self.assertEqual(b"synthetic data", self.source.read_bytes())
+
+    def test_changed_source_after_rename_blocks_commit(self):
+        from videotranslator.core import storage_transaction as tx
+        prepared = self.prepare()
+        real_move = tx._move_no_replace
+        def change_source(source, target):
+            real_move(source, target)
+            self.source.write_bytes(b"changed by another writer")
+        with mock.patch.object(tx, "_move_no_replace", side_effect=change_source):
+            with self.assertRaises(StagingError):
+                publish_prepared_migration(prepared.directory, self.entries(), **self.options())
+        self.assertEqual("publishing", inspect_transaction(prepared.directory, staging_parent=self.backups).state)
+        self.assertEqual(b"changed by another writer", self.source.read_bytes())
+        self.assertEqual(b"synthetic data", (self.dest / "work" / self.source.name).read_bytes())
+        with self.assertRaises(StagingError):
+            rollback_interrupted_publication(prepared.directory, self.entries(), **self.options())
+
+    def test_failure_after_all_moves_before_commit_marker_can_retry(self):
+        from videotranslator.core import storage_transaction as tx
+        prepared = self.prepare()
+        real_write = tx._write_journal
+        def interrupt(root, data):
+            if data["state"] == "committed":
+                raise OSError("synthetic commit interruption")
+            real_write(root, data)
+        with mock.patch.object(tx, "_write_journal", side_effect=interrupt):
+            with self.assertRaises(OSError):
+                publish_prepared_migration(prepared.directory, self.entries(), **self.options())
+        self.assertEqual("publishing", inspect_transaction(prepared.directory, staging_parent=self.backups).state)
+        self.assertTrue((self.dest / "work" / self.source.name).is_file())
+        self.assertEqual("prepared", rollback_interrupted_publication(
+            prepared.directory, self.entries(), **self.options()).state)
+        self.assertEqual("committed", publish_prepared_migration(
+            prepared.directory, self.entries(), **self.options()).state)
+        self.assertEqual("committed", self.committed_readback(prepared).state)
+
+    def test_committed_missing_empty_unit_and_private_container_block_readback(self):
+        prepared = self.prepare()
+        publish_prepared_migration(prepared.directory, self.entries(), **self.options())
+        (self.dest / "work" / "empty").rmdir()
+        with self.assertRaises(StagingError):
+            self.committed_readback(prepared)
+
+    def test_rollback_rejects_replaced_published_unit(self):
+        import os
+        from videotranslator.core import storage_transaction as tx
+        prepared = self.prepare()
+        real_move = tx._move_no_replace
+        def interrupt(source, target):
+            if target.name == self.source.name:
+                real_move(source, target)
+                raise OSError("synthetic interruption")
+            real_move(source, target)
+        with mock.patch.object(tx, "_move_no_replace", side_effect=interrupt):
+            with self.assertRaises(OSError):
+                publish_prepared_migration(prepared.directory, self.entries(), **self.options())
+        target = self.dest / "work" / self.source.name
+        foreign = self.base / "foreign"
+        foreign.write_bytes(self.source.read_bytes())
+        os.replace(foreign, target)
+        with self.assertRaises(StagingError):
+            rollback_interrupted_publication(prepared.directory, self.entries(), **self.options())
+        self.assertEqual(b"synthetic data", target.read_bytes())
+        self.assertEqual("publishing", inspect_transaction(prepared.directory, staging_parent=self.backups).state)
+
+    def test_unclassified_journal_residue_is_preserved_and_blocks_recovery(self):
+        prepared = self.prepare()
+        publish_prepared_migration(prepared.directory, self.entries(), **self.options())
+        residue = prepared.directory / ".journal-interrupted.tmp"
+        residue.write_bytes(b'{"incomplete":')
+        with self.assertRaises(StagingError):
+            self.committed_readback(prepared)
+        self.assertEqual(b'{"incomplete":', residue.read_bytes())
+        self.assertEqual(b"synthetic data", self.source.read_bytes())
+
+    def test_committed_readback_requires_owner_proof_before_source_review(self):
+        from videotranslator.core import storage_transaction as tx
+        prepared = self.prepare()
+        publish_prepared_migration(prepared.directory, self.entries(), **self.options())
+        options = self.options()
+        options.pop("schema_validator")
+        options["owner_guard"] = lambda entry: False
+        with mock.patch.object(tx, "_review_one", side_effect=AssertionError("source read without proof")):
+            with self.assertRaises(StagingError):
+                verify_committed_publication(prepared.directory, self.entries(), **options)
 
 
 if __name__ == "__main__":

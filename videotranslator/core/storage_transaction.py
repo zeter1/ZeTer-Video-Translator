@@ -100,9 +100,12 @@ def _require_review(review, *, ignore_space=False):
         raise StagingError("Migration review has unresolved structural conflicts")
 
 
-def _owners(review, destination, queue_locks, owner_guard):
-    for item in review.items:
-        entry = item.entry
+def _entry_owners(entries, destination, queue_locks, owner_guard):
+    if not callable(owner_guard):
+        raise StagingError("Missing application writer proof")
+    for entry in entries:
+        if entry.retained:
+            continue
         if entry.category == "translated_texts":
             if not isinstance(queue_locks, QueueMigrationLocks):
                 raise StagingError("Queue migration requires live compatible locks")
@@ -112,11 +115,15 @@ def _owners(review, destination, queue_locks, owner_guard):
             raise StagingError("Application writer exclusion not verified")
 
 
+def _owners(review, destination, queue_locks, owner_guard):
+    _entry_owners((item.entry for item in review.items), destination, queue_locks, owner_guard)
+
+
 def _directory_paths(item):
     return tuple(p for p in item.directories if p != ".")
 
 
-def _validate_copy(item, stage, schema_validator):
+def _validate_stage_inventory(item, stage):
     # Ordinary files must agree with the reviewed source hash. SQLite backup
     # bytes may differ from the raw DB/WAL group; schema validation is required.
     source = {f.relative_path: f for f in item.files if f.kind == "file"}
@@ -128,6 +135,10 @@ def _validate_copy(item, stage, schema_validator):
         new = actual[relative]
         if (new.size, new.sha256) != (old.size, old.sha256):
             raise StagingError("Ordinary source changed since review")
+
+
+def _validate_copy(item, stage, schema_validator):
+    _validate_stage_inventory(item, stage)
     verify_staged_directory(stage.directory, stage.files, _directory_paths(item))
     if schema_validator(item, stage) is not True:
         raise StagingError("Application schema validation not verified")
@@ -372,6 +383,11 @@ def _publication_layout(review, stages, records, destination, queue_locks):
     units, containers = [], {}
     for item, stage, record in zip(review.items, stages, records, strict=True):
         entry = item.entry
+        _validate_stage_inventory(item, stage)
+        if set(record["directories"]) != set(_directory_paths(item)):
+            raise StagingError("Publication directory inventory differs from reviewed source")
+        if not _exists(stage.directory) or not stat.S_ISDIR(_checked_stat(stage.directory).st_mode):
+            raise StagingError("Missing private publication container")
         files = {_relative(f.relative_path): f for f in stage.files}
         if len(files) != len(stage.files):
             raise StagingError("Duplicate publication file")
@@ -401,6 +417,8 @@ def _publication_layout(review, stages, records, destination, queue_locks):
                 raise StagingError("Unexpected staged queue lock layout")
         for anchor in anchors:
             src, dst = source_root / anchor, target_root / anchor
+            if not _exists(src) or not stat.S_ISDIR(_checked_stat(src).st_mode):
+                raise StagingError("Missing private publication anchor")
             containers[src] = set()
             containers[dst] = set()
             for child in dirs | files.keys():
@@ -534,6 +552,7 @@ def publish_prepared_migration(root, entries, *, destination, staging_parent,
     """
     destination, staging_parent = Path(destination).absolute(), Path(staging_parent).absolute()
     entries = tuple(entries)
+    database_inventory = {Path(k): tuple(v) for k, v in (database_inventory or {}).items()}
     prepared = revalidate_prepared_migration(root, entries, destination=destination,
         staging_parent=staging_parent, owner_guard=owner_guard, schema_validator=schema_validator,
         database_inventory=database_inventory, queue_locks=queue_locks)
@@ -557,12 +576,50 @@ def publish_prepared_migration(root, entries, *, destination, staging_parent,
         _check_path(unit.target)
         _move_no_replace(unit.source, unit.target)
     _owners(review, destination, queue_locks, owner_guard)
+    # Do not commit bytes from a stale source, even if the staged bytes are
+    # internally consistent. Fresh review ignores only target occupancy.
+    fresh = _fresh_source_review(entries, data, destination, database_inventory, queue_locks)
+    _owners(fresh, destination, queue_locks, owner_guard)
     if not all(_positions(units, containers, identities)):
         raise StagingError("Publication incomplete")
-    _owners(review, destination, queue_locks, owner_guard)
+    _owners(fresh, destination, queue_locks, owner_guard)
     data["state"] = "committed"
     _write_journal(root, data)
+    _, recorded = _read_manifest(root, staging_parent)
+    if recorded != data:
+        raise StagingError("Committed journal readback mismatch")
+    _owners(fresh, destination, queue_locks, owner_guard)
     # This is a byte-publication marker only, not startup authorization.
+    return TransactionInspection("committed", len(stages))
+
+
+def verify_committed_publication(root, entries, *, destination, staging_parent,
+                                 owner_guard, database_inventory=None, queue_locks=None):
+    """Strict pre-activation byte readback, not a production activation gate.
+
+    Only trusted current discovery and continuous owner proof may be used.
+    Original source is retained and must still match the recorded plan. A
+    changed source or target, missing unit, or journal residue blocks reuse.
+    This does not certify application schemas or allow startup on its own.
+    """
+    destination, staging_parent = Path(destination).absolute(), Path(staging_parent).absolute()
+    if staging_parent != destination / "backups":
+        raise StagingError("Unexpected transaction parent")
+    entries = tuple(entries)
+    root, data = _read_manifest(root, staging_parent)
+    if data["state"] != "committed":
+        raise StagingError("No committed publication")
+    _entry_owners(entries, destination, queue_locks, owner_guard)
+    review = _fresh_source_review(entries, data, destination, database_inventory, queue_locks)
+    _owners(review, destination, queue_locks, owner_guard)
+    stages = _read_stages(root, data, verify=False)
+    units, containers = _publication_layout(review, stages, data["stages"], destination, queue_locks)
+    if not all(_positions(units, containers, data.get("publication_identities"))):
+        raise StagingError("Committed publication incomplete")
+    _, recorded = _read_manifest(root, staging_parent)
+    if recorded != data:
+        raise StagingError("Committed journal changed during verification")
+    _owners(review, destination, queue_locks, owner_guard)
     return TransactionInspection("committed", len(stages))
 
 
@@ -583,6 +640,9 @@ def rollback_interrupted_publication(root, entries, *, destination, staging_pare
     root, data = _read_manifest(root, staging_parent)
     if data["state"] != "publishing":
         raise StagingError("No interrupted publication")
+    entries = tuple(entries)
+    database_inventory = {Path(k): tuple(v) for k, v in (database_inventory or {}).items()}
+    _entry_owners(entries, destination, queue_locks, owner_guard)
     review = _fresh_source_review(entries, data, destination, database_inventory, queue_locks)
     _owners(review, destination, queue_locks, owner_guard)
     stages = _read_stages(root, data, verify=False)
@@ -600,7 +660,12 @@ def rollback_interrupted_publication(root, entries, *, destination, staging_pare
     for item, stage in zip(review.items, stages, strict=True):
         _validate_copy(item, stage, schema_validator)
         _owners(review, destination, queue_locks, owner_guard)
+    fresh = _fresh_source_review(entries, data, destination, database_inventory, queue_locks)
+    _owners(fresh, destination, queue_locks, owner_guard)
     data.pop("publication_identities")
     data["state"] = "prepared"
     _write_journal(root, data)
+    if inspect_transaction(root, staging_parent=staging_parent).state != "prepared":
+        raise StagingError("Rolled back journal failed readback")
+    _owners(fresh, destination, queue_locks, owner_guard)
     return TransactionInspection("prepared", len(stages))
