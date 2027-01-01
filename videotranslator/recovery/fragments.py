@@ -10,29 +10,16 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import stat
 import tempfile
 
-from videotranslator.recovery.stages import StageRecovery, _digest, _identity
+from videotranslator.recovery.stages import StageRecovery, _digest, _identity, _check_recovery_entry
 
 SCHEMA = 1
 
 
 def _safe_entry(path, directory=False):
-    """Reject reparse points, links, nonregular files and shared file inodes."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return
-    if (stat.S_ISLNK(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
-        raise OSError("Fragment recovery: unexpected link or reparse point")
-    if directory:
-        if not stat.S_ISDIR(info.st_mode):
-            raise OSError("Fragment recovery: expected directory")
-    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise OSError("Fragment recovery: expected exclusively owned regular file")
-
+    """Use the same ownership boundary as ASR and voice checkpoints."""
+    _check_recovery_entry(path, directory=directory)
 
 def atomic_write_json(path, data):
     # Exclusive random temp rather than a predictable manifest temporary name.
