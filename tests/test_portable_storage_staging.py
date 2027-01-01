@@ -254,5 +254,58 @@ os._exit(0)
         self.assertEqual([], list(self.staging.iterdir()))
 
 
+
+    def test_stage_single_settings_file_verified(self):
+        from videotranslator.core.storage_staging import stage_file
+        payload = self.source / "настройки.json"
+        payload.write_bytes(b'{"voice":"local"}')
+        result = stage_file(payload, self.staging, reserve_bytes=0)
+        self.assertEqual(payload.read_bytes(), (result.directory / payload.name).read_bytes())
+        self.assertEqual(result.files[0].sha256, hashlib.sha256(payload.read_bytes()).hexdigest())
+        self.assertEqual(result.files[0].relative_path, payload.name)
+        self.assertEqual(result.files[0].size, payload.stat().st_size)
+
+    def test_stage_file_rejects_special_names_and_sqlite_header(self):
+        from videotranslator.core.storage_staging import stage_file
+        for name, data in ((".application.lock", b"lock"), ("jobs.db", b"db"),
+                           ("jobs-wal", b"wal"), ("settings.json", b"SQLite format 3\\x00")):
+            with self.subTest(name=name):
+                path = self.source / name
+                path.write_bytes(data)
+                with self.assertRaises(StagingError):
+                    stage_file(path, self.staging, reserve_bytes=0)
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual([], list(self.staging.iterdir()))
+
+    def test_stage_file_rejects_mutation_and_low_space(self):
+        from videotranslator.core import storage_staging
+        path = self.source / "settings.json"
+        path.write_bytes(b"old")
+        with patch.object(storage_staging.shutil, "disk_usage") as usage:
+            usage.return_value.free = 2
+            with self.assertRaises(StagingError):
+                storage_staging.stage_file(path, self.staging, reserve_bytes=0)
+        original = storage_staging._copy_verified
+        def mutate(*args, **kwargs):
+            result = original(*args, **kwargs)
+            path.write_bytes(b"new content")
+            return result
+        with patch.object(storage_staging, "_copy_verified", side_effect=mutate):
+            with self.assertRaises(StagingError):
+                storage_staging.stage_file(path, self.staging, reserve_bytes=0)
+        self.assertEqual([], list(self.staging.iterdir()))
+        self.assertEqual(b"new content", path.read_bytes())
+
+    def test_stage_file_rejects_directory_and_overlapping_parent(self):
+        from videotranslator.core.storage_staging import stage_file
+        path = self.source / "settings.json"
+        path.write_bytes(b"settings")
+        with self.assertRaises(StagingError):
+            stage_file(self.source, self.staging, reserve_bytes=0)
+        with self.assertRaises(StagingError):
+            stage_file(path, self.source, reserve_bytes=0)
+        self.assertEqual([path], list(self.source.iterdir()))
+
+
 if __name__ == "__main__":
     unittest.main()
