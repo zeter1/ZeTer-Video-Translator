@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 import os
 from pathlib import Path
@@ -137,3 +138,61 @@ def get_translation_glossary_path() -> Path:
 def get_tts_cache_dir() -> Path:
     """Постоянный кэш озвучки, переживающий перезапуск программы."""
     return _get_runtime_subdir("tts_cache")
+
+
+# Candidate storage selection. Do not bind the existing getters to this plan
+# until legacy discovery/migration and instance locking are integrated at startup.
+
+_STORAGE_CATEGORIES = (
+    "settings", "models", "translated_texts", "translated_texts/Контрольные точки",
+    "tts_cache", "work", "Логи проблем", "backups",
+)
+
+
+def _storage_path(root: Path, category: str) -> Path:
+    if category not in _STORAGE_CATEGORIES:
+        raise ValueError(f"Unknown runtime storage category: {category}")
+    path = root / category
+    # Reject redirected categories (including junctions resolving elsewhere).
+    if path.resolve() != path:
+        raise OSError(f"Redirected runtime storage category: {category}")
+    return path
+
+
+@dataclass(frozen=True)
+class RuntimeStorageSelection:
+    root: Path
+    mode: str
+    reason: str
+
+    def directory(self, category: str) -> Path:
+        """Use the selected root or fail; never silently change roots."""
+        path = _storage_path(self.root, category)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+
+def select_runtime_storage(
+    program_dir: Path, fallback_dir: Path, configured: Path | str | None = None,
+) -> RuntimeStorageSelection:
+    """Select a single writable root; caller must retain it for the process.
+
+    This is a preflight, not migration. It may create empty directories, but
+    does not read/copy/replace any user state. An explicit override fails closed.
+    """
+    def probe(candidate):
+        root = Path(candidate).expanduser().resolve()
+        if not _directory_is_writable(root):
+            raise OSError("Runtime root is not writable")
+        for category in _STORAGE_CATEGORIES:
+            if not _directory_is_writable(_storage_path(root, category)):
+                raise OSError(f"Runtime category is not writable: {category}")
+        return root
+
+    if configured is not None and str(configured).strip():
+        return RuntimeStorageSelection(probe(configured), "configured", "explicit_override")
+    try:
+        return RuntimeStorageSelection(probe(program_dir), "portable", "all_categories_writable")
+    except (OSError, RuntimeError) as exc:
+        # A caller must check for legacy state before activating this selection.
+        return RuntimeStorageSelection(probe(fallback_dir), "fallback", str(exc))
