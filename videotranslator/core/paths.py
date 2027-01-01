@@ -34,6 +34,24 @@ def get_bundled_resource_dir() -> Path:
         return get_program_dir()
 
 
+def _default_runtime_root() -> Path:
+    """Return the historical default fallback without creating directories."""
+    if os.name == "nt":
+        local_app_data = str(os.environ.get("LOCALAPPDATA") or "").strip()
+        base = Path(local_app_data).expanduser() if local_app_data else Path.home() / "AppData" / "Local"
+        return base / "VideoTranslatorPRO"
+    return Path.home() / ".video_translator"
+
+
+def known_runtime_roots() -> tuple[Path, ...]:
+    """Known historical roots for a read-only startup safety check."""
+    configured = str(os.environ.get("VIDEO_TRANSLATOR_RUNTIME_DIR") or "").strip()
+    roots = [get_program_dir(), _default_runtime_root()]
+    if configured:
+        roots.append(Path(configured).expanduser())
+    return tuple(roots)
+
+
 def _fallback_runtime_root() -> Path:
     """Writable per-user fallback for mutable runtime state.
 
@@ -45,12 +63,8 @@ def _fallback_runtime_root() -> Path:
     configured = str(os.environ.get("VIDEO_TRANSLATOR_RUNTIME_DIR") or "").strip()
     if configured:
         root = Path(configured).expanduser()
-    elif os.name == "nt":
-        local_app_data = str(os.environ.get("LOCALAPPDATA") or "").strip()
-        base = Path(local_app_data).expanduser() if local_app_data else Path.home() / "AppData" / "Local"
-        root = base / "VideoTranslatorPRO"
     else:
-        root = Path.home() / ".video_translator"
+        root = _default_runtime_root()
     root.mkdir(parents=True, exist_ok=True)
     return root
 

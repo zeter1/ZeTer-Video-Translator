@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 from videotranslator.core.instance_lock import ApplicationInstanceAlreadyRunning, ApplicationInstanceLock
+from videotranslator.core.storage_startup import find_startup_transaction_blockers
 from videotranslator.diagnostics.file_logger import FileLogger
 from videotranslator.diagnostics.problem_logger import ProblemLogger
 from videotranslator.ui.app import App
@@ -28,7 +29,45 @@ def _release_after_worker_exit(app, instance_lock):
     instance_lock.release()
 
 
+def _block_unresolved_migration():
+    """Never load the queue while an unaccepted transaction is present."""
+    blockers = find_startup_transaction_blockers()
+    if not blockers:
+        return False
+    notice_root = None
+    try:
+        notice_root = tk.Tk()
+        notice_root.withdraw()
+        locations = "\n".join(f"{item.path or 'Не удалось определить путь'} ({item.reason})"
+                              for item in blockers[:5])
+        if len(blockers) > 5:
+            locations += f"\nДругих проблемных путей: {len(blockers) - 5}"
+        messagebox.showerror(
+            "Требуется восстановление хранилища",
+            "Безопасный запуск заблокирован: состояние миграции не подтверждено.\n\n"
+            f"{locations}\n\n"
+            "Не удаляйте журнал, папки миграции и старые данные. "
+            "Для продолжения необходима проверка восстановления. "
+            "Очередь переводов не открыта.",
+            parent=notice_root,
+        )
+    except Exception:
+        # A failed dialog must not authorize loading partially published data.
+        pass
+    finally:
+        try:
+            if notice_root is not None:
+                notice_root.destroy()
+        except Exception:
+            pass
+    return True
+
+
 def main():
+    # The legacy instance-lock constructor may create a checkpoint scaffold.
+    # Check before it and repeat after acquiring the lock, before App.
+    if _block_unresolved_migration():
+        return
     startup_logger = None
     startup_problem_logger = None
     app = None
@@ -61,6 +100,8 @@ def main():
                 pass
         return
     try:
+        if _block_unresolved_migration():
+            return
         root = tk.Tk()
         app = App(root)
         root.mainloop()
