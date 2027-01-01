@@ -423,5 +423,78 @@ os._exit(0)
             self.assertTrue(lock.exists())
 
 
+
+    def test_mixed_directory_rejects_unlisted_magic_and_rollback(self):
+        from videotranslator.core.storage_staging import stage_mixed_directory
+        db = self.source / "jobs.db"
+        connection = sqlite3.connect(db)
+        connection.execute("CREATE TABLE jobs (id INTEGER)")
+        connection.close()
+        for name, data in (("other.data", b"SQLite format 3\x00"),
+                           ("jobs.db-journal", b"rollback")):
+            path = self.source / name
+            path.write_bytes(data)
+            with self.subTest(name=name), self.assertRaises(StagingError):
+                stage_mixed_directory(self.source, self.staging,
+                                      databases=["jobs.db"], reserve_bytes=0)
+            self.assertEqual(data, path.read_bytes())
+            self.assertEqual([], list(self.staging.iterdir()))
+            path.unlink()
+
+    def test_mixed_queue_rejects_lock_hardlink_during_backup(self):
+        import os
+        from videotranslator.core import storage_staging
+        from videotranslator.core.storage_locks import QueueMigrationLocks
+        root = self.root / "runtime"
+        queue = root / "translated_texts"
+        alias = self.root / "lock-alias"
+        with QueueMigrationLocks([root]) as scope:
+            lock = scope.owned_lock_path(root)
+            db = queue / "jobs.db"
+            connection = sqlite3.connect(db)
+            connection.execute("CREATE TABLE jobs (id INTEGER)")
+            connection.close()
+            # Some Windows/filesystem configurations disallow linking held files.
+            try:
+                os.link(lock, alias)
+            except OSError as exc:
+                self.skipTest(str(exc))
+            alias.unlink()
+            original = storage_staging.stage_sqlite_database
+            def alias_lock(*args, **kwargs):
+                result = original(*args, **kwargs)
+                os.link(lock, alias)
+                return result
+            with patch.object(storage_staging, "stage_sqlite_database", side_effect=alias_lock):
+                with self.assertRaises(StagingError):
+                    storage_staging.stage_mixed_directory(queue, self.staging,
+                        databases=["jobs.db"], reserve_bytes=0, queue_locks=scope)
+            self.assertEqual([], list(self.staging.iterdir()))
+            self.assertTrue(lock.exists())
+            self.assertTrue(alias.exists())
+            alias.unlink()
+            self.assertEqual(lock, scope.owned_lock_path(root))
+
+    def test_mixed_directory_rechecks_earlier_staged_file(self):
+        from videotranslator.core import storage_staging
+        db = self.source / "z-jobs.db"
+        connection = sqlite3.connect(db)
+        connection.execute("CREATE TABLE jobs (id INTEGER)")
+        connection.close()
+        ordinary = self.source / "a-settings.json"
+        ordinary.write_bytes(b"old")
+        original = storage_staging.stage_sqlite_database
+        def corrupt(source, staging_parent, **kwargs):
+            result = original(source, staging_parent, **kwargs)
+            (staging_parent / ordinary.name).write_bytes(b"bad")
+            return result
+        with patch.object(storage_staging, "stage_sqlite_database", side_effect=corrupt):
+            with self.assertRaisesRegex(StagingError, "Mixed stage integrity mismatch"):
+                storage_staging.stage_mixed_directory(self.source, self.staging,
+                                                      databases=[db.name], reserve_bytes=0)
+        self.assertEqual(b"old", ordinary.read_bytes())
+        self.assertEqual([], list(self.staging.iterdir()))
+
+
 if __name__ == "__main__":
     unittest.main()
