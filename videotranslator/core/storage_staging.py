@@ -95,7 +95,8 @@ def _cleanup_failed_stage(stage: Path, error: BaseException):
         error.add_note(f"Private stage cleanup failed: {type(cleanup).__name__} (errno={cleanup.errno})")
 
 
-def _inventory(root: Path, *, queue_locks: QueueMigrationLocks | None = None):
+def _inventory(root: Path, *, queue_locks: QueueMigrationLocks | None = None,
+               database_entries: frozenset[Path] = frozenset()):
     owned = _queue_lock_for_source(root, queue_locks)
     entries = {}
     pending = [root]
@@ -106,10 +107,14 @@ def _inventory(root: Path, *, queue_locks: QueueMigrationLocks | None = None):
             _queue_lock_for_source(root, queue_locks)
             continue
         relative = path.relative_to(root)
+        if database_entries and stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+            raise StagingError("Hardlinked mixed storage file requires review")
         entries[relative] = _signature(info)
         if stat.S_ISDIR(info.st_mode):
             pending.extend(sorted(path.iterdir(), reverse=True))
         else:
+            if relative in database_entries:
+                continue
             name = path.name.lower()
             if (name == ".application.lock" or
                     name.endswith(("-wal", "-shm", "-journal", ".db", ".sqlite", ".sqlite3"))):
@@ -300,6 +305,116 @@ def stage_sqlite_database(source: Path, staging_parent: Path, *,
             actual = hashlib.file_digest(reader, "sha256").hexdigest()
             os.fsync(reader.fileno())
         return StagedDirectory(stage, (StagedFile(target.name, target.stat().st_size, actual),))
+    except Exception as exc:
+        _cleanup_failed_stage(stage, exc)
+        raise
+
+
+def stage_mixed_directory(source: Path, staging_parent: Path, *, databases,
+                          reserve_bytes: int = 1024 ** 3,
+                          queue_locks: QueueMigrationLocks | None = None) -> StagedDirectory:
+    """Stage ordinary files and explicitly identified SQLite groups together.
+
+    Relative database paths must come from reviewed application inventory.
+    Unknown databases/sidecars, rollback journals and hardlinks fail closed.
+    Caller must exclude all writers for the entire operation; queue scope
+    only proves ownership of the legacy queue locks. This is not publication,
+    application schema validation, a durable transaction or crash recovery.
+    """
+    source = Path(source).absolute()
+    staging_parent = Path(staging_parent).absolute()
+    if reserve_bytes < 0:
+        raise ValueError("Negative space reserve")
+    if not all(stat.S_ISDIR(_checked_stat(p).st_mode) for p in (source, staging_parent)):
+        raise StagingError("Expected existing directories")
+    if source.is_relative_to(staging_parent) or staging_parent.is_relative_to(source):
+        raise StagingError("Overlapping source and staging paths")
+
+    db_paths = set()
+    groups = {}
+    suffixes = ("", "-wal", "-shm", "-journal")
+    for value in databases:
+        relative = Path(value)
+        if (relative.anchor or not relative.parts or ".." in relative.parts or
+                any(":" in part for part in relative.parts) or relative in db_paths or
+                relative.name.lower() == ".application.lock" or
+                relative.name.lower().endswith(("-wal", "-shm", "-journal"))):
+            raise StagingError("Invalid or duplicate relative database path")
+        db_paths.add(relative)
+        for suffix in suffixes:
+            member = relative.with_name(relative.name + suffix)
+            if member in groups:
+                raise StagingError("Overlapping SQLite groups")
+            groups[member] = relative
+    if not db_paths:
+        raise StagingError("Mixed staging requires explicit database inventory")
+
+    allowed = frozenset(groups)
+    entries = _inventory(source, queue_locks=queue_locks, database_entries=allowed)
+
+    def verify_database(relative):
+        expected = {}
+        for suffix in suffixes:
+            member = relative.with_name(relative.name + suffix)
+            if member in entries:
+                signature = entries[member]
+                if not stat.S_ISREG(signature[2]):
+                    raise StagingError("SQLite group contains a non-file")
+                expected[suffix] = signature
+        if "" not in expected:
+            raise StagingError("Declared SQLite database missing")
+        if _sqlite_inventory(source / relative) != expected:
+            raise StagingError("SQLite group changed since mixed inventory")
+        return expected
+
+    required = sum(signature[3] for relative, signature in entries.items()
+                   if relative not in allowed and stat.S_ISREG(signature[2]))
+    for relative in db_paths:
+        group = verify_database(relative)
+        required += 2 * sum(group[suffix][3] for suffix in ("", "-wal") if suffix in group)
+    if shutil.disk_usage(staging_parent).free < required + reserve_bytes:
+        raise StagingError("Insufficient space for mixed staging")
+
+    stage = Path(tempfile.mkdtemp(prefix=".vt-migration-", dir=staging_parent))
+    files = []
+    try:
+        for relative, signature in sorted(entries.items(), key=lambda item: (len(item[0].parts), item[0].as_posix())):
+            _queue_lock_for_source(source, queue_locks)
+            if not relative.parts:
+                continue
+            target = stage / relative
+            if relative in db_paths:
+                verify_database(relative)
+                snapshot = stage_sqlite_database(source / relative, stage, reserve_bytes=reserve_bytes)
+                _queue_lock_for_source(source, queue_locks)
+                verify_database(relative)
+                entry, = snapshot.files
+                if entry.relative_path != relative.name or target.exists():
+                    raise StagingError("Unexpected SQLite staging destination")
+                # Only private, same-volume paths. No source or live target rename.
+                (snapshot.directory / relative.name).rename(target)
+                snapshot.directory.rmdir()
+                files.append(StagedFile(relative.as_posix(), entry.size, entry.sha256))
+            elif relative in allowed:
+                # A known sidecar is accounted for in the SQLite backup only.
+                continue
+            elif stat.S_ISDIR(signature[2]):
+                target.mkdir()
+            else:
+                result = _copy_verified(source / relative, target, signature)
+                files.append(StagedFile(relative.as_posix(), result.size, result.sha256))
+        for entry in files:
+            _queue_lock_for_source(source, queue_locks)
+            path = stage / entry.relative_path
+            info = _checked_stat(path)
+            if not stat.S_ISREG(info.st_mode) or info.st_size != entry.size:
+                raise StagingError("Mixed stage size or file type changed")
+            with path.open("rb") as reader:
+                if hashlib.file_digest(reader, "sha256").hexdigest() != entry.sha256:
+                    raise StagingError("Mixed stage integrity mismatch")
+        if _inventory(source, queue_locks=queue_locks, database_entries=allowed) != entries:
+            raise StagingError("Source inventory changed during mixed staging")
+        return StagedDirectory(stage, tuple(files))
     except Exception as exc:
         _cleanup_failed_stage(stage, exc)
         raise
