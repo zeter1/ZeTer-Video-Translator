@@ -1,4 +1,5 @@
 """Mixer control contract: no network, models, real media or publication."""
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,8 +19,11 @@ class AudioMixerControlTests(unittest.TestCase):
                  mock.patch.object(final_video, "make_filter_script_for_pauses", return_value="filter.txt") as script, \
                  mock.patch.object(final_video, "filter_script_args", return_value=["-filter_complex_script", "filter.txt"]), \
                  mock.patch.object(final_video, "final_video_encoder_attempts", return_value=[("test", ["-c:v", "libx264"])]), \
-                 mock.patch.object(final_video, "run_subprocess", side_effect=final_video.CancelledError()) as runner:
-                # Cancel at the first FFmpeg invocation: no output can be published.
+                 mock.patch.object(final_video, "run_subprocess", side_effect=[
+                     subprocess.CompletedProcess([], 0, "", ""), final_video.CancelledError()
+                 ]) as runner:
+                # The strict source-decode stage succeeds. Cancel only at encode;
+                # the original mixer graph assertions still exercise production code.
                 options = {} if requested is None else {"duck_original": requested}
                 with self.assertRaises(final_video.CancelledError):
                     final_video.assemble_final_video(
@@ -28,12 +32,16 @@ class AudioMixerControlTests(unittest.TestCase):
                         pause_plan=[{"at": 2.0, "duration": 0.5}] if pause else [],
                         diagnostic=lambda event, **details: diagnostics.append((event, details)),
                         **options)
-                runner.assert_called_once()
+                self.assertEqual(runner.call_count, 2)
+                decode_cmd, encode_cmd = (call.args[0] for call in runner.call_args_list)
+                self.assertIn("-xerror", decode_cmd)
+                self.assertIn("0:V:0", decode_cmd)
+                self.assertEqual(decode_cmd[-3:], ["-f", "null", "-"])
+                self.assertNotIn("-xerror", encode_cmd)
                 if pause:
                     self.assertIs(script.call_args.kwargs["duck_original"], expected)
                 else:
-                    cmd = runner.call_args.args[0]
-                    graph = cmd[cmd.index("-filter_complex") + 1]
+                    graph = encode_cmd[encode_cmd.index("-filter_complex") + 1]
                     self.assertEqual("sidechaincompress=" in graph, expected)
                 if keep:
                     event = next(d for name, d in diagnostics if name == "original_audio_mix_mode")

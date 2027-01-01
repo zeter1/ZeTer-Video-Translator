@@ -66,7 +66,7 @@ jobs:
           python tools/run_regression.py --coverage
 
       - name: Install FFmpeg for mixer PR
-        if: success() && ((github.event_name == 'pull_request' && github.head_ref == 'feature/audio-mixer-preview' && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]')))))
+        if: success() && ((github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]')))))
         shell: pwsh
         run: |
           if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or -not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
@@ -81,7 +81,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run complete regression with real mixer media tests
-        if: success() && ((github.event_name == 'pull_request' && github.head_ref == 'feature/audio-mixer-preview' && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]')))))
+        if: success() && ((github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]')))))
         shell: pwsh
         env:
           VT_RUN_MEDIA_TESTS: "1"
@@ -91,7 +91,7 @@ jobs:
           python tools/run_regression.py
 
       - name: Mixer project and navigation gates
-        if: (github.event_name == 'pull_request' && github.head_ref == 'feature/audio-mixer-preview' && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))))
+        if: (github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))))
         shell: pwsh
         env:
           PYTHONUTF8: "1"
@@ -110,7 +110,7 @@ jobs:
           }
 
       - name: Preserve regenerated navigation evidence
-        if: (github.event_name == 'pull_request' && github.head_ref == 'feature/audio-mixer-preview' && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))))
+        if: (github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))))
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: mixer-navigation-evidence
@@ -136,7 +136,7 @@ jobs:
   package-windows:
     needs: verify
     # Mixer PR builds an artifact only; no release write permission.
-    if: (github.event_name == 'pull_request' && github.head_ref == 'feature/audio-mixer-preview' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))
+    if: (github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability') && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))
     runs-on: windows-latest
     timeout-minutes: 120
     env:
@@ -237,7 +237,7 @@ jobs:
           retention-days: 30
 
       - name: Record exact mixer candidate provenance
-        if: (github.event_name == 'pull_request' && github.head_ref == 'feature/audio-mixer-preview' && github.event.pull_request.head.repo.full_name == github.repository)
+        if: (github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability') && github.event.pull_request.head.repo.full_name == github.repository)
         shell: pwsh
         run: |
           $actual = (git rev-parse HEAD).Trim()
