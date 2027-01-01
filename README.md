@@ -612,6 +612,9 @@ python tools/verify_project.py
 
 **Дмитрий Колесниченко** — разработчик программ для Windows и веб-сервисов. Проект опубликован для портфолио, изучения архитектуры и просмотра исходного кода; отдельная open-source лицензия не предоставляется. У сторонних компонентов собственные условия использования.
 
-[Сайт](https://dkoles.com) · [GitHub](https://github.com/zeter1) · [Заказать разработку](https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101) · [Контакты](https://dkoles.com/news/dmitrij_kolesnichenko_obo_mne/2026-07-30-21#about-contact)
+- [Сайт](https://dkoles.com)
+- [GitHub](https://github.com/zeter1)
+- [Заказать разработку](https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101)
+- [Контакты](https://dkoles.com/news/dmitrij_kolesnichenko_obo_mne/2026-07-30-21#about-contact)
 
 Если приложение оказалось полезным, поставьте звезду репозиторию или предложите улучшение через Issues.
