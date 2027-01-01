@@ -84,3 +84,52 @@ class PortableStorageLocksTests(unittest.TestCase):
         with QueueMigrationLocks([self.a]) as locks:
             self.assertTrue(locks.is_empty_queue_scaffold(self.a))
         self.assertTrue(path.exists())
+
+    def test_scope_is_single_use_even_after_successful_release(self):
+        scope = QueueMigrationLocks([self.a])
+        with scope:
+            self.assertEqual(scope.owned_lock_path(self.a), queue_lock_path(self.a))
+        with self.assertRaises(StorageLockError):
+            with scope:
+                self.fail('An expired scope was reactivated')
+        with QueueMigrationLocks([self.a]):
+            pass
+
+    def test_scope_is_single_use_after_failed_acquisition(self):
+        scope = QueueMigrationLocks([self.a])
+        with ApplicationInstanceLock(queue_lock_path(self.a)):
+            with self.assertRaises(StorageLockError):
+                with scope:
+                    self.fail('Active legacy owner was not excluded')
+        with self.assertRaises(StorageLockError):
+            with scope:
+                self.fail('Failed scope was reactivated')
+        with QueueMigrationLocks([self.a]):
+            pass
+
+    def test_hardlinked_lock_rejected(self):
+        import os
+        path = queue_lock_path(self.a)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'original')
+        alias = self.base / 'alias.lock'
+        try:
+            os.link(path, alias)
+        except OSError as exc:
+            self.skipTest(f'Hardlink unavailable: {exc}')
+        with self.assertRaises(StorageLockError):
+            with QueueMigrationLocks([self.a]):
+                self.fail('Hardlinked lock accepted')
+        self.assertEqual(alias.read_bytes(), b'original')
+
+    def test_replaced_held_lock_rejected_when_filesystem_permits(self):
+        with QueueMigrationLocks([self.a]) as scope:
+            path = scope.owned_lock_path(self.a)
+            try:
+                path.unlink()
+            except PermissionError as exc:
+                self.skipTest(f'Filesystem prevents unlink of held lock: {exc}')
+            path.write_bytes(b'replacement')
+            with self.assertRaises(StorageLockError):
+                scope.owned_lock_path(self.a)
+            self.assertEqual(path.read_bytes(), b'replacement')
