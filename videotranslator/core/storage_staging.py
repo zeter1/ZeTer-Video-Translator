@@ -1,17 +1,20 @@
 """Private staging primitive; no migration publication or root activation.
 
 Caller must hold all relevant writer locks and supply a private staging parent.
-This handles ordinary directories only; databases and queue locks fail closed.
+Ordinary directory staging rejects databases and queue locks. SQLite has a separate path.
 """
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import stat
 import tempfile
+import time
 
 
 class StagingError(RuntimeError):
@@ -65,7 +68,7 @@ def _inventory(root: Path):
     return entries
 
 
-def _copy_verified(source: Path, target: Path, signature) -> StagedFile:
+def _copy_verified(source: Path, target: Path, signature, *, allow_sqlite: bool = False) -> StagedFile:
     if _signature(_checked_stat(source)) != signature:
         raise StagingError("Source changed before copy")
     digest = hashlib.sha256()
@@ -76,7 +79,7 @@ def _copy_verified(source: Path, target: Path, signature) -> StagedFile:
             raise StagingError("Source changed while opening")
         with target.open("xb") as writer:
             while chunk := reader.read(1024 * 1024):
-                if count == 0 and chunk.startswith(b"SQLite format 3\x00"):
+                if not allow_sqlite and count == 0 and chunk.startswith(b"SQLite format 3\x00"):
                     raise StagingError("SQLite backup API required")
                 writer.write(chunk)
                 digest.update(chunk)
@@ -126,6 +129,88 @@ def stage_directory(source: Path, staging_parent: Path, *, reserve_bytes: int = 
         if _inventory(source) != entries:
             raise StagingError("Source inventory changed during staging")
         return StagedDirectory(stage, tuple(files))
+    except Exception:
+        shutil.rmtree(stage)
+        raise
+
+
+def _sqlite_inventory(source: Path):
+    entries = {}
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        path = source.with_name(source.name + suffix)
+        try:
+            info = _checked_stat(path)
+        except FileNotFoundError:
+            if not suffix:
+                raise
+            continue
+        if not stat.S_ISREG(info.st_mode) or suffix == "-journal":
+            raise StagingError("SQLite sidecar requires dedicated review")
+        entries[suffix] = _signature(info)
+    if "-shm" in entries and "-wal" not in entries:
+        raise StagingError("SQLite shared memory without WAL requires review")
+    return entries
+
+
+def stage_sqlite_database(source: Path, staging_parent: Path, *,
+                          reserve_bytes: int = 1024 ** 3,
+                          timeout_seconds: float = 300) -> StagedDirectory:
+    """Backup a quiescent SQLite DB, preserving committed WAL data.
+
+    Never open SQLite on the source: copy DB/WAL to private scratch first and
+    let SQLite reconstruct its own SHM there. All writer locks are required
+    from the caller; a rollback journal is not automatically recovered.
+    Publication, schema-specific validation and crash cleanup are separate.
+    """
+    source = Path(source).absolute()
+    staging_parent = Path(staging_parent).absolute()
+    if reserve_bytes < 0 or timeout_seconds <= 0:
+        raise ValueError("Invalid SQLite staging limit")
+    if not stat.S_ISDIR(_checked_stat(staging_parent).st_mode):
+        raise StagingError("Expected existing staging directory")
+    if source.parent.is_relative_to(staging_parent) or staging_parent.is_relative_to(source.parent):
+        raise StagingError("Overlapping SQLite source and staging paths")
+    entries = _sqlite_inventory(source)
+    required = 2 * sum(s[3] for suffix, s in entries.items() if suffix in ("", "-wal"))
+    if shutil.disk_usage(staging_parent).free < required + reserve_bytes:
+        raise StagingError("Insufficient space for SQLite backup")
+    stage = Path(tempfile.mkdtemp(prefix=".vt-migration-", dir=staging_parent))
+    try:
+        raw = Path(tempfile.mkdtemp(prefix=".raw-", dir=stage))
+        for suffix in ("", "-wal"):
+            if suffix in entries:
+                name = source.name + suffix
+                _copy_verified(source.with_name(name), raw / name, entries[suffix], allow_sqlite=True)
+        if _sqlite_inventory(source) != entries:
+            raise StagingError("SQLite source changed during staging")
+        raw_db = raw / source.name
+        with raw_db.open("rb") as reader:
+            if reader.read(16) != b"SQLite format 3\x00":
+                raise StagingError("Invalid SQLite header")
+        target = stage / source.name
+        deadline = time.monotonic() + timeout_seconds
+
+        def progress(status, remaining, total):
+            if time.monotonic() > deadline:
+                raise StagingError("SQLite backup timed out")
+
+        with closing(sqlite3.connect(raw_db, timeout=1)) as original:
+            with closing(sqlite3.connect(target, timeout=1)) as backup:
+                backup.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+                original.backup(backup, pages=128, progress=progress, sleep=0.1)
+                if backup.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                    raise StagingError("Unable to finalize standalone SQLite backup")
+                if backup.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise StagingError("SQLite backup integrity check failed")
+        shutil.rmtree(raw)
+        if list(stage.iterdir()) != [target]:
+            raise StagingError("Unexpected SQLite backup sidecars")
+        if _sqlite_inventory(source) != entries:
+            raise StagingError("SQLite source changed during backup")
+        with target.open("r+b") as reader:
+            actual = hashlib.file_digest(reader, "sha256").hexdigest()
+            os.fsync(reader.fileno())
+        return StagedDirectory(stage, (StagedFile(target.name, target.stat().st_size, actual),))
     except Exception:
         shutil.rmtree(stage)
         raise
