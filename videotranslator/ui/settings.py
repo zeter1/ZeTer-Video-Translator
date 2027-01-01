@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from videotranslator.ui import dialogs as messagebox
+from copy import deepcopy
 import time
 from videotranslator.config import DEFAULT_TARGET_LANGUAGE, MODELS_MAP, SETTINGS_LANGUAGE_VERSION, SPEECH_SPEED_LIMITS, TARGET_LANGUAGES, TOTAL_MAX_SPEECH_SPEED, get_target_language, get_target_language_by_code, get_voice_options
 from videotranslator.core.diagnostics import classify_exception, compact_exception
@@ -311,31 +312,40 @@ class UISettingsMixin:
         worker_alive = bool(thread is not None and thread.is_alive())
         processing = bool(self._processing)
         if processing:
-            if not messagebox.askyesno("Выход", "Идёт обработка. Прервать и выйти?"):
+            if not messagebox.askyesno("Выход", "Остановить обработку, сохранить возможность продолжения и выйти?"):
                 return
-            self._cancel_event.set()
-            if self._resume_batch_state:
-                self._resume_batch_state["status"] = "cancellation_requested"
+            if hasattr(self, "_task_queue_lock") and hasattr(self, "_task_queue_state"):
+                if not self._request_active_task_shutdown():
+                    self._show_queue_save_error("закрытие с сохранением задачи")
+                    return
+            elif self._resume_batch_state:
+                # Legacy embeddings without the durable FIFO: save their state
+                # first, without changing an already explicit cancellation.
+                state = deepcopy(self._resume_batch_state)
+                if state.get("status") not in {"cancellation_requested", "cancelled"}:
+                    state["status"] = "interrupted"
                 try:
-                    save_batch_recovery_state(self._resume_batch_state)
+                    save_batch_recovery_state(state)
                 except (OSError, TypeError, ValueError) as exc:
                     self._problem(
-                        "batch_recovery_save_failed",
-                        level="warning",
-                        message="Не удалось сохранить отметку об отмене пакетной обработки.",
-                        exception={
-                            "type": type(exc).__name__,
-                            "category": classify_exception(exc),
-                            "message": compact_exception(exc),
-                        },
+                        "batch_recovery_save_failed", level="warning",
+                        message="Закрытие остановлено: не удалось сохранить продолжение.",
+                        exception={"type": type(exc).__name__,
+                                   "category": classify_exception(exc),
+                                   "message": compact_exception(exc)},
                     )
+                    messagebox.showerror("Задача не сохранена",
+                                         "Проверьте свободное место и права записи перед выходом.")
+                    return
+                self._resume_batch_state.update(state)
                 if hasattr(self, "_persist_task_queue_safely"):
-                    # In queue mode _resume_batch_state is the same batch object owned
-                    # by the active task. Persist the cancellation request before GUI
-                    # teardown so restart recovery does not depend only on the legacy
-                    # single-batch compatibility file.
                     self._task_queue_dirty = True
-                    self._persist_task_queue_safely()
+                    if not self._persist_task_queue_safely():
+                        return
+            # Suppress UI callbacks before signalling the worker; checkpoint
+            # persistence continues on the worker thread under the queue lock.
+            self._closing = True
+            self._cancel_event.set()
         elif worker_alive:
             # A final UI callback may already have cleared the busy flag while the
             # worker is still unwinding/closing its logger. Do not destroy Tk-owned

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime
+from uuid import uuid4
 import os
 import logging
 import sqlite3
@@ -190,9 +191,18 @@ class UITasksMixin:
         try:
             with self._task_queue_lock:
                 task = find_task(self._task_queue_state, task_id)
-                if not task:
+                if not task or not self._worker_generation_matches(task, batch_state):
                     return False
-                task["batch_state"] = deepcopy(batch_state)
+                incoming = deepcopy(batch_state)
+                # The worker may persist its final "cancelled" state after the UI
+                # requested shutdown. Keep the durable, task-owned intent instead.
+                intent = task.get("stop_intent")
+                if incoming.get("status") != "completed":
+                    if intent == "cancel":
+                        incoming["status"] = "cancellation_requested"
+                    elif intent == "shutdown":
+                        incoming["status"] = "interrupted"
+                task["batch_state"] = incoming
                 task["updated_at"] = _now_iso()
                 save_task_queue_state(self._task_queue_state)
                 self._task_queue_dirty = False
@@ -254,28 +264,60 @@ class UITasksMixin:
                 for task in self._task_queue_state.get("tasks") or []
             )
 
-    def _request_active_task_cancel(self) -> None:
-        """Durably record user cancellation intent before the worker finishes cleanup."""
+    @staticmethod
+    def _worker_generation_matches(task, batch_state):
+        """Keep same-ID retries separate while allowing old no-token fixtures."""
+        return (task.get("batch_state") or {}).get("run_id") == (batch_state or {}).get("run_id")
+
+    def _request_active_task_stop(self, intent: str) -> bool:
+        """Commit a stop intent before signalling the worker.
+
+        The task-level flag is not owned by worker checkpoint snapshots. A
+        close cannot convert an already recorded explicit Cancel into resume.
+        A failed durable write leaves the task running and sends no new signal.
+        """
+        if intent not in {"cancel", "shutdown"}:
+            raise ValueError("Invalid stop intent")
         task_id = str(getattr(self, "_active_task_id", "") or "")
         if not task_id:
-            return
+            return False
         with self._task_queue_lock:
             task = find_task(self._task_queue_state, task_id)
-            if not task or str(task.get("status") or "") != "running":
-                return
-            batch = task.get("batch_state") or {}
-            batch["status"] = "cancellation_requested"
+            if not task or task.get("status") != "running":
+                return False
+            previous = dict(task)
+            previous_dirty = bool(getattr(self, "_task_queue_dirty", False))
+            old_batch = task.get("batch_state") or {}
+            if (task.get("stop_intent") == "cancel" or
+                    old_batch.get("status") == "cancellation_requested"):
+                intent = "cancel"
+            batch = deepcopy(old_batch)
+            batch["status"] = "cancellation_requested" if intent == "cancel" else "interrupted"
+            task["batch_state"] = batch
+            task["stop_intent"] = intent
             task["updated_at"] = _now_iso()
-            runtime = task.setdefault("runtime", {})
-            runtime["status_text"] = "Остановка..."
-        if not self._persist_task_queue_safely():
-            self._problem(
-                "task_cancel_intent_not_persisted",
-                level="warning",
-                message="Отмена передана worker, но отметку об отмене не удалось сохранить в очереди.",
-                task_id=task_id,
-            )
-        self._refresh_tasks_view(select_task_id=task_id)
+            runtime = dict(task.get("runtime") or {})
+            runtime["status_text"] = ("Остановка..." if intent == "cancel"
+                                      else "Закрытие с сохранением продолжения...")
+            task["runtime"] = runtime
+            if not self._persist_task_queue_safely():
+                task.clear()
+                task.update(previous)
+                self._task_queue_dirty = previous_dirty
+                self._problem("task_stop_intent_not_persisted", level="warning",
+                              message="Остановка не начата: отметка не сохранена в очереди.",
+                              task_id=task_id, stop_intent=intent)
+                return False
+        return True
+
+    def _request_active_task_cancel(self) -> bool:
+        persisted = self._request_active_task_stop("cancel")
+        if persisted:
+            self._refresh_tasks_view(select_task_id=self._active_task_id)
+        return persisted
+
+    def _request_active_task_shutdown(self) -> bool:
+        return self._request_active_task_stop("shutdown")
 
     def _enqueue_batch_task(self, batch_state: dict):
         task = create_translation_task(batch_state)
@@ -386,6 +428,8 @@ class UITasksMixin:
             runtime = task.setdefault("runtime", {})
             runtime.update({"progress": 0, "status_text": "Запуск..."})
             batch_state = task.get("batch_state") or {}
+            task.pop("stop_intent", None)
+            batch_state["run_id"] = uuid4().hex
             batch_state["status"] = "running"
             task_id = str(task.get("task_id") or "")
             persisted = self._persist_task_queue_safely()
@@ -454,16 +498,20 @@ class UITasksMixin:
         is_current = task_id == str(getattr(self, "_active_task_id", "") or "")
         with self._task_queue_lock:
             task = find_task(self._task_queue_state, task_id)
-            if not task:
+            if not task or not self._worker_generation_matches(task, batch_state):
                 return
+            intent = task.get("stop_intent")
             task["batch_state"] = deepcopy(batch_state)
             if successful == total:
                 task["status"] = "completed"
                 task["finished_at"] = _now_iso()
+            elif intent == "cancel":
+                task["status"] = "cancelled"
+                task["finished_at"] = _now_iso()
             elif batch_state.get("status") == "WAITING_EXTERNAL_TRANSLATION" and not cancelled:
                 task["status"] = batch_state["status"]
                 task["finished_at"] = ""
-            elif self._closing:
+            elif intent == "shutdown" or self._closing:
                 task["status"] = "interrupted"
                 task["finished_at"] = ""
             elif cancelled:
@@ -472,6 +520,8 @@ class UITasksMixin:
             else:
                 task["status"] = "failed"
                 task["finished_at"] = _now_iso()
+            if task["status"] in {"cancelled", "interrupted"}:
+                task["batch_state"]["status"] = task["status"]
             task["updated_at"] = _now_iso()
             runtime = task.setdefault("runtime", {})
             runtime["progress"] = 100 if successful == total else runtime.get("progress", 0)
@@ -532,13 +582,17 @@ class UITasksMixin:
         is_current = task_id == str(getattr(self, "_active_task_id", "") or "")
         with self._task_queue_lock:
             task = find_task(self._task_queue_state, task_id)
-            if task:
-                task["batch_state"] = deepcopy(batch_state)
-                task["status"] = "interrupted" if self._closing else "failed"
-                task["updated_at"] = _now_iso()
-                if not self._closing:
-                    task["finished_at"] = _now_iso()
-                task.setdefault("runtime", {})["status_text"] = "Ошибка рабочего потока"
+            if not task or not self._worker_generation_matches(task, batch_state):
+                return
+            intent = task.get("stop_intent")
+            task["batch_state"] = deepcopy(batch_state)
+            task["status"] = ("cancelled" if intent == "cancel" else
+                              "interrupted" if intent == "shutdown" or self._closing else "failed")
+            if task["status"] in {"cancelled", "interrupted"}:
+                task["batch_state"]["status"] = task["status"]
+            task["updated_at"] = _now_iso()
+            task["finished_at"] = "" if task["status"] == "interrupted" else _now_iso()
+            task.setdefault("runtime", {})["status_text"] = _STATUS_LABELS[task["status"]]
         self._persist_task_queue_safely()
         if is_current:
             self._active_task_id = None
@@ -566,12 +620,13 @@ class UITasksMixin:
         is_current = task_id == str(getattr(self, "_active_task_id", "") or "")
         with self._task_queue_lock:
             task = find_task(self._task_queue_state, task_id)
-            if task:
-                task["batch_state"] = deepcopy(batch_state)
-                task["status"] = "failed"
-                task["finished_at"] = _now_iso()
-                task["updated_at"] = _now_iso()
-                task.setdefault("runtime", {})["status_text"] = "Не удалось запустить worker"
+            if not task or not self._worker_generation_matches(task, batch_state):
+                return
+            task["batch_state"] = deepcopy(batch_state)
+            task["status"] = "failed"
+            task["finished_at"] = _now_iso()
+            task["updated_at"] = _now_iso()
+            task.setdefault("runtime", {})["status_text"] = "Не удалось запустить worker"
         self._persist_task_queue_safely()
         if is_current:
             self._active_task_id = None
@@ -664,6 +719,8 @@ class UITasksMixin:
                     for item in items:
                         item["subtitle_override"] = style
                 batch["status"] = "queued"
+                batch.pop("run_id", None)
+                task.pop("stop_intent", None)
                 runtime = task.setdefault("runtime", {})
                 runtime.update({
                     "current_file": "",

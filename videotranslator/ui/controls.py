@@ -29,10 +29,12 @@ class UIControlsMixin:
 
     def cancel(self):
         if self._processing:
+            if hasattr(self, "_task_queue_lock") and hasattr(self, "_task_queue_state"):
+                if not self._request_active_task_cancel():
+                    self._show_queue_save_error("отмена задачи")
+                    return
             self._cancel_event.set()
             self._log("⏹ Отмена...")
-            if hasattr(self, "_request_active_task_cancel"):
-                self._request_active_task_cancel()
             self.btn_cancel.config(state="disabled")
 
 

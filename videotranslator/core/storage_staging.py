@@ -461,8 +461,11 @@ def stage_mixed_directory(source: Path, staging_parent: Path, *, databases,
             else:
                 result = _copy_verified(source / relative, target, signature)
                 files.append(StagedFile(relative.as_posix(), result.size, result.sha256))
-        verify_staged_directory(stage, tuple(files),
-                                (p for p, s in entries.items() if stat.S_ISDIR(s[2])))
+        try:
+            verify_staged_directory(stage, tuple(files),
+                                    (p for p, s in entries.items() if stat.S_ISDIR(s[2])))
+        except StagingError as exc:
+            raise StagingError(f"Mixed stage integrity mismatch: {exc}") from exc
         if _inventory(source, queue_locks=queue_locks, database_entries=allowed) != entries:
             raise StagingError("Source inventory changed during mixed staging")
         return StagedDirectory(stage, tuple(files))

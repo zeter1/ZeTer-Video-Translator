@@ -549,7 +549,7 @@ class ShutdownQueuePass12Tests(unittest.TestCase):
         self.assertFalse(harness.root.destroyed)
         self.assertEqual(1, len(harness.root.callbacks))
 
-    def test_close_persists_queue_cancellation_request_before_waiting(self):
+    def test_close_persists_resume_intent_before_waiting(self):
         harness = self.Harness()
         harness._processing = True
         harness._resume_batch_state = {"batch_id": "task-1", "status": "running"}
@@ -558,7 +558,7 @@ class ShutdownQueuePass12Tests(unittest.TestCase):
                 mock.patch("videotranslator.ui.settings.save_batch_recovery_state"):
             harness._on_close()
 
-        self.assertEqual("cancellation_requested", harness._resume_batch_state["status"])
+        self.assertEqual("interrupted", harness._resume_batch_state["status"])
         self.assertGreaterEqual(harness.persist_calls, 1)
         self.assertFalse(harness._task_queue_dirty)
 
