@@ -274,6 +274,21 @@ class Preview:
         self.changes = defaultdict(dict)
         self.repeated = self.partial = 0
 
+    def coverage_details(self):
+        """Show coverage of the current plan after applying non-conflicting rows."""
+        lines = []
+        for jid, (_, video, snapshot, index) in self.jobs.items():
+            present = set(dict(snapshot.translations)) | set(self.changes.get(jid, {}))
+            numbers = {p["id"]: p["number"] for p in (snapshot.plan or {}).get("parts", [])}
+            missing = []
+            for ordinal, (bid, batch) in enumerate(index.items(), 1):
+                if not set(batch.segment_ids).issubset(present):
+                    missing.append(numbers.get(bid, ordinal))
+            lines.append(f"{video.name}: полных частей текущего задания {len(index)-len(missing)} из {len(index)}.")
+            if missing:
+                lines.append("Неполные или недостающие части: " + ", ".join(map(str, sorted(missing))))
+        return lines
+
     def apply(self, resolutions=None, cancel=lambda: False):
         resolutions = resolutions or {}
         for key, value in resolutions.items():
@@ -376,7 +391,8 @@ def preview(jobs, files, cancel=lambda: False):
             _, _, s, index = pv.jobs[jid]
             result = validate_result(data, s.manifest, index)
             pv.partial += int(not result.complete)
-            part = next((p["number"] for p in (s.plan or {}).get("parts", []) if p["id"] == result.batch_id), 1)
+            part = next((p["number"] for p in (s.plan or {}).get("parts", []) if p["id"] == result.batch_id),
+                        list(index).index(result.batch_id) + 1)
             pv.details.append(f"{name} → {jobs[jid][1].name} · часть {part} · пропущено {len(result.missing_ids)}")
             for key, value in result.translations:
                 options = seen[jid].setdefault(key, [])
