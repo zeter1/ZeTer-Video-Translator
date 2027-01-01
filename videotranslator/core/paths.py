@@ -164,35 +164,56 @@ class RuntimeStorageSelection:
     root: Path
     mode: str
     reason: str
+    models_override: Path | None = None
 
     def directory(self, category: str) -> Path:
         """Use the selected root or fail; never silently change roots."""
-        path = _storage_path(self.root, category)
+        path = (self.models_override if category == "models" and self.models_override is not None
+                else _storage_path(self.root, category))
+        if path.resolve() != path:
+            raise OSError("Redirected runtime storage category")
         path.mkdir(parents=True, exist_ok=True)
         return path
 
 
 def select_runtime_storage(
     program_dir: Path, fallback_dir: Path, configured: Path | str | None = None,
+    *, models_override: Path | str | None = None,
 ) -> RuntimeStorageSelection:
     """Select a single writable root; caller must retain it for the process.
 
     This is a preflight, not migration. It may create empty directories, but
     does not read/copy/replace any user state. An explicit override fails closed.
     """
+    explicit_models = None
+    if models_override is not None and str(models_override).strip():
+        explicit_models = Path(models_override).expanduser().absolute()
+        if explicit_models.resolve() != explicit_models or not _directory_is_writable(explicit_models):
+            raise OSError("Explicit models directory is not writable or is redirected")
+
     def probe(candidate):
         root = Path(candidate).expanduser().resolve()
+        if explicit_models is not None:
+            if root.is_relative_to(explicit_models) or any(
+                category != "models" and (
+                    explicit_models.is_relative_to(root / category) or
+                    (root / category).is_relative_to(explicit_models))
+                for category in _STORAGE_CATEGORIES
+            ):
+                raise OSError("Explicit models directory overlaps runtime state")
         if not _directory_is_writable(root):
             raise OSError("Runtime root is not writable")
         for category in _STORAGE_CATEGORIES:
+            if category == "models" and explicit_models is not None:
+                continue
             if not _directory_is_writable(_storage_path(root, category)):
                 raise OSError(f"Runtime category is not writable: {category}")
         return root
 
     if configured is not None and str(configured).strip():
-        return RuntimeStorageSelection(probe(configured), "configured", "explicit_override")
+        return RuntimeStorageSelection(probe(configured), "configured", "explicit_override", explicit_models)
     try:
-        return RuntimeStorageSelection(probe(program_dir), "portable", "all_categories_writable")
+        return RuntimeStorageSelection(probe(program_dir), "portable", "all_categories_writable", explicit_models)
     except (OSError, RuntimeError) as exc:
         # A caller must check for legacy state before activating this selection.
-        return RuntimeStorageSelection(probe(fallback_dir), "fallback", str(exc))
+        return RuntimeStorageSelection(probe(fallback_dir), "fallback", str(exc), explicit_models)

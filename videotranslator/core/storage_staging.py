@@ -107,8 +107,8 @@ def _inventory(root: Path, *, queue_locks: QueueMigrationLocks | None = None,
             _queue_lock_for_source(root, queue_locks)
             continue
         relative = path.relative_to(root)
-        if database_entries and stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
-            raise StagingError("Hardlinked mixed storage file requires review")
+        if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+            raise StagingError("Hardlinked storage file requires review")
         entries[relative] = _signature(info)
         if stat.S_ISDIR(info.st_mode):
             pending.extend(sorted(path.iterdir(), reverse=True))
@@ -150,6 +150,57 @@ def _copy_verified(source: Path, target: Path, signature, *, allow_sqlite: bool 
     return StagedFile(target.name, count, actual)
 
 
+
+def verify_staged_directory(stage: Path, files: tuple[StagedFile, ...], directories=()):
+    """Verify the complete private output, including empty directories.
+
+    A manifest is not permission to publish; caller must still exclude writers,
+    validate application schemas and commit the transaction safely.
+    """
+    stage = Path(stage).absolute()
+    expected_dirs = {Path(p) for p in directories} | {Path()}
+    expected_files = {}
+    for entry in files:
+        relative = Path(entry.relative_path)
+        if (relative.anchor or not relative.parts or ".." in relative.parts or
+                any(":" in part for part in relative.parts) or relative in expected_files):
+            raise StagingError("Invalid staged manifest path")
+        expected_files[relative] = entry
+        expected_dirs.update(relative.parents)
+    if any(p.anchor or ".." in p.parts or any(":" in part for part in p.parts)
+           for p in expected_dirs) or expected_dirs.intersection(expected_files):
+        raise StagingError("Invalid staged directory manifest")
+    found_files, found_dirs = set(), set()
+    pending = [stage]
+    while pending:
+        path = pending.pop()
+        relative = path.relative_to(stage)
+        info = _checked_stat(path)
+        if stat.S_ISDIR(info.st_mode):
+            if relative not in expected_dirs:
+                raise StagingError("Unexpected staged directory")
+            found_dirs.add(relative)
+            pending.extend(path.iterdir())
+        else:
+            entry = expected_files.get(relative)
+            if entry is None or info.st_nlink != 1 or info.st_size != entry.size:
+                raise StagingError("Unexpected staged file or size")
+            before = _signature(info)
+            with path.open("rb") as reader:
+                opened = _signature(os.fstat(reader.fileno()))
+                _require_open_signature(opened, before, windows=os.name == "nt")
+                actual = hashlib.file_digest(reader, "sha256").hexdigest()
+                _require_signature(_signature(os.fstat(reader.fileno())), opened,
+                                   "Staged file changed while hashing")
+            _require_signature(_signature(_checked_stat(path)), before,
+                               "Staged path changed while hashing")
+            if actual != entry.sha256:
+                raise StagingError("Staged data integrity mismatch")
+            found_files.add(relative)
+    if found_files != set(expected_files) or found_dirs != expected_dirs:
+        raise StagingError("Incomplete staged output")
+
+
 def stage_directory(source: Path, staging_parent: Path, *, reserve_bytes: int = 1024 ** 3,
                     queue_locks: QueueMigrationLocks | None = None) -> StagedDirectory:
     """Copy an ordinary directory to a new private stage; never publish or replace.
@@ -185,6 +236,8 @@ def stage_directory(source: Path, staging_parent: Path, *, reserve_bytes: int = 
             else:
                 result = _copy_verified(source / relative, target, signature)
                 files.append(StagedFile(relative.as_posix(), result.size, result.sha256))
+        verify_staged_directory(stage, tuple(files),
+                                (p for p, s in entries.items() if stat.S_ISDIR(s[2])))
         if _inventory(source, queue_locks=queue_locks) != entries:
             raise StagingError("Source inventory changed during staging")
         return StagedDirectory(stage, tuple(files))
@@ -214,6 +267,8 @@ def stage_file(source: Path, staging_parent: Path, *,
     if (name == ".application.lock" or
             name.endswith(("-wal", "-shm", "-journal", ".db", ".sqlite", ".sqlite3"))):
         raise StagingError("Database or queue lock requires dedicated migration")
+    if info.st_nlink != 1:
+        raise StagingError("Hardlinked storage file requires review")
     signature = _signature(info)
     if shutil.disk_usage(staging_parent).free < signature[3] + reserve_bytes:
         raise StagingError("Insufficient space for staging")
@@ -222,6 +277,7 @@ def stage_file(source: Path, staging_parent: Path, *,
         result = _copy_verified(source, stage / source.name, signature)
         _require_signature(_signature(_checked_stat(source)), signature,
                            "Source changed after staging")
+        verify_staged_directory(stage, (result,))
         return StagedDirectory(stage, (result,))
     except Exception as exc:
         _cleanup_failed_stage(stage, exc)
@@ -238,7 +294,7 @@ def _sqlite_inventory(source: Path):
             if not suffix:
                 raise
             continue
-        if not stat.S_ISREG(info.st_mode) or suffix == "-journal":
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or suffix == "-journal":
             raise StagingError("SQLite sidecar requires dedicated review")
         entries[suffix] = _signature(info)
     if "-shm" in entries and "-wal" not in entries:
@@ -304,7 +360,9 @@ def stage_sqlite_database(source: Path, staging_parent: Path, *,
         with target.open("r+b") as reader:
             actual = hashlib.file_digest(reader, "sha256").hexdigest()
             os.fsync(reader.fileno())
-        return StagedDirectory(stage, (StagedFile(target.name, target.stat().st_size, actual),))
+        files = (StagedFile(target.name, target.stat().st_size, actual),)
+        verify_staged_directory(stage, files)
+        return StagedDirectory(stage, files)
     except Exception as exc:
         _cleanup_failed_stage(stage, exc)
         raise
@@ -403,15 +461,8 @@ def stage_mixed_directory(source: Path, staging_parent: Path, *, databases,
             else:
                 result = _copy_verified(source / relative, target, signature)
                 files.append(StagedFile(relative.as_posix(), result.size, result.sha256))
-        for entry in files:
-            _queue_lock_for_source(source, queue_locks)
-            path = stage / entry.relative_path
-            info = _checked_stat(path)
-            if not stat.S_ISREG(info.st_mode) or info.st_size != entry.size:
-                raise StagingError("Mixed stage size or file type changed")
-            with path.open("rb") as reader:
-                if hashlib.file_digest(reader, "sha256").hexdigest() != entry.sha256:
-                    raise StagingError("Mixed stage integrity mismatch")
+        verify_staged_directory(stage, tuple(files),
+                                (p for p, s in entries.items() if stat.S_ISDIR(s[2])))
         if _inventory(source, queue_locks=queue_locks, database_entries=allowed) != entries:
             raise StagingError("Source inventory changed during mixed staging")
         return StagedDirectory(stage, tuple(files))

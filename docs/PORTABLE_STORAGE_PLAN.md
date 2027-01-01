@@ -74,3 +74,12 @@ P3: Storage UI в modern/classic, actual path/mode/reason, открытие па
 P4: tools/find_owner.py, codex_context.py, change_surface.py, verify_task.py, verify_project.py, verify_changelog.py, test_verify_changelog.py; полный Windows CI/media tests, JS при UI, packaged self-test и модельные проверки, exact SHA evidence.
 
 P5: обновить RUNTIME_DATA/RESTART_RECOVERY/ARCHITECTURE/VERIFICATION и навигацию; версия один раз на готового кандидата, единый русский CHANGELOG и RELEASE_NOTES_RU; не менять README и скриншоты. Merge только после gates, main package workflow и stable Latest release с SHA-256. До этого версия и релиз .48 не меняются.
+
+
+## 2027-01-01 — единый review и полный контроль staging (кандидат)
+
+- Предыдущий exact HEAD 43ebbc7a08398c36b8e48cf827051ddf25903ab5: Windows Python checks #270, run 53173083901, job 164659472012 SUCCESS. 987 основных тестов, 938 PASS, 49 SKIP, 0 FAIL; все семь mixed staging tests PASS. Compile/changelog/dependencies/coverage PASS; media/navigation/package/publish SKIP.
+- Новый storage_review.py: read-only проверка известных discovery entries, разрешённых целей, занятых путей и конфликтов parent/child, пересечений источников/retained stores, inventory обычных файлов и явно перечисленных SQLite групп, SHA-256, empty dirs, повторные сигнатуры и суммарная консервативная оценка места. Не является разрешением на перенос: writer exclusion и прикладные схемы всегда требуют отдельного доказательства. Не сканирует весь диск, не создаёт новые очереди.
+- storage_staging.py: полный контроль всех файлов и каталогов приватного результата во всех staging APIs; повторная проверка ранних копий, запрет незаявленного output и hardlinks. paths.py: кандидат preflight учитывает explicit models override, не требует writable models рядом с EXE при явной настройке. Старые getters и startup НЕ переключены.
+- Добавлены десять целевых тестов (review, конфликт, SQLite magic, hardlinks, свободное место, полное содержимое stage, override). Отдельный RED и локальный прогон не подтверждены; требуется exact-head Windows CI. Полный checkout недоступен в предыдущей сессии, routing/verification/media/model/package ещё не пройдены.
+- Остались application-specific owner mapping/schema/manifest, непрерывное исключение писателей, durable transaction/commit marker с безопасной публикацией и восстановлением, P0 live integration, P2, P3, полная приёмка. Не объединять и не публиковать. Main, версия, README и релиз не менялись.
