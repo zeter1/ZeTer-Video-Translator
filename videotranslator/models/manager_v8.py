@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
+from videotranslator.core.paths import legacy_models_dir
 from videotranslator.core.settings_io import atomic_write_json, read_json
 from videotranslator.core.process_flags import no_console_creationflags
 from videotranslator.models.catalog import MARIAN_MODEL_FILES, get_catalog, get_model, voice_choices
@@ -78,8 +79,7 @@ class RuntimeModelManager:
         # Replacing the source tree or installing a newer EXE therefore does not
         # remove already downloaded voices/models.  Tests may still pass an
         # isolated root explicitly.
-        configured_root = os.environ.get("VIDEO_TRANSLATOR_MODELS_DIR") if root is None else None
-        self.root = Path(root or configured_root or Path.home() / ".video_translator_models").expanduser()
+        self.root = legacy_models_dir(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self._maintenance_state_path = self.root / "manager_state.json"
         # File locks are not reliably re-entrant (notably on Windows). Public

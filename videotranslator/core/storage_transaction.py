@@ -174,6 +174,9 @@ def prepare_migration(entries, *, destination: Path, staging_parent: Path,
     entries = tuple(entries)
     inventory = {Path(k): tuple(v) for k, v in (database_inventory or {}).items()}
 
+    # Preparation is not a read-only preview: require continuous owner proof
+    # before hashing or opening any potentially live source.
+    _entry_owners(entries, destination, queue_locks, owner_guard)
     review = review_legacy_storage(entries, destination=destination,
                                    database_inventory=inventory, queue_locks=queue_locks,
                                    reserve_bytes=reserve_bytes)
@@ -209,6 +212,7 @@ def prepare_migration(entries, *, destination: Path, staging_parent: Path,
             _write_journal(root, journal)
         # Re-read source/destination state before recording preparedness.
         # Space is already allocated; do not require another full model copy.
+        _owners(review, destination, queue_locks, owner_guard)
         fresh = review_legacy_storage(entries, destination=destination,
                                       database_inventory=inventory, queue_locks=queue_locks,
                                       reserve_bytes=0)
@@ -317,8 +321,10 @@ def revalidate_prepared_migration(root: Path, entries, *, destination: Path,
     root, data = _read_manifest(root, staging_parent)
     if data["state"] != "prepared":
         raise StagingError("Transaction not prepared")
+    entries = tuple(entries)
+    _entry_owners(entries, destination, queue_locks, owner_guard)
     stages = _read_stages(root, data)
-    review = review_legacy_storage(tuple(entries), destination=destination,
+    review = review_legacy_storage(entries, destination=destination,
                                    database_inventory=database_inventory, queue_locks=queue_locks,
                                    reserve_bytes=0)
     _require_review(review, ignore_space=True)

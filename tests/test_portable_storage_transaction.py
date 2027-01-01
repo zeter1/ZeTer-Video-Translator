@@ -252,12 +252,38 @@ class StorageTransactionTests(unittest.TestCase):
             prepared.directory, self.entries(), **self.options()).state)
         self.assertEqual("committed", self.committed_readback(prepared).state)
 
-    def test_committed_missing_empty_unit_and_private_container_block_readback(self):
+    def test_committed_missing_empty_unit_blocks_readback(self):
         prepared = self.prepare()
         publish_prepared_migration(prepared.directory, self.entries(), **self.options())
         (self.dest / "work" / "empty").rmdir()
         with self.assertRaises(StagingError):
             self.committed_readback(prepared)
+
+    def test_committed_missing_private_container_blocks_readback(self):
+        prepared = self.prepare()
+        publish_prepared_migration(prepared.directory, self.entries(), **self.options())
+        journal = json.loads((prepared.directory / "manifest.json").read_text(encoding="utf-8"))
+        (prepared.directory / journal["stages"][0]["directory"]).rmdir()
+        with self.assertRaises(StagingError):
+            self.committed_readback(prepared)
+        self.assertEqual(self.source.read_bytes(), (self.dest / "work" / self.source.name).read_bytes())
+
+    def test_prepare_requires_owner_before_source_review(self):
+        from videotranslator.core import storage_transaction as tx
+        with mock.patch.object(tx, "review_legacy_storage", side_effect=AssertionError("source read without proof")):
+            with self.assertRaises(StagingError):
+                self.prepare(owner_guard=lambda entry: False)
+        self.assertEqual([], list(self.backups.iterdir()))
+
+    def test_prepared_reuse_requires_owner_before_source_review(self):
+        from videotranslator.core import storage_transaction as tx
+        prepared = self.prepare()
+        options = self.options()
+        options["owner_guard"] = lambda entry: False
+        with mock.patch.object(tx, "review_legacy_storage", side_effect=AssertionError("source read without proof")):
+            with self.assertRaises(StagingError):
+                revalidate_prepared_migration(prepared.directory, self.entries(), **options)
+        self.assertEqual("prepared", inspect_transaction(prepared.directory, staging_parent=self.backups).state)
 
     def test_rollback_rejects_replaced_published_unit(self):
         import os

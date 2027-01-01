@@ -10,6 +10,7 @@ from pathlib import Path
 import stat
 
 from videotranslator.core.storage_locks import QueueMigrationLocks
+from videotranslator.core.paths import legacy_settings_path, legacy_default_models_dir
 
 
 @dataclass(frozen=True)
@@ -111,8 +112,8 @@ def discover_legacy_storage(
                 add(root / "models", destination / "models", "models")
             elif root / "models" != explicit_models:
                 add(root / "models", root / "models", "legacy_models", retained=True)
-    add(home / ".video_translator_max_quality_sync.json", destination / "settings" / ".video_translator_max_quality_sync.json", "settings", directory=False)
-    default_models = home / ".video_translator_models"
+    add(legacy_settings_path(home), destination / "settings" / ".video_translator_max_quality_sync.json", "settings", directory=False)
+    default_models = legacy_default_models_dir(home)
     if explicit_models is not None:
         add(explicit_models, explicit_models, "models_override", retained=True)
         if default_models != explicit_models:

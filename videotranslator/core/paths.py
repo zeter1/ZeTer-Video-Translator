@@ -34,6 +34,26 @@ def get_bundled_resource_dir() -> Path:
         return get_program_dir()
 
 
+def legacy_settings_path(home_dir: Path | None = None) -> Path:
+    """Actual pre-portable App settings owner, without touching the filesystem."""
+    return (Path.home() if home_dir is None else Path(home_dir)) / ".video_translator_max_quality_sync.json"
+
+
+def legacy_default_models_dir(home_dir: Path | None = None) -> Path:
+    """Historical shared model store; discovery must not instantiate a manager."""
+    return (Path.home() if home_dir is None else Path(home_dir)) / ".video_translator_models"
+
+
+def legacy_models_dir(root=None) -> Path:
+    """Resolve the current model manager's existing argument/env/home priority.
+
+    This preserves the historical behavior, including relative explicit paths.
+    Migration preflight must validate those paths separately before moving data.
+    """
+    configured_root = os.environ.get("VIDEO_TRANSLATOR_MODELS_DIR") if root is None else None
+    return Path(root or configured_root or legacy_default_models_dir()).expanduser()
+
+
 def _default_runtime_root() -> Path:
     """Return the historical default fallback without creating directories."""
     if os.name == "nt":
@@ -180,12 +200,17 @@ class RuntimeStorageSelection:
     reason: str
     models_override: Path | None = None
 
-    def directory(self, category: str) -> Path:
-        """Use the selected root or fail; never silently change roots."""
+    def path_for(self, category: str) -> Path:
+        """Resolve a category for read-only inspection; never create directories."""
         path = (self.models_override if category == "models" and self.models_override is not None
                 else _storage_path(self.root, category))
-        if path.resolve() != path:
-            raise OSError("Redirected runtime storage category")
+        if not path.is_absolute() or path.resolve() != path:
+            raise OSError("Redirected or relative runtime storage category")
+        return path
+
+    def directory(self, category: str) -> Path:
+        """Use the selected root or fail; never silently change roots."""
+        path = self.path_for(category)
         path.mkdir(parents=True, exist_ok=True)
         return path
 
