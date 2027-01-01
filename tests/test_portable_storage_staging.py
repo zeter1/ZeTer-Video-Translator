@@ -185,6 +185,55 @@ os._exit(0)
         self.assertEqual([], list(self.staging.iterdir()))
         self.assertEqual(b"changed", path.read_bytes())
 
+    def test_stage_rejects_actual_corruption_after_flush(self):
+        import os
+        from videotranslator.core import storage_staging
+        path = self.source / "file"
+        path.write_bytes(b"abc")
+        sync = os.fsync
+        def corrupt(fd):
+            sync(fd)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"xyz")
+            sync(fd)
+        with patch.object(storage_staging.os, "fsync", side_effect=corrupt):
+            with self.assertRaisesRegex(StagingError, "integrity mismatch"):
+                stage_directory(self.source, self.staging, reserve_bytes=0)
+        self.assertEqual([], list(self.staging.iterdir()))
+        self.assertEqual(b"abc", path.read_bytes())
+
+    def test_cleanup_failure_keeps_original_error(self):
+        from videotranslator.core import storage_staging
+        (self.source / "file").write_bytes(b"abc")
+        with patch.object(storage_staging, "_copy_verified", side_effect=StagingError("copy failed")):
+            with patch.object(storage_staging.shutil, "rmtree", side_effect=PermissionError("cleanup failed")):
+                with self.assertRaisesRegex(StagingError, "copy failed") as raised:
+                    stage_directory(self.source, self.staging, reserve_bytes=0)
+        self.assertTrue(any("Private stage cleanup failed" in note
+                            for note in raised.exception.__notes__))
+        self.assertEqual(b"abc", (self.source / "file").read_bytes())
+
+    def test_queue_stage_rejects_scope_lost_during_copy(self):
+        from videotranslator.core import storage_staging
+        from videotranslator.core.storage_locks import QueueMigrationLocks
+        root = self.root / "runtime"
+        queue = root / "translated_texts"
+        with QueueMigrationLocks([root]) as scope:
+            lock = scope.owned_lock_path(root)
+            payload = lock.parent / "translation_tasks.json"
+            payload.write_bytes(b"original")
+            original = storage_staging._copy_verified
+            def expire(*args, **kwargs):
+                result = original(*args, **kwargs)
+                scope.__exit__(None, None, None)
+                return result
+            with patch.object(storage_staging, "_copy_verified", side_effect=expire):
+                with self.assertRaises(StagingError):
+                    stage_directory(queue, self.staging, reserve_bytes=0, queue_locks=scope)
+            self.assertEqual([], list(self.staging.iterdir()))
+            self.assertEqual(b"original", payload.read_bytes())
+            self.assertTrue(lock.exists())
+
     def test_invalid_sqlite_does_not_leave_stage(self):
         db = self.source / "broken.db"
         original = b"not a database"
