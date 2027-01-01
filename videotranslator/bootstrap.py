@@ -9,6 +9,25 @@ from videotranslator.diagnostics.problem_logger import ProblemLogger
 from videotranslator.ui.app import App
 
 
+def _release_after_worker_exit(app, instance_lock):
+    """Do not hand the durable queue to another process while its worker lives.
+
+    A GUI exception or unavailable Tk shutdown poll may end mainloop first.
+    In that case keep the OS lock until the known worker exits; cancellation is
+    cooperative, not proof of completion. This is not a universal model/cache
+    writer exclusion contract.
+    """
+    thread = getattr(app, "_worker_thread", None)
+    if thread is not None and thread.is_alive():
+        event = getattr(app, "_cancel_event", None)
+        if event is not None:
+            event.set()
+        # A daemon thread is not evidence that it has stopped writing.
+        # Fail closed even if an uninterruptible third-party call delays exit.
+        thread.join()
+    instance_lock.release()
+
+
 def main():
     startup_logger = None
     startup_problem_logger = None
@@ -82,4 +101,4 @@ def main():
                 root.destroy()
         except Exception:
             pass
-        instance_lock.release()
+        _release_after_worker_exit(app, instance_lock)

@@ -272,13 +272,22 @@ class UISettingsMixin:
                 "app_close_worker_timeout",
                 level="warning",
                 message=(
-                    "Рабочий поток не завершился за короткое окно мягкой отмены; "
-                    "GUI закрывается, recovery-state уже сохранён."
+                    "Рабочий поток ещё не завершился; состояние сохранено, "
+                    "блокировка очереди удерживается до его остановки."
                 ),
                 worker_name=getattr(thread, "name", "worker"),
             )
-            self._finalize_close()
-            return
+            # Report once, keep Tk alive and retain the queue lock while the
+            # worker may still be writing. The bootstrap also guards unexpected
+            # mainloop exit. Preview-only timeout retains its previous behavior.
+            self._close_deadline_monotonic = None
+            if not worker_alive:
+                self._finalize_close()
+                return
+            try:
+                self.lbl_status.config(text="Сохранено. Ожидание остановки рабочего потока...")
+            except Exception:
+                pass
 
         try:
             # _safe_after intentionally rejects callbacks after _closing=True.

@@ -107,3 +107,10 @@ P5: обновить RUNTIME_DATA/RESTART_RECOVERY/ARCHITECTURE/VERIFICATION и 
 - Exact HEAD a2f8f4f7794c20e2bb7d3d9f18494e2b4635d335: Windows CI #273 (53175647912, job 164667516941) SUCCESS, 1011 тестов, 962 PASS, 49 SKIP, 0 FAIL. Media/navigation/package/publish SKIP.
 - storage_schema.py: сопоставление известных SQLite-путей с workflow.Job/Visibility; перечисление только известных БД под queue lock без открытия источника; проверка приватной standalone SQLite-копии, integrity, таблиц, history generations, owner-derived snapshot parser, идентичности job/source и имени БД. Проверки queue/batch JSON, glossary, root shape settings без вызова mutating loaders. Возвращаются только реально проверенные пути: неизвестные checkpoint/model files и полная семантика settings не сертифицированы. Не является полным schema_validator или writer proof, startup не включён.
 - Шесть целевых тестов (реальный ExternalStore/Visibility с синтетическими данными, конфликт ID, JSON duplicate, owner mapping, неизвестная БД, glossary, неизменность stage). Отдельный RED и локальный прогон не подтверждены. Требуется exact CI. Live publication, owner exclusion и remaining schemas остаются блокерами A; main/version/release/README без изменений.
+
+
+## 2027-01-01 — удержание блокировки очереди при закрытии
+
+- P2: если worker ещё жив после окна мягкой отмены, GUI продолжает асинхронно ждать остановку, один раз фиксирует timeout и показывает причину. Не уничтожает окно под живым worker и не считает выставленный cancel event доказательством завершения. Preview-only timeout остаётся прежним.
+- bootstrap: при неожиданном выходе mainloop/ошибке Tk удерживает ApplicationInstanceLock до join известного worker; запрашивает cooperative cancel. Блокирующий сторонний вызов может задержать завершение процесса — fail closed вместо передачи живой очереди. Не доказательство владения всеми моделями/кэшами/старыми версиями; повторные UI progress callbacks ещё требуют run_id.
+- 4 целевых синтетических теста; локальный RED/GREEN не подтверждён, требуется exact Windows CI. Startup migration, main, release, README и версия не изменены.
