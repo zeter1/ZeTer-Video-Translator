@@ -1,10 +1,11 @@
 import hashlib
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from videotranslator.core.storage_staging import stage_directory, StagingError
+from videotranslator.core.storage_staging import stage_directory, stage_sqlite_database, StagingError
 
 
 class StorageStagingTests(unittest.TestCase):
@@ -75,6 +76,49 @@ class StorageStagingTests(unittest.TestCase):
                 stage_directory(self.source, self.staging, reserve_bytes=0)
         self.assertEqual([existing], list(self.staging.iterdir()))
         self.assertEqual(b"abc", (self.source / "file").read_bytes())
+
+
+    def test_sqlite_backup_retains_committed_wal_rows(self):
+        db = self.source / "задачи.sqlite3"
+        with sqlite3.connect(db) as connection:
+            self.addCleanup(connection.close)
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA wal_autocheckpoint=0")
+            connection.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, status TEXT)")
+            connection.execute("INSERT INTO tasks VALUES (7, 'interrupted')")
+            connection.execute("PRAGMA user_version=48")
+            connection.commit()
+            wal = Path(str(db) + "-wal")
+            original = (db.read_bytes(), wal.read_bytes())
+            result = stage_sqlite_database(db, self.staging, reserve_bytes=0)
+            self.assertEqual(original, (db.read_bytes(), wal.read_bytes()))
+            copy = result.directory / db.name
+            with sqlite3.connect(copy) as restored:
+                self.assertEqual([(7, "interrupted")], restored.execute("SELECT * FROM tasks").fetchall())
+                self.assertEqual((48,), restored.execute("PRAGMA user_version").fetchone())
+                self.assertEqual(("ok",), restored.execute("PRAGMA quick_check").fetchone())
+            restored.close()
+            self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), result.files[0].sha256)
+            self.assertEqual([copy], list(result.directory.iterdir()))
+
+    def test_invalid_sqlite_does_not_leave_stage(self):
+        db = self.source / "broken.db"
+        original = b"not a database"
+        db.write_bytes(original)
+        with self.assertRaises((sqlite3.DatabaseError, StagingError)):
+            stage_sqlite_database(db, self.staging, reserve_bytes=0)
+        self.assertEqual(original, db.read_bytes())
+        self.assertEqual([], list(self.staging.iterdir()))
+
+    def test_sqlite_rollback_journal_requires_review(self):
+        db = self.source / "job.db"
+        db.write_bytes(b"data")
+        journal = Path(str(db) + "-journal")
+        journal.write_bytes(b"journal")
+        with self.assertRaises(StagingError):
+            stage_sqlite_database(db, self.staging, reserve_bytes=0)
+        self.assertEqual(b"journal", journal.read_bytes())
+        self.assertEqual([], list(self.staging.iterdir()))
 
 
 if __name__ == "__main__":
