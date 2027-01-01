@@ -310,6 +310,10 @@ class Desktop(Window, Samples):
         elif command == "removeSpeech":
             if isinstance(obj, str) and obj in ("base", "small", "tiny"):
                 a._model_action("remove", speech_key=obj)
+        elif command == "storageInfo" and obj is None:
+            # No path or shell operation is accepted from the renderer.
+            from ..storage_info import show
+            show(a)
         elif command == "speechModels":
             from ..speech_models import MODELS, show
             show(a, obj if isinstance(obj, str) and obj in MODELS else None)

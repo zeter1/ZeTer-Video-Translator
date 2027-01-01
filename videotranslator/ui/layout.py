@@ -85,6 +85,8 @@ class UILayoutMixin:
         for label, automatic in (("На русский · Авто", True), ("Ручная настройка", False)):
             ttk.Radiobutton(mode_bar, text=label, variable=self.var_auto_ru, value=automatic,
                             style="Mode.Toolbutton", command=lambda: self._show_translation_mode(True)).pack(side="left")
+        from .storage_info import show as show_storage
+        ttk.Button(mode_bar, text="Хранение данных", command=lambda: show_storage(self)).pack(side="right")
         self.auto_summary = ttk.Label(main_tab, foreground="#29546b", wraplength=630,
             text="Выберите видео и нажмите «Распознать речь». Затем откроется окно перевода. "
                  "Сохраните задание для Qwen или ChatGPT/CODEX, загрузите ответ и проверьте текст.")

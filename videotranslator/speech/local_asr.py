@@ -11,6 +11,7 @@ import wave
 
 from . import node_runtime
 from videotranslator.core.cancel import CancelledError
+from videotranslator.core.paths import legacy_tinyasr_dir, legacy_whisper_cache_dir
 from videotranslator.core.process_flags import no_console_creationflags
 
 REV = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84"
@@ -27,7 +28,7 @@ WHISPER = {
 
 
 def tiny_dir():
-    return Path(os.environ.get("VIDEO_TRANSLATOR_MODELS_DIR") or Path.home()/".video_translator_models")/"tinyasr"
+    return legacy_tinyasr_dir()
 
 
 def files(key):
@@ -38,7 +39,7 @@ def files(key):
             yield tiny_dir()/name, url, size, sha
     else:
         size, sha = WHISPER[key]
-        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home()/".cache")/"whisper"
+        cache = legacy_whisper_cache_dir()
         yield cache/(key+".pt"), f"https://openaipublic.azureedge.net/main/whisper/models/{sha}/{key}.pt", size, sha
 
 
@@ -338,7 +339,7 @@ def _free_ram():
 def select_automatic(cuda):
     """Inspect local resources at recognition time; never fetch models."""
     from .whisper import _whisper_cache
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home()/".cache")/"whisper"
+    cache = legacy_whisper_cache_dir()
     installed = set()
     for name, minimum in (("tiny", 70_000_000), ("base", 140_000_000),
                           ("small", 480_000_000), ("medium", 1_500_000_000)):

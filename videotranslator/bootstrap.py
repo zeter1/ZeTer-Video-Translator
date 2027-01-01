@@ -104,6 +104,8 @@ def main():
             return
         root = tk.Tk()
         app = App(root)
+        # Observed lock location at startup, not authorization to switch roots.
+        app._storage_queue_lock_path = getattr(instance_lock, "path", None)
         root.mainloop()
     except Exception as exc:
         try:

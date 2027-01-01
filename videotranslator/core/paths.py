@@ -80,6 +80,16 @@ def legacy_models_dir(root=None) -> Path:
     return Path(root or configured_root or legacy_default_models_dir()).expanduser()
 
 
+def legacy_whisper_cache_dir() -> Path:
+    """Actual Whisper/ASR download cache; preserve historical XDG precedence."""
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "whisper"
+
+
+def legacy_tinyasr_dir() -> Path:
+    """Actual TinyASR location; retain historical relative override semantics."""
+    return Path(os.environ.get("VIDEO_TRANSLATOR_MODELS_DIR") or legacy_default_models_dir()) / "tinyasr"
+
+
 def _default_runtime_root() -> Path:
     """Return the historical default fallback without creating directories."""
     if os.name == "nt":

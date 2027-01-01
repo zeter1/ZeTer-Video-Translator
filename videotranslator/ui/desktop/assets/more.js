@@ -14,6 +14,7 @@ inps.term=el=>{s.term=el.value;$('#logRows').innerHTML=logRows()}
 function settings(){return `<div class="prefwrap">
  <section class="panel pad stack"><h2 class="inline">${ic('Palette',21,'violet')}Оформление и уведомления</h2><div>${mark('light','Светлая тема',s.light)}${mark('notify','Показывать уведомления',s.notify,'Все сообщения останутся под значком колокольчика.')}</div></section>
  <section class="panel pad stack"><h2 class="inline">${ic('Languages',21,'violet')}Перевод и озвучка</h2><p class="muted small">Речь распознаётся на компьютере. Сохраните задание, переведите его в новом чате и загрузите ответ. Озвучка начнётся только после вашего подтверждения.</p>${btn('qwen','Перевод с ИИ','Languages')}<div class="subhead">${link('goDict','Словарь произношения','BookOpen')}${link('go','Выбор голоса','Mic','voices')}</div></section>
+ <section class="panel pad stack"><h2 class="inline">${ic('Folder',21,'violet')}Хранение данных</h2><p class="muted small">Фактические пути, известные старые папки, размеры и предварительный просмотр. Перенос данных требует отдельной проверки.</p>${btn('storageInfo','Открыть хранилище','Folder')}</section>
  <section class="panel pad stack"><h2 class="inline">${ic('Boxes',21,'violet')}Компоненты</h2><div>${mark('check','Проверять обновления при запуске',s.check,'Проверять версию программы на GitHub, модели и голоса. Для найденного Node.js запрашивать версию на nodejs.org. Установка только с вашего согласия.')}</div>${link('go','Управление моделями','Boxes','models')}</section>
  <div class="muted small">${state.saveError?'Не удалось сохранить настройки. Проверьте права на запись.':'Параметры применяются сразу. Уже созданные задачи сохраняют свои настройки.'}</div></div>`}
 function about(){
@@ -44,7 +45,7 @@ function bell(){
 changes.logTask=el=>{s.logTask=el.value;$('#logRows').innerHTML=logRows()}
 Object.assign(actions,{
  bell,read:()=>{closeBox();send('read')},noticeDir:v=>send('noticeDir',v),dismiss:id=>send('dismiss',id),
- checkRelease:()=>send('checkRelease'),releases:()=>send('releases'),
+ checkRelease:()=>send('checkRelease'),releases:()=>send('releases'),storageInfo:()=>send('storageInfo'),
  acceptNotice:id=>{const item=notices.find(n=>n[4]===id);closeBox();send('acceptNotice',id);if(item&&item[5]!=='update')go('models')},
  goDict:()=>{s.library='dict';go('voices')},
  logLevel:k=>{s.level=k;render()},allLogs:()=>{s.level='all';s.term='';s.logTask='all';render()},
