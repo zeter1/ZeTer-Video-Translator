@@ -50,6 +50,21 @@ def _signature(info):
             info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _require_signature(actual, expected, message):
+    # Report the mismatching fields without exposing filenames or metadata values.
+    fields = ("device", "inode", "mode", "size", "mtime_ns", "ctime_ns")
+    changed = [name for name, a, b in zip(fields, actual, expected) if a != b]
+    if changed:
+        raise StagingError(f"{message}: {', '.join(changed)}")
+
+
+def _cleanup_failed_stage(stage: Path, error: BaseException):
+    try:
+        shutil.rmtree(stage)
+    except OSError as cleanup:
+        error.add_note(f"Private stage cleanup failed: {type(cleanup).__name__} (errno={cleanup.errno})")
+
+
 def _inventory(root: Path):
     entries = {}
     pending = [root]
@@ -69,14 +84,12 @@ def _inventory(root: Path):
 
 
 def _copy_verified(source: Path, target: Path, signature, *, allow_sqlite: bool = False) -> StagedFile:
-    if _signature(_checked_stat(source)) != signature:
-        raise StagingError("Source changed before copy")
+    _require_signature(_signature(_checked_stat(source)), signature, "Source changed before copy")
     digest = hashlib.sha256()
     count = 0
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(source, flags), "rb") as reader:
-        if _signature(os.fstat(reader.fileno())) != signature:
-            raise StagingError("Source changed while opening")
+        _require_signature(_signature(os.fstat(reader.fileno())), signature, "Source changed while opening")
         with target.open("xb") as writer:
             while chunk := reader.read(1024 * 1024):
                 if not allow_sqlite and count == 0 and chunk.startswith(b"SQLite format 3\x00"):
@@ -86,8 +99,7 @@ def _copy_verified(source: Path, target: Path, signature, *, allow_sqlite: bool 
                 count += len(chunk)
             writer.flush()
             os.fsync(writer.fileno())
-        if _signature(os.fstat(reader.fileno())) != signature:
-            raise StagingError("Source changed during copy")
+        _require_signature(_signature(os.fstat(reader.fileno())), signature, "Source changed during copy")
     with target.open("rb") as reader:
         actual = hashlib.file_digest(reader, "sha256").hexdigest()
     if count != signature[3] or target.stat().st_size != count or actual != digest.hexdigest():
@@ -129,8 +141,8 @@ def stage_directory(source: Path, staging_parent: Path, *, reserve_bytes: int = 
         if _inventory(source) != entries:
             raise StagingError("Source inventory changed during staging")
         return StagedDirectory(stage, tuple(files))
-    except Exception:
-        shutil.rmtree(stage)
+    except Exception as exc:
+        _cleanup_failed_stage(stage, exc)
         raise
 
 
@@ -211,6 +223,6 @@ def stage_sqlite_database(source: Path, staging_parent: Path, *,
             actual = hashlib.file_digest(reader, "sha256").hexdigest()
             os.fsync(reader.fileno())
         return StagedDirectory(stage, (StagedFile(target.name, target.stat().st_size, actual),))
-    except Exception:
-        shutil.rmtree(stage)
+    except Exception as exc:
+        _cleanup_failed_stage(stage, exc)
         raise
