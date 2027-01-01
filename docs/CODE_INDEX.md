@@ -44,12 +44,12 @@
 
 | Phase | Exact owner/range |
 |---|---|
-| `FM1 PAUSE_SYNC_ENCODE` | `videotranslator/media/final_video.py:562–562` |
-| `FM1A FILTER_BUILD` | `videotranslator/media/final_video.py:563–599` |
-| `FM1B ENCODER_ATTEMPTS` | `videotranslator/media/final_video.py:600–731` |
-| `FM2 AUDIO_GRAPH` | `videotranslator/media/final_video.py:732–736` |
-| `FM3 FAST_COPY` | `videotranslator/media/final_video.py:737–817` |
-| `FM4 REENCODE_FALLBACK` | `videotranslator/media/final_video.py:818–927` |
+| `FM1 PAUSE_SYNC_ENCODE` | `videotranslator/media/final_video.py:607–607` |
+| `FM1A FILTER_BUILD` | `videotranslator/media/final_video.py:608–644` |
+| `FM1B ENCODER_ATTEMPTS` | `videotranslator/media/final_video.py:645–776` |
+| `FM2 AUDIO_GRAPH` | `videotranslator/media/final_video.py:777–781` |
+| `FM3 FAST_COPY` | `videotranslator/media/final_video.py:782–862` |
+| `FM4 REENCODE_FALLBACK` | `videotranslator/media/final_video.py:863–972` |
 | `VT1 AUDIO_EXTRACT` | `videotranslator/pipeline/process.py:399–458` |
 | `VT2 WHISPER` | `videotranslator/pipeline/process.py:459–688` |
 | `VT3 TRANSLATION` | `videotranslator/pipeline/process.py:689–702` |
@@ -62,24 +62,24 @@
 | `VT6 FINAL_MUX` | `videotranslator/pipeline/process.py:1394–1498` |
 | `VT7 REPORTS` | `videotranslator/pipeline/process.py:1499–1622` |
 | `VT8 CLEANUP` | `videotranslator/pipeline/process.py:1623–1667` |
-| `TL1 PLAN_JOBS` | `videotranslator/pipeline/timeline_build.py:79–119` |
-| `TL2 PARALLEL_TTS` | `videotranslator/pipeline/timeline_build.py:120–195` |
-| `TL3 RECOVERY` | `videotranslator/pipeline/timeline_build.py:196–196` |
-| `TL3A EDGE_RECOVERY` | `videotranslator/pipeline/timeline_build.py:197–289` |
-| `TL3B CONTROLLED_GTTS_FALLBACK` | `videotranslator/pipeline/timeline_build.py:290–373` |
-| `TL3C VOICE_CONSISTENCY_REPAIR` | `videotranslator/pipeline/timeline_build.py:374–468` |
-| `TL3D READY_TIMELINE` | `videotranslator/pipeline/timeline_build.py:469–556` |
-| `TL3E TTS_SUMMARY` | `videotranslator/pipeline/timeline_build.py:557–618` |
-| `TL4 PAUSE_PLAN` | `videotranslator/pipeline/timeline_build.py:619–661` |
-| `TL5 MIX_MASTER` | `videotranslator/pipeline/timeline_build.py:662–664` |
-| `TG1 EDGE_CACHE` | `videotranslator/pipeline/tts_generate.py:129–134` |
-| `TG2 EDGE_ATTEMPTS` | `videotranslator/pipeline/tts_generate.py:149–236` |
-| `TG3 FALLBACK_GATE` | `videotranslator/pipeline/tts_generate.py:311–432` |
-| `TG4 GTTS_FALLBACK` | `videotranslator/pipeline/tts_generate.py:433–525` |
-| `TG5 EXHAUSTED` | `videotranslator/pipeline/tts_generate.py:526–549` |
-| `BW1 BATCH_INIT` | `videotranslator/ui/batch_worker.py:86–209` |
-| `BW2 FILE_LOOP` | `videotranslator/ui/batch_worker.py:210–399` |
-| `BW3 RUN_VIDEO` | `videotranslator/ui/batch_worker.py:400–560` |
-| `BW4 FINALIZE_BATCH` | `videotranslator/ui/batch_worker.py:561–680` |
+| `TL1 PLAN_JOBS` | `videotranslator/pipeline/timeline_build.py:81–122` |
+| `TL2 PARALLEL_TTS` | `videotranslator/pipeline/timeline_build.py:123–204` |
+| `TL3 RECOVERY` | `videotranslator/pipeline/timeline_build.py:205–205` |
+| `TL3A EDGE_RECOVERY` | `videotranslator/pipeline/timeline_build.py:206–299` |
+| `TL3B CONTROLLED_GTTS_FALLBACK` | `videotranslator/pipeline/timeline_build.py:300–383` |
+| `TL3C VOICE_CONSISTENCY_REPAIR` | `videotranslator/pipeline/timeline_build.py:384–478` |
+| `TL3D READY_TIMELINE` | `videotranslator/pipeline/timeline_build.py:479–572` |
+| `TL3E TTS_SUMMARY` | `videotranslator/pipeline/timeline_build.py:573–634` |
+| `TL4 PAUSE_PLAN` | `videotranslator/pipeline/timeline_build.py:635–677` |
+| `TL5 MIX_MASTER` | `videotranslator/pipeline/timeline_build.py:678–680` |
+| `TG1 EDGE_CACHE` | `videotranslator/pipeline/tts_generate.py:189–194` |
+| `TG2 EDGE_ATTEMPTS` | `videotranslator/pipeline/tts_generate.py:209–296` |
+| `TG3 FALLBACK_GATE` | `videotranslator/pipeline/tts_generate.py:401–522` |
+| `TG4 GTTS_FALLBACK` | `videotranslator/pipeline/tts_generate.py:523–615` |
+| `TG5 EXHAUSTED` | `videotranslator/pipeline/tts_generate.py:616–639` |
+| `BW1 BATCH_INIT` | `videotranslator/ui/batch_worker.py:86–217` |
+| `BW2 FILE_LOOP` | `videotranslator/ui/batch_worker.py:218–427` |
+| `BW3 RUN_VIDEO` | `videotranslator/ui/batch_worker.py:428–592` |
+| `BW4 FINALIZE_BATCH` | `videotranslator/ui/batch_worker.py:593–712` |
 
 Detailed symbols, callers, state reads/writes and test metadata live only in the machine index.

@@ -90,6 +90,19 @@ def run(argv: list[str]) -> None:
         raise SystemExit(completed.returncode)
 
 
+def windows_manifest():
+    """Preserve PyInstaller's execution level, common controls and long paths."""
+    from PyInstaller.utils.win32.winmanifest import create_application_manifest
+    from xml.dom import minidom
+    with minidom.parseString(create_application_manifest()) as dom:
+        settings, = dom.getElementsByTagName("windowsSettings")
+        page = dom.createElement("activeCodePage")
+        page.setAttribute("xmlns", "http://schemas.microsoft.com/SMI/2019/WindowsSettings")
+        page.appendChild(dom.createTextNode("UTF-8"))
+        settings.appendChild(page)
+        return dom.toxml(encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--onefile", action="store_true", help="build one-file artifact after ONEDIR has been validated")
@@ -104,6 +117,7 @@ def main() -> None:
         "PyInstaller",
         "--noconfirm",
         "--clean",
+        "--noupx",  # Native wheels are verified byte for byte after extraction.
         mode,
         window,
         "--name",
@@ -166,6 +180,12 @@ def main() -> None:
                 ["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, text=True, timeout=10).strip())
         except (OSError, subprocess.SubprocessError):
             pass
+        if sys.platform == "win32":
+            # eSpeak receives UTF-8 from Piper and opens narrow paths in the
+            # onefile extraction directory, which can include a Cyrillic user name.
+            manifest = Path(directory) / "zeter.manifest"
+            manifest.write_bytes(windows_manifest())
+            cmd.extend(["--manifest", str(manifest)])
         metadata = Path(directory) / "zeter_build_info.json"
         metadata.write_text(json.dumps(info), encoding="utf-8")
         cmd.extend(["--add-data", f"{metadata}{os.pathsep}."])

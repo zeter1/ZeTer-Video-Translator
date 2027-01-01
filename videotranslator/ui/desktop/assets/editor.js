@@ -5,7 +5,6 @@ function listPhrases(){
  return d.lines.map((l,i)=>[l,i]).filter(([l])=>(!s.only||issue(l))&&(!s.find||[l.src,l.text,tm(l.at)].join(' ').toLowerCase().includes(s.find.toLowerCase()))).map(([l,i])=>`<button class="fragment touch ${s.phrase===i?'current':''}" ${act('line',i)} aria-pressed="${s.phrase===i}"><span class="stampTime tabnums">${tm(l.at)}</span><span class="stretch cut ${!l.text.trim()?'bad':''}">${esc(l.text.trim()||'Введите перевод')}</span>${issue(l)?ic('Flag',15,'warn'):l.skip?ic('VolumeX',16,'dim'):l.text!==l.original?ic('PencilLine',15,'violet'):''}</button>`).join('')||`<div class="center muted small sp">${s.only&&!s.find?'Все замечания проверены':'Нет подходящих реплик'}</div>`
 }
 function editor(){
- if(!review)return '<div class="panel">'+empty('Captions','Реплик для проверки пока нет','Выберите ручной режим и включите проверку текста до озвучки. Реплики появятся здесь после перевода.',btn('go','Новый перевод','Languages','home','primary'))+'</div>'
  const d=review,n=s.phrase,l=d.lines[n],t=job(d.task),issues=d.lines.filter(issue).length
  return `<div class="stack"><div class="subhead editorTools"><div class="flex wrap gap8">${tag(t?'Задача №'+t.num:'Проверка','warn','Film')}<b>${esc(d.name)}</b><span class="muted small">${esc(d.source)} → ${esc(d.lang)}</span></div><div class="actions">${btn('bulk','Весь текст','AlignLeft','','smallbtn')}${btn('txt','TXT','FileText','','smallbtn')}</div></div>
  <div class="editgrid"><section class="panel editcol stack"><div class="subhead"><h2>Реплики <span class="badge">${d.lines.length}</span></h2>${link('issue','К замечанию','Flag','','warn')}</div>
@@ -54,10 +53,13 @@ function startReview(p){
  }
 }
 function bulk([src,body]){
- box('bulk','Весь текст перевода',`<div class="stack"><p class="muted small">Правьте текст под строкой «ПЕРЕВОД». Оставьте заголовки и номера на своих местах.</p><details><summary>Оригинал</summary>
- <textarea readonly rows="6" aria-label="Оригинал целиком">${esc(src)}</textarea></details>
- <textarea spellcheck="false" id="allText" rows="12" aria-label="Весь перевод">${esc(body)}</textarea>
- <div class="flex wrap">${link('readBulk','Загрузить TXT','FolderOpen')}${link('saveBulk','Сохранить TXT','Download')}</div></div>`,
+ box('bulk','Весь текст перевода',`<div class="stack bulkReview">
+ <div class="note">${ic('PencilLine',18,'violet')}<p class="small">Правьте текст под строкой «ПЕРЕВОД». Сохраните заголовки, время и номера реплик.</p></div>
+ <details><summary class="slabel">Исходный текст</summary>
+ <textarea readonly rows="5" aria-label="Оригинал целиком">${esc(src)}</textarea></details>
+ <div class="field"><div class="between wrap gap8"><label for="allText" class="slabel">Перевод</label>
+ <div class="flex wrap gap8">${btn('readBulk','Загрузить TXT','FolderOpen','','smallbtn flat')}${btn('saveBulk','Сохранить TXT','Download','','smallbtn flat')}</div></div>
+ <textarea spellcheck="false" id="allText" class="editorText" rows="12" aria-label="Весь перевод">${esc(body)}</textarea></div></div>`,
  btn('close','Отмена')+btn('useText','Применить к репликам','Check','','primary'),'wide','#allText')
 }
 let saveDelay

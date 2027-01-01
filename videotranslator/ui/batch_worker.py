@@ -21,7 +21,7 @@ from videotranslator.media.video import output_has_video_and_audio as _legacy_ou
 from videotranslator.network.translation_circuit import SharedTranslationCircuit
 from videotranslator.translation.workflow import WAITING
 from videotranslator.pipeline.translator import VideoTranslator as _legacy_VideoTranslator
-from videotranslator.recovery.batch import get_batch_recovery_state_path as _legacy_get_batch_recovery_state_path, input_file_signature, save_batch_recovery_state
+from videotranslator.recovery.batch import get_batch_recovery_state_path as _legacy_get_batch_recovery_state_path, input_file_signature, save_batch_recovery_state, verify_retry_source
 from videotranslator.reports.output import make_unique_output_path
 
 
@@ -109,6 +109,14 @@ class UIBatchWorkerMixin:
         queue_owned = bool(
             queue_initialized and task_id and hasattr(self, "_on_task_batch_finished")
         )
+        run_id = batch_state.get("run_id") if queue_owned else None
+        progress_scope = (run_id,) if run_id is not None else ()
+        def progress_callback(value, status=""):
+            if run_id is None:
+                self._threadsafe_progress(value, status)
+            else:
+                self._threadsafe_progress_for_attempt(task_id, run_id, value, status)
+
         batch_started_at = time.monotonic()
         receipt_settings = _digest([batch_state.get("settings") or {},
             voice, model, keep, volume, target_info, review, audio_settings])
@@ -275,9 +283,12 @@ class UIBatchWorkerMixin:
                     break
 
                 if hasattr(self, "_task_worker_file_started"):
-                    self._safe_after(0, self._task_worker_file_started, task_id, idx, total, file_path)
+                    self._safe_after(0, self._task_worker_file_started, task_id, idx, total, file_path, *progress_scope)
                 self._log(f"\n[{idx}/{total}] ▶ {os.path.basename(file_path)}")
                 file_started_at = time.monotonic()
+                replacement = entry.pop("requested_source", None)
+                if replacement and not batch_state.get("external") and entry.get("status") == "missing":
+                    file_path = str(replacement)
                 if not file_path or not os.path.isfile(file_path):
                     # A passthrough move can leave only the receipt and destination.
                     try:
@@ -299,7 +310,7 @@ class UIBatchWorkerMixin:
                     entry.update({
                         "status": "missing",
                         "elapsed_sec": 0.0,
-                        "last_error": "Входной файл недоступен.",
+                        "last_error": "Исходник не найден. Нажмите «Повторить», чтобы проверить путь.",
                     })
                     save_state_safely()
                     self._log(f"⚠️ Входной файл недоступен: {file_path or '<путь не записан>'}")
@@ -320,8 +331,24 @@ class UIBatchWorkerMixin:
 
                 base = os.path.splitext(os.path.basename(file_path))[0]
                 stored_input = dict(input_info)
-                current_input = input_file_signature(file_path)
-                input_changed = input_signature_changed(stored_input, current_input)
+                verified_identity = None
+                if queue_owned or replacement or "source_proof" in entry:
+                    try:
+                        current_input, proof, verified_identity = verify_retry_source(
+                            entry, file_path, self._cancel_event)
+                    except CancelledError:
+                        cancelled = True
+                        break
+                    except (OSError, ValueError, TypeError, KeyError):
+                        entry.update(status="missing", last_error=(
+                            "Не удалось подтвердить исходное видео. Проверьте путь и содержимое файла."))
+                        save_state_safely()
+                        self._problem("batch_source_unverified", level="warning", file_index=idx)
+                        continue
+                    entry["source_proof"] = proof
+                else:
+                    current_input = input_file_signature(file_path)
+                input_changed = (bool(replacement) or input_signature_changed(stored_input, current_input))
                 output_path = str(entry.get("output_path") or "")
                 if input_changed:
                     # Старый результат относится к другой версии входа. Не перезаписываем
@@ -387,7 +414,8 @@ class UIBatchWorkerMixin:
                     "output_path": os.path.abspath(output_path),
                     "last_error": "",
                 })
-                save_state_safely()
+                if not save_state_safely() and queue_owned:
+                    raise OSError("source verification was not durably committed")
                 self._problem(
                     "batch_file_started",
                     message="Пакет перешёл к следующему видео.",
@@ -400,7 +428,7 @@ class UIBatchWorkerMixin:
 # CODEX-PHASE BW3 RUN_VIDEO — construct pipeline and process current file
                 translator = VideoTranslator(
                     self._log,
-                    self._threadsafe_progress,
+                    progress_callback,
                     self._cancel_event,
                     review_callback=self.review_translations,
                     problem_cb=self._problem,
@@ -411,12 +439,16 @@ class UIBatchWorkerMixin:
                 if (audio_settings or {}).get("voice_mode") == "edge":
                     translator.confirm_edge = lambda name, code, owner=translator: _confirm_edge(self, owner, name, code)
                 source_identity = _identity(Path(file_path))
+                if verified_identity is not None and source_identity != verified_identity:
+                    raise OSError("Source changed after verification")
 
                 def record_publication(candidate, destination, kind, *, subtitle_proof=None):
                     if batch_state.get("external") is True and getattr(translator, "external_guard", None):
                         translator.external_guard()
                     receipt = make_receipt(task_id, idx, current_input, receipt_for(entry),
                                            source_identity, candidate, destination, kind, self._cancel_event)
+                    if verified_identity is not None and receipt["source_proof"] != entry["source_proof"]:
+                        raise OSError("Source content changed during processing")
                     if requires_srt(entry):
                         if not subtitle_proof:
                             raise OSError("Отсутствует контрольная сумма подготовленных субтитров.")
@@ -551,7 +583,7 @@ class UIBatchWorkerMixin:
                                               level="warning", exception=compact_exception(exc))
 
                 if queue_owned and hasattr(self, "_set_progress_for_task"):
-                    self._safe_after(300, self._set_progress_for_task, task_id, 0, "")
+                    self._safe_after(300, self._set_progress_for_task, task_id, 0, "", *progress_scope)
                 else:
                     self._safe_after(300, self._set_progress, 0, "")
 
@@ -607,7 +639,7 @@ class UIBatchWorkerMixin:
             if batch_state["status"] == WAITING.value:
                 status_text = "Ожидает перевода"
             if queue_owned and hasattr(self, "_set_progress_for_task"):
-                self._safe_after(0, self._set_progress_for_task, task_id, 0, status_text)
+                self._safe_after(0, self._set_progress_for_task, task_id, 0, status_text, *progress_scope)
             else:
                 self._safe_after(0, self._set_progress, 0, status_text)
             if queue_owned:
@@ -653,7 +685,7 @@ class UIBatchWorkerMixin:
             except Exception:
                 pass
             if queue_owned and hasattr(self, "_set_progress_for_task"):
-                self._safe_after(0, self._set_progress_for_task, task_id, 0, "Ошибка")
+                self._safe_after(0, self._set_progress_for_task, task_id, 0, "Ошибка", *progress_scope)
             else:
                 self._safe_after(0, self._set_progress, 0, "Ошибка")
             if queue_owned and hasattr(self, "_on_task_worker_crashed"):

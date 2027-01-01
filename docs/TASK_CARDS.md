@@ -33,8 +33,8 @@ This is a human fallback. The tools consume the same cards directly from `tools/
 | `language_voice_catalog` | Language / voice catalog | `videotranslator/config_languages.py` | `videotranslator/config.py`, `videotranslator/ui/settings.py` | 0 |
 | `runtime_config` | Runtime limits / timeouts / audio defaults | `videotranslator/config.py` | `videotranslator/config_languages.py` | 1 |
 | `output_reports` | Translated text / translation report output | `videotranslator/reports/output.py` | `videotranslator/pipeline/process.py` | 0 |
-| `runtime_paths` | Program directory / logs / runtime paths | `videotranslator/core/paths.py` | `videotranslator/bootstrap.py` | 0 |
-| `compatibility_api` | Legacy video_translator API / monkeypatch bridge | `videotranslator/public_api.py` | `videotranslator/core/compat_bridge.py`, `video_translator.py` | 0 |
+| `runtime_paths` | Program directory / logs / runtime paths | `videotranslator/core/paths.py` | `videotranslator/bootstrap.py` | 4 |
+| `compatibility_api` | Legacy video_translator API / monkeypatch bridge | `videotranslator/public_api.py` | `videotranslator/core/compat_bridge.py`, `video_translator.py` | 4 |
 | `gui_layout` | Tkinter layout / controls / settings | `videotranslator/ui/layout.py` | `videotranslator/ui/controls.py`, `videotranslator/ui/settings.py` | 0 |
 
 Each card also defines aliases, `DO NOT READ YET`, preferred symbols/phases, exact test selectors and a source-line budget.

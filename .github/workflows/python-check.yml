@@ -52,6 +52,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install -r requirements.txt -r requirements-optional-ai.txt "coverage==7.13.4"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip check
 
       - name: Compile application, package, tests and tools
@@ -61,12 +62,11 @@ jobs:
       - name: Run offline regression tests with coverage
         shell: pwsh
         run: |
-          $env:TEMP = $env:RUNNER_TEMP
-          $env:TMP = $env:RUNNER_TEMP
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           python tools/run_regression.py --coverage
 
-      - name: Install FFmpeg for mixer PR
-        if: success() && ((github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]')))))
+      - name: Install FFmpeg for media acceptance
+        if: success() && ((github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability' || github.head_ref == 'feature/portable-storage') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]')))))
         shell: pwsh
         run: |
           if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or -not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
@@ -81,36 +81,44 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run complete regression with real mixer media tests
-        if: success() && ((github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]')))))
+        if: success() && ((github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability' || github.head_ref == 'feature/portable-storage') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]')))))
         shell: pwsh
         env:
           VT_RUN_MEDIA_TESTS: "1"
         run: |
-          $env:TEMP = $env:RUNNER_TEMP
-          $env:TMP = $env:RUNNER_TEMP
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           python tools/run_regression.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:CP76_GUI = "1"
+          foreach ($case in 'test_external_ai_ui.py','test_chatgpt_zip_exchange.py','test_exchange_visibility.py') {
+            python -m unittest discover -s tests -p $case
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
-      - name: Mixer project and navigation gates
-        if: (github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))))
+      - name: Project, storage and navigation gates
+        if: (github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability' || github.head_ref == 'feature/portable-storage') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))))
         shell: pwsh
         env:
           PYTHONUTF8: "1"
         run: |
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           python tools/find_owner.py "final mp4 nvenc timeout"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/codex_context.py "final mp4 nvenc timeout" --code
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/verify_task.py "final mp4 nvenc timeout"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/verify_task.py "runtime storage paths settings fallback checkpoint"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/verify_project.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($file in @('home.js','main.js','events.js')) {
+          foreach ($file in @('home.js','main.js','events.js','editor.js','ui.js','more.js')) {
             node --check "videotranslator/ui/desktop/assets/$file"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
       - name: Preserve regenerated navigation evidence
-        if: (github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))))
+        if: (github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability' || github.head_ref == 'feature/portable-storage') && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))))
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: mixer-navigation-evidence
@@ -135,8 +143,10 @@ jobs:
 
   package-windows:
     needs: verify
-    # Mixer PR builds an artifact only; no release write permission.
-    if: (github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability') && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))
+    outputs:
+      binary_sha256: ${{ steps.seal.outputs.sha256 }}
+    # Trusted same-repository candidates can build, never publish.
+    if: (github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability' || github.head_ref == 'feature/portable-storage') && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package]'))
     runs-on: windows-latest
     timeout-minutes: 120
     env:
@@ -160,12 +170,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt -r requirements-optional-ai.txt "pyinstaller==6.22.3"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip check
 
       - name: Install and locate FFmpeg
         shell: pwsh
         run: |
           choco install ffmpeg -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $chocoRoot = if ($env:ChocolateyInstall) { $env:ChocolateyInstall } else { 'C:\ProgramData\chocolatey' }
           $ffmpeg = (Get-ChildItem "$chocoRoot\lib" -Filter ffmpeg.exe -Recurse -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match '\\bin\\ffmpeg\.exe$' } | Select-Object -First 1).FullName
@@ -173,19 +185,24 @@ jobs:
             Where-Object { $_.FullName -match '\\bin\\ffprobe\.exe$' } | Select-Object -First 1).FullName
           if (-not $ffmpeg -or -not $ffprobe) { throw 'Real ffmpeg/ffprobe binaries were not found in the Chocolatey package' }
           & $ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $ffprobe -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "FFMPEG_BINARY=$ffmpeg" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "FFPROBE_BINARY=$ffprobe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Verify source with installed runtime dependencies
         shell: pwsh
         run: |
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           python -m compileall -q video_translator.py videotranslator tests tools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/run_regression.py
 
       - name: Build self-contained Windows EXE
         shell: pwsh
         run: |
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           python tools/build_exe.py --onefile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -193,10 +210,11 @@ jobs:
         shell: pwsh
         timeout-minutes: 10
         run: |
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           $exe = 'dist\ZeTer-Video-Translator.exe'
           if (-not (Test-Path $exe)) { throw 'ZeTer-Video-Translator.exe was not created' }
           $env:ZETER_SELF_TEST_REPORT = Join-Path $env:RUNNER_TEMP 'zeter-packaged-self-test.json'
-          $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -PassThru -Wait
+          $process = Start-Process -FilePath $exe -ArgumentList '--self-test' -PassThru -Wait -WindowStyle Hidden
           if (Test-Path $env:ZETER_SELF_TEST_REPORT) { Get-Content $env:ZETER_SELF_TEST_REPORT -Encoding UTF8 }
           if ($process.ExitCode -ne 0) { throw "Packaged self-test failed with exit code $($process.ExitCode)" }
           $report = Get-Content $env:ZETER_SELF_TEST_REPORT -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -215,7 +233,11 @@ jobs:
           $exe = 'dist\ZeTer-Video-Translator.exe'
           $env:ZETER_MODEL_SELF_TEST_ROOT = Join-Path $env:RUNNER_TEMP 'zeter-model-probe'
           if (Test-Path $env:ZETER_MODEL_SELF_TEST_ROOT) { throw 'Model test profile must not already exist' }
-          $process = Start-Process -FilePath $exe -ArgumentList '--model-self-test' -PassThru -Wait
+          # Exercise Piper's native phonemizer under a non-ASCII extraction path.
+          $temp = Join-Path $env:RUNNER_TEMP 'Распаковка голосов'
+          $null = New-Item -ItemType Directory -Path $temp
+          $env:TEMP = $env:TMP = $env:TMPDIR = $temp
+          $process = Start-Process -FilePath $exe -ArgumentList '--model-self-test' -PassThru -Wait -WindowStyle Hidden
           $reportPath = Join-Path $env:ZETER_MODEL_SELF_TEST_ROOT 'model-self-test.json'
           if (Test-Path $reportPath) { Get-Content $reportPath -Encoding UTF8 }
           if ($process.ExitCode -ne 0) { throw "Packaged model installation/inference failed with exit code $($process.ExitCode)" }
@@ -224,6 +246,21 @@ jobs:
           foreach ($name in @('piper-dmitri-ru','piper-denis-ru','piper-irina-ru','piper-ruslan-ru','piper-natasha-ru','piper-valya-ru','piper-berkut-ru','silero-v5-6-ru')) {
             if ($report.checks.$name.status -ne 'PASS') { throw "Missing or failed model check: $name" }
           }
+
+      - name: Verify the packaged Windows GUI, recovery and restart
+        id: seal
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
+          $exe = 'dist\ZeTer-Video-Translator.exe'
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content -Raw 'dist\ZeTer-Video-Translator.sha256.txt').Trim() -cne "$hash  ZeTer-Video-Translator.exe") { throw 'Checksum mismatch after model tests' }
+          $version = python -c "from videotranslator.config import APP_DIAGNOSTIC_VERSION; print(APP_DIAGNOSTIC_VERSION)"
+          if ($LASTEXITCODE -ne 0 -or !$version) { throw 'Version unavailable' }
+          ./tools/verify_packaged_storage.ps1 -Binary $exe -Scratch $env:RUNNER_TEMP -ExpectedVersion $version -ExpectedSha256 $hash
+          if ((Get-FileHash -LiteralPath $exe).Hash -ne $hash) { throw 'Binary changed' }
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Preserve packaged self-test evidence even on failure
         if: always()
@@ -236,8 +273,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Record exact mixer candidate provenance
-        if: (github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability') && github.event.pull_request.head.repo.full_name == github.repository)
+      - name: Record exact candidate provenance
+        if: (github.event_name == 'pull_request' && (github.head_ref == 'feature/audio-mixer-preview' || github.head_ref == 'fix/2027-01-01-import-and-reliability' || github.head_ref == 'feature/portable-storage') && github.event.pull_request.head.repo.full_name == github.repository)
         shell: pwsh
         run: |
           $actual = (git rev-parse HEAD).Trim()
@@ -283,7 +320,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git diff-tree --no-commit-id --name-only -r "$GITHUB_SHA" | grep -Fxq RELEASE_NOTES_RU.md || {
+          git diff --name-only "$GITHUB_SHA^1" "$GITHUB_SHA" -- RELEASE_NOTES_RU.md | grep -Fxq RELEASE_NOTES_RU.md || {
             echo "RELEASE_NOTES_RU.md must be updated in the same [package] commit."
             exit 1
           }
@@ -293,6 +330,17 @@ jobs:
         with:
           name: ZeTer-Video-Translator-Windows-x64
           path: release
+
+      - name: Verify transferred artifact against Windows job output
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.package-windows.outputs.binary_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          cd release
+          [[ "$(tr -d '\r' < ZeTer-Video-Translator.sha256.txt)" == "$EXPECTED  ZeTer-Video-Translator.exe" ]]
+          printf '%s  ZeTer-Video-Translator.exe\n' "$EXPECTED" | sha256sum --check --strict -
 
       - name: Publish GitHub Release with Russian notes
         env:
@@ -305,10 +353,37 @@ jobs:
           version=$(sed -nE 's/^APP_DIAGNOSTIC_VERSION = "([0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+)"[[:space:]]*$/\1/p' videotranslator/config.py)
           [[ -n "$version" && "$version" != *$'\n'* ]] || { echo "Invalid APP_DIAGNOSTIC_VERSION"; exit 1; }
           title="ZeTer Video Translator $version — Windows-сборка $short_sha"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$title" --notes-file RELEASE_NOTES_RU.md
-            gh release upload "$tag" release/ZeTer-Video-Translator.exe release/ZeTer-Video-Translator.sha256.txt --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+          # Only the tested bytes for the current main tip may be published.
+          check_main() {
+            local tip
+            tip=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)
+            [[ "$tip" == "$GITHUB_SHA" ]] || { echo "main advanced, stopping"; exit 1; }
+          }
+          check_main
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          grep -Fq "$version" RELEASE_NOTES_RU.md
+          if git ls-remote --exit-code origin "refs/tags/$tag"; then
+            echo "Tag already exists. Refusing to replace release assets."
+            exit 1
           else
-            gh release create "$tag" release/ZeTer-Video-Translator.exe release/ZeTer-Video-Translator.sha256.txt               --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$title"               --notes-file RELEASE_NOTES_RU.md --latest
+            [[ $? == 2 ]] || exit 1
           fi
+          binary=ZeTer-Video-Translator.exe
+          checksum=ZeTer-Video-Translator.sha256.txt
+          gh release create "$tag" "release/$binary" "release/$checksum" --draft \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$title" --notes-file RELEASE_NOTES_RU.md
+          release_id=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id")
+          jq -e --arg sha "$GITHUB_SHA" --arg tag "$tag" '.draft and .tag_name == $tag and .target_commitish == $sha and (.assets | length == 2)' <<< "$draft"
+          mkdir verified
+          for name in "$binary" "$checksum"; do
+            asset_id=$(jq -er --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded") | .id' <<< "$draft")
+            [[ "$asset_id" =~ ^[0-9]+$ ]]
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > "verified/$name"
+            cmp "release/$name" "verified/$name"
+          done
+          check_main
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false -F prerelease=false -f make_latest=true --silent
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" == "$tag" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]

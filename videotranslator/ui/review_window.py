@@ -7,7 +7,7 @@ from tkinter import filedialog
 from tkinter import messagebox
 import os
 import re
-from tkinter import scrolledtext
+from .surfaces import style_monitor
 import threading
 import tkinter as tk
 from tkinter import ttk
@@ -18,6 +18,17 @@ from videotranslator.core.io import atomic_write_text
 from videotranslator.core.timefmt import fmt_time
 from videotranslator.translation.quality_checker import review_flags
 from videotranslator.ui.voice_preview import preview_bar
+
+def _editor_field(parent, row):
+    field = ttk.Frame(parent)
+    field.grid(row=row, column=0, sticky="nsew", pady=(4, 6))
+    scroll = ttk.Scrollbar(field)
+    scroll.pack(side="right", fill="y")
+    box = tk.Text(field, height=2, width=1, wrap="word", yscrollcommand=scroll.set)
+    box.pack(fill="both", expand=True)
+    scroll.configure(command=box.yview)
+    return box
+
 
 class UIReviewWindowMixin:
     """Focused behavior-preserving mixin extracted for AI-local navigation."""
@@ -43,8 +54,8 @@ class UIReviewWindowMixin:
             return
         window = tk.Toplevel(self.root)
         window.title("Проверка перевода перед озвучкой")
-        window.geometry("930x680")
-        window.minsize(760, 560)
+        window.geometry(f"{min(980, window.winfo_screenwidth()-40)}x{min(680, window.winfo_screenheight()-90)}")
+        window.minsize(700, 500)
         window.transient(self.root)
         window.grab_set()
         window.columnconfigure(1, weight=1)
@@ -73,11 +84,11 @@ class UIReviewWindowMixin:
 
         ttk.Label(
             window,
-            text=f"{os.path.basename(input_path)}   |   {source_label} → {target_name}",
-            font=("Arial", 10, "bold"),
+            text=f"{os.path.basename(input_path)}   ·   {source_label} → {target_name}",
+            style="ZHeading.TLabel",
         ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 6))
 
-        left_frame = ttk.Frame(window)
+        left_frame = ttk.Frame(window, style="ZCard.TFrame", padding=10)
         left_frame.grid(row=1, column=0, sticky="ns", padx=(10, 6), pady=6)
         ttk.Label(left_frame, text=f"Сегменты · замечаний {len(issues)}").pack(anchor="w")
         ttk.Button(left_frame, text="К замечанию →", command=lambda: next_issue(),
@@ -86,7 +97,7 @@ class UIReviewWindowMixin:
         segment_scroll.pack(side="right", fill="y")
         segment_list = tk.Listbox(
             left_frame,
-            width=26,
+            width=22,
             height=24,
             yscrollcommand=segment_scroll.set,
             exportselection=False,
@@ -102,7 +113,7 @@ class UIReviewWindowMixin:
                 f"{idx:03d}  {fmt_time(seg.get('start', 0.0))} → {fmt_time(seg.get('end', 0.0))}",
             )
 
-        edit_frame = ttk.Frame(window)
+        edit_frame = ttk.Frame(window, style="ZCard.TFrame", padding=12)
         edit_frame.grid(row=1, column=1, sticky="nsew", padx=(6, 10), pady=6)
         edit_frame.columnconfigure(0, weight=1)
         edit_frame.rowconfigure(2, weight=1)
@@ -111,14 +122,12 @@ class UIReviewWindowMixin:
         lbl_segment = ttk.Label(edit_frame, text="", wraplength=510)
         lbl_segment.grid(row=0, column=0, sticky="w", pady=(0, 4))
 
-        ttk.Label(edit_frame, text="Исходный текст").grid(row=1, column=0, sticky="w")
-        source_text = scrolledtext.ScrolledText(edit_frame, height=7, wrap="word", font=("Arial", 10))
-        source_text.grid(row=2, column=0, sticky="nsew", pady=(2, 8))
+        ttk.Label(edit_frame, text="Исходный текст", style="ZSection.TLabel").grid(row=1, column=0, sticky="w")
+        source_text = _editor_field(edit_frame, 2)
         source_text.config(state="disabled")
 
-        ttk.Label(edit_frame, text=f"Перевод ({target_name})").grid(row=3, column=0, sticky="w")
-        translated_text = scrolledtext.ScrolledText(edit_frame, height=10, wrap="word", font=("Arial", 10))
-        translated_text.grid(row=4, column=0, sticky="nsew", pady=(2, 0))
+        ttk.Label(edit_frame, text=f"Перевод ({target_name})", style="ZSection.TLabel").grid(row=3, column=0, sticky="w")
+        translated_text = _editor_field(edit_frame, 4)
 
         skip = tk.BooleanVar(window)
         ttk.Checkbutton(edit_frame, text="Оставить в субтитрах без озвучки", variable=skip).grid(
@@ -129,9 +138,13 @@ class UIReviewWindowMixin:
             preview_bar(edit_frame, lambda: translated_text.get("1.0", "end-1c"),
                         translator.selected_voice, lambda: settings).grid(row=6, column=0, sticky="w")
 
-        buttons = ttk.Frame(window)
+        buttons = ttk.Frame(window, style="ZCard.TFrame", padding=9)
         buttons.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
-        buttons.columnconfigure(5, weight=1)
+        files = ttk.Frame(buttons)
+        files.pack(fill="x", pady=(0, 7))
+        navigation = ttk.Frame(buttons)
+        navigation.pack(fill="x")
+        navigation.columnconfigure(5, weight=1)
 
         def set_text(widget, text: str, readonly: bool = False):
             widget.config(state="normal")
@@ -218,8 +231,8 @@ class UIReviewWindowMixin:
 
             bulk = tk.Toplevel(window)
             bulk.title("Весь текст перевода")
-            bulk.geometry("1100x720")
-            bulk.minsize(900, 600)
+            bulk.geometry(f"{min(1100, bulk.winfo_screenwidth()-40)}x{min(720, bulk.winfo_screenheight()-90)}")
+            bulk.minsize(700, 450)
             bulk.transient(window)
             bulk.columnconfigure(0, weight=1)
             bulk.columnconfigure(1, weight=1)
@@ -227,34 +240,34 @@ class UIReviewWindowMixin:
 
             ttk.Label(
                 bulk,
-                text=f"{os.path.basename(input_path)}   |   {source_label} -> {target_name}",
-                font=("Arial", 10, "bold"),
+                text=f"{os.path.basename(input_path)}   ·   {source_label} → {target_name}",
+                style="ZHeading.TLabel",
             ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 6))
 
-            source_frame = ttk.LabelFrame(bulk, text="Весь исходный текст", padding=6)
+            source_frame = ttk.Frame(bulk, style="ZCard.TFrame", padding=12)
+            ttk.Label(source_frame, text="Исходный текст", style="ZSection.TLabel").grid(row=0, sticky="w")
             source_frame.grid(row=1, column=0, sticky="nsew", padx=(10, 5), pady=6)
-            source_frame.rowconfigure(0, weight=1)
+            source_frame.rowconfigure(1, weight=1)
             source_frame.columnconfigure(0, weight=1)
-            source_all = scrolledtext.ScrolledText(source_frame, wrap="word", font=("Arial", 10))
-            source_all.grid(row=0, column=0, sticky="nsew")
+            source_all = _editor_field(source_frame, 1)
             set_text(source_all, make_source_review_text(), readonly=True)
 
-            translation_frame = ttk.LabelFrame(bulk, text=f"Весь перевод ({target_name})", padding=6)
+            translation_frame = ttk.Frame(bulk, style="ZCard.TFrame", padding=12)
+            ttk.Label(translation_frame, text=f"Перевод ({target_name})", style="ZSection.TLabel").grid(row=0, sticky="w")
             translation_frame.grid(row=1, column=1, sticky="nsew", padx=(5, 10), pady=6)
-            translation_frame.rowconfigure(0, weight=1)
+            translation_frame.rowconfigure(1, weight=1)
             translation_frame.columnconfigure(0, weight=1)
-            translation_all = scrolledtext.ScrolledText(translation_frame, wrap="word", font=("Arial", 10))
-            translation_all.grid(row=0, column=0, sticky="nsew")
+            translation_all = _editor_field(translation_frame, 1)
             set_text(translation_all, make_translation_review_text(), readonly=False)
 
-            bulk_buttons = ttk.Frame(bulk)
+            bulk_buttons = ttk.Frame(bulk, style="ZCard.TFrame", padding=9)
             bulk_buttons.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
             bulk_buttons.columnconfigure(3, weight=1)
 
             def apply_bulk_text():
                 return apply_translation_review_text(translation_all.get("1.0", tk.END), bulk)
 
-            ttk.Button(bulk_buttons, text="Применить в сегменты", command=apply_bulk_text).grid(row=0, column=0, sticky="w", padx=(0, 6))
+            ttk.Button(bulk_buttons, text="Применить в сегменты", style="ZMain.TButton", command=apply_bulk_text).grid(row=0, column=0, sticky="w", padx=(0, 6))
             ttk.Button(
                 bulk_buttons,
                 text="Сохранить TXT",
@@ -266,6 +279,8 @@ class UIReviewWindowMixin:
                 command=lambda: import_translation_txt(bulk, translation_all),
             ).grid(row=0, column=2, sticky="w")
             ttk.Button(bulk_buttons, text="Закрыть", command=bulk.destroy).grid(row=0, column=4, sticky="e")
+
+            style_monitor(bulk, self.root)
 
         def load_segment(idx: int):
             idx = max(0, min(len(segments_copy) - 1, int(idx)))
@@ -363,15 +378,16 @@ class UIReviewWindowMixin:
                 return
             timers["cancel"] = window.after(300, poll_cancel)
 
-        ttk.Button(buttons, text="← Назад", command=lambda: move(-1)).grid(row=0, column=0, sticky="w", padx=(0, 6))
-        ttk.Button(buttons, text="Дальше →", command=lambda: move(1)).grid(row=0, column=1, sticky="w", padx=(0, 6))
-        ttk.Button(buttons, text="Весь текст", command=open_full_text_editor).grid(row=0, column=2, sticky="w", padx=(0, 6))
-        ttk.Button(buttons, text="Сохранить TXT", command=export_translation_txt).grid(row=0, column=3, sticky="w", padx=(0, 6))
-        ttk.Button(buttons, text="Загрузить TXT", command=import_translation_txt).grid(row=0, column=4, sticky="w")
-        ttk.Button(buttons, text="Применить и продолжить", command=finish).grid(row=0, column=6, sticky="e", padx=(6, 6))
-        ttk.Button(buttons, text="Отмена", command=cancel_editor).grid(row=0, column=7, sticky="e")
+        ttk.Button(navigation, text="← Назад", command=lambda: move(-1)).grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Button(navigation, text="Дальше →", command=lambda: move(1)).grid(row=0, column=1, sticky="w", padx=(0, 6))
+        ttk.Button(files, text="Весь текст", command=open_full_text_editor).grid(row=0, column=2, sticky="w", padx=(0, 6))
+        ttk.Button(files, text="Сохранить TXT", command=export_translation_txt).grid(row=0, column=3, sticky="w", padx=(0, 6))
+        ttk.Button(files, text="Загрузить TXT", command=import_translation_txt).grid(row=0, column=4, sticky="w")
+        ttk.Button(navigation, text="Применить и продолжить", style="ZMain.TButton", command=finish).grid(row=0, column=6, sticky="e", padx=(6, 6))
+        ttk.Button(navigation, text="Отмена", command=cancel_editor).grid(row=0, column=7, sticky="e")
 
         segment_list.bind("<<ListboxSelect>>", on_select)
         window.protocol("WM_DELETE_WINDOW", cancel_editor)
         load_segment(issues[0] if issues else 0)
+        style_monitor(window, self.root)
         poll_cancel()

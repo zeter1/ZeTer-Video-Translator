@@ -8,6 +8,7 @@ import unittest
 
 from videotranslator.recovery.completion import checkpoint_cleanup_hook, register_checkpoint_cleanup
 from videotranslator.recovery.fragments import FragmentStore
+from videotranslator.recovery.stages import StageRecovery
 
 
 @unittest.skipUnless(os.name == "nt", "Windows junction")
@@ -68,3 +69,54 @@ class RecoveryJunctionTests(unittest.TestCase):
             self.assertEqual((base / "original" / "asr.json").read_bytes(), b"owned")
         finally:
             checkpoint_cleanup_hook.reset(token)
+
+
+    def test_stage_recovery_rejects_junction_without_touching_foreign_checkpoints(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name).resolve()
+        source = base / "source.mp4"
+        source.write_bytes(b"source")
+        foreign = base / "foreign"
+        store = StageRecovery(foreign, source, {})
+        result = {"text": "hello", "language": "en", "segments": [
+            {"start": 0.0, "end": 1.0, "text": "hello"}]}
+        store.save_asr(result, {})
+        manifest = store.root / "asr.json"
+        before = manifest.read_bytes()
+        alias = base / "alias"
+        self.junction(alias, foreign)
+        redirected = StageRecovery(alias, source, {})
+        self.assertIsNone(redirected.load_asr())
+        with self.assertRaises(OSError):
+            redirected.save_asr(result, {"different": True})
+        with self.assertRaises(OSError):
+            redirected.discard()
+        self.assertEqual(manifest.read_bytes(), before)
+        self.assertEqual(store.load_asr()[0], result)
+
+    def test_portable_storage_rejects_native_junction_roots(self):
+        from videotranslator.core.paths import select_runtime_storage
+        from videotranslator.core.storage_migration import discover_legacy_storage
+        from videotranslator.core.storage_startup import find_startup_transaction_blockers
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name).resolve()
+        foreign = base / "foreign"
+        foreign.mkdir()
+        sentinel = foreign / "sentinel.txt"
+        sentinel.write_bytes(b"untouched")
+        alias = base / "alias"
+        self.junction(alias, foreign)
+        fallback = base / "fallback"
+        selected = select_runtime_storage(alias, fallback)
+        self.assertEqual(selected.root, fallback)
+        self.assertEqual(selected.mode, "fallback")
+        with self.assertRaises(OSError):
+            select_runtime_storage(base / "app", fallback, alias)
+        with self.assertRaises(OSError):
+            discover_legacy_storage(destination=fallback, program_dir=alias,
+                                    fallback_dir=fallback, home_dir=base)
+        self.assertTrue(find_startup_transaction_blockers([alias]))
+        self.assertEqual(list(foreign.iterdir()), [sentinel])
+        self.assertEqual(sentinel.read_bytes(), b"untouched")

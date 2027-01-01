@@ -288,6 +288,8 @@ def show(app, selected=None):
     progress.pack(fill="x", pady=10)
     status.pack(anchor="w")
     ttk.Button(body, text="Закрыть", command=close).pack(anchor="e", pady=(8,0))
+    from .surfaces import style_monitor
+    style_monitor(win, app.root)
     win.lift()
     if selected in buttons:
         start(selected)

@@ -99,3 +99,15 @@ Follow [the version procedure](docs/ARCHITECTURE.md#application-version) once pe
 `verify_project.py` checks compile, legacy API/program-dir, CODE_MAP v3 canonical ownership, deterministic routing/budgets, targeted verification, context benchmark and the complete regression suite. Opt-in synthetic media checks are described in `docs/VERIFICATION.md`.
 
 Live Whisper/GPU, Edge/gTTS/VPN, NVENC and long FFmpeg require real Windows runtime evidence.
+
+## Сборка и тестирование Windows EXE при разработке
+
+При изменениях программы проверяй и исходники, и свежую сборку из этих же файлов. Используй отдельную тестовую копию, чистый профиль и синтетические данные. Не используй рабочую очередь, профили пользователя и ранее собранный EXE. Не копируй бинарник в рабочую папку без отдельного поручения.
+
+1. Следуй [порядку изоляции и тестов](docs/VERIFICATION.md) и текущему заданию `package-windows` в [.github/workflows/python-check.yml](.github/workflows/python-check.yml). Запускай команды из корня тестовой копии в отдельной среде Python x64 версии из workflow. Создай пустые папки профиля и временных файлов, в том числе с кириллицей. Меняй переменные только для дочерних процессов.
+2. Установи обе группы зависимостей и закреплённый в workflow PyInstaller. Проверь `python -m pip check`. Укажи пути к настоящим ffmpeg.exe и ffprobe.exe через FFMPEG_BINARY и FFPROBE_BINARY. Выполни `python tools/verify_project.py` с VT_RUN_MEDIA_TESTS=1 и профильные тесты интерфейса.
+3. Собирай командой `python tools/build_exe.py --onefile`. Убедись, что проверка DLL прошла. Запиши SHA-256 файла `dist/ZeTer-Video-Translator.exe` и версию из videotranslator/config.py. При сборке из Git сохрани SHA коммита. Если папка без Git, привяжи результат к контрольным суммам исходников.
+4. На том же EXE выполни в отдельных профилях `--self-test` с ZETER_SELF_TEST_REPORT и `--model-self-test` с новым ZETER_MODEL_SELF_TEST_ROOT. Скопируй настройки из шагов workflow, исключи системный FFmpeg из поиска, задай TEMP, TMP и TMPDIR с кириллицей. Дождись завершения процессов, проверь коды возврата, отчёты, 7 голосов Piper и 5 Silero.
+5. В PowerShell 7 выполни `./tools/verify_packaged_storage.ps1 -Binary $exe -Scratch $scratch -ExpectedVersion $version -ExpectedSha256 $hash`, где $exe — полный путь к собранному файлу, $scratch — отдельная пустая папка, $version и $hash — проверенные значения из шага 3. Проверь оба интерфейса, повторный запуск и изменённый сценарий в EXE. Укажи PASS, FAIL и NOT_VERIFIED отдельно для сборки и запуска. Если проверка не выполнена или упала, не выдавай EXE за стабильный.
+
+Публикация на GitHub требует поручения владельца. Стабильный выпуск собирается штатным workflow из main после проверок.

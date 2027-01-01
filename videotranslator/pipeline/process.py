@@ -21,7 +21,7 @@ from videotranslator.diagnostics.quality import translation_flags
 from videotranslator.translation.workflow import Job, WAITING, Outcome
 from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain, redact_diagnostic_text
 from videotranslator.core.timefmt import fmt_time
-from videotranslator.core.paths import get_translation_glossary_path, get_translation_checkpoints_dir
+from videotranslator.core.paths import get_translation_glossary_path, get_translation_checkpoints_dir, work_directory
 from videotranslator.config import voice_artifact_version
 from videotranslator.recovery.stages import StageRecovery, build_audio_recovery_settings
 from videotranslator.recovery.completion import prepare_publication, register_checkpoint_cleanup
@@ -391,9 +391,9 @@ class ProcessMixin:
             if model_size == "medium" and not is_cuda_available():
                 self.log("   ⚠️ Модель medium на CPU может работать очень медленно.")
 
-            # Временные файлы держим в системной TEMP-папке, а не рядом с программой и не в папке результата.
+            # Активное приложение хранит рабочий каталог вместе с очередью.
             # Итоговый MP4 появится в выбранной пользователем папке только после успешной проверки video+audio.
-            self.temp_dir = tempfile.mkdtemp(prefix="video_translator_")
+            self.temp_dir = tempfile.mkdtemp(prefix="video_translator_", dir=work_directory())
             tmp_wav = os.path.join(self.temp_dir, "original_audio.wav")
 
 # CODEX-PHASE VT1 AUDIO_EXTRACT — duration probe + ffmpeg extraction for Whisper

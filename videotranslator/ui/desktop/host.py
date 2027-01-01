@@ -209,6 +209,7 @@ class Window:
             self.splash.pack_forget()
             self.controller.IsVisible = True
             self.app.notebook.pack_forget()
+            self.app._problem("desktop_painted", interface="webview2")
         elif command == "uiError":
             self.failure = "Interface script"
         elif self.active:

@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import shutil
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import threading
@@ -10,6 +12,8 @@ from unittest.mock import patch
 
 from videotranslator.core.cancel import CancelledError
 from videotranslator.recovery.fragments import FragmentStore
+from videotranslator.recovery.stages import _identity
+from videotranslator.media.mix_plan import NeutralMixPlan
 
 class FragmentStoreTests(unittest.TestCase):
     def setUp(self):
@@ -147,6 +151,82 @@ class FragmentStoreTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     self.store.commit(0, path, self.validate)
         self.assertIsNone(self.store.load(0))
+    def neutral_plan(self):
+        # Synthetic bytes: actual WAV/MP4 validity remains the native media gate.
+        return NeutralMixPlan(
+            source_identity=tuple(_identity(self.source)),
+            voice_identity=tuple(_identity(self.master)),
+            audio_stream_index=None, audio_start=None, audio_offset=None,
+            video_duration=2.0, final_duration=2.0, pauses=(), fps=25.0,
+            pause_frames=(), keep_original=False, original_volume_pct=20,
+            voice_volume_pct=100, requested_ducking=None, effective_ducking=False)
+
+    def neutral_store(self, plan, *, root=None, master=None, source=None):
+        return FragmentStore(root or self.root, source or self.source,
+                             master or self.master,
+                             dict(self.contract, neutral_mix_plan=plan.fragment_contract()),
+                             self.intervals, self.cancel,
+                             legacy_contract=dict(self.contract, neutral_mix_plan=plan.contract()))
+
+    def test_neutral_fragment_reuses_after_runtime_and_master_relocation(self):
+        plan = self.neutral_plan()
+        self.store = self.neutral_store(plan)
+        first = self.save()
+        old_receipt = first.with_suffix(".json").read_bytes()
+        new_root = self.base / "Перенос хранилища"
+        shutil.copytree(self.root, new_root)
+        new_master = self.base / "Перенос озвучки.wav"
+        shutil.copy2(self.master, new_master)
+        new_plan = replace(plan, voice_identity=tuple(_identity(new_master)))
+        with self.assertRaises(ValueError):
+            plan.assert_current(self.source, new_master)
+        new_plan.assert_current(self.source, new_master)
+        moved = self.neutral_store(new_plan, root=new_root, master=new_master)
+        self.assertEqual(moved.contract_hash, self.store.contract_hash)
+        self.assertEqual(moved.load(0), new_root / first.relative_to(self.root))
+        self.assertEqual(moved.load(0).with_suffix(".json").read_bytes(), old_receipt)
+        self.assertEqual(first.with_suffix(".json").read_bytes(), old_receipt)
+        self.assertIsNone(moved.load(1))
+        # Same-size different content must not reuse a receipt.
+        new_master.write_bytes(b"MASTER")
+        changed = replace(new_plan, voice_identity=tuple(_identity(new_master)))
+        self.assertIsNone(self.neutral_store(changed, root=new_root, master=new_master).load(0))
+        self.assertEqual(first.read_bytes(), b"valid-fragment")
+
+    def test_neutral_legacy_checkpoint_kept_at_original_identity(self):
+        plan = self.neutral_plan()
+        self.store = FragmentStore(self.root, self.source, self.master,
+                                   dict(self.contract, neutral_mix_plan=plan.contract()),
+                                   self.intervals, self.cancel)
+        first = self.save()
+        original = first.with_suffix(".json").read_bytes()
+        resumed = self.neutral_store(plan)
+        self.assertEqual(resumed.load(0), first)
+        self.assertEqual(resumed.contract_hash, self.store.contract_hash)
+        self.assertEqual(first.with_suffix(".json").read_bytes(), original)
+        # A portable checkpoint always wins when both keys exist.
+        portable = FragmentStore(self.root, self.source, self.master,
+                                 dict(self.contract, neutral_mix_plan=plan.fragment_contract()),
+                                 self.intervals, self.cancel)
+        self.store = portable
+        new_first = self.save()
+        self.assertNotEqual(first, new_first)
+        self.assertEqual(self.neutral_store(plan).load(0), new_first)
+        self.assertEqual(first.with_suffix(".json").read_bytes(), original)
+
+    def test_neutral_relocation_does_not_relink_external_source(self):
+        plan = self.neutral_plan()
+        self.store = self.neutral_store(plan)
+        first = self.save()
+        other_source = self.base / "other.mp4"
+        shutil.copy2(self.source, other_source)
+        other_plan = replace(plan, source_identity=tuple(_identity(other_source)))
+        self.assertIsNone(self.neutral_store(other_plan, source=other_source).load(0))
+        self.source.unlink()
+        with self.assertRaises(OSError):
+            self.neutral_store(plan)
+        self.assertEqual(first.read_bytes(), b"valid-fragment")
+
     def test_existing_fragment_not_overwritten(self):
         first = self.save()
         before = first.stat().st_mtime_ns

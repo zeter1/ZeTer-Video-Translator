@@ -4,8 +4,8 @@ window.addEventListener('error',()=>send('uiError'))
 let state={},catalog={items:[]},review=null,voicePlaying='',notices=[],unread=false
 function nav(k){const [label,i]=navData[k],sel=k===view;return `<button ${act('go',k)} class="navitem ${sel?'active':''}" ${sel?'aria-current="page"':''} title="${label}">${ic(i,20)}<span>${label}</span></button>`}
 function shell(){
- $('#shell').innerHTML=`<aside><div class="brand" title="ZeTer Video Translator">${brand()}<div><span class="product">ZeTer</span><span class="subbrand">Video Translator</span></div></div><nav aria-label="Основные разделы"><div class="navgroup">${['home','queue','editor'].map(nav).join('')}</div><div class="navgroup">${['voices','models','logs'].map(nav).join('')}</div></nav><div class="navbottom stack"><div id="rail"></div><nav class="navgroup">${nav('settings')}${nav('about')}</nav></div></aside>
- <div class="workspace"><header class="topbar"><div class="flex">${ib('menu','Открыть меню','Menu','','mobile',23)}<div><span class="compact-brand">ZeTer Video Translator</span><h1 tabindex="-1">${navData[view][2]}</h1></div></div><div class="toptools">${ib('toggle',s.light?'Тёмная тема':'Светлая тема',s.light?'Moon':'Sun','light','theme',19)}${ib('bell','Уведомления','Bell')}</div></header>
+ $('#shell').innerHTML=`<aside><div class="brand" title="ZeTer Video Translator">${brand()}<div><span class="product">ZeTer</span><span class="subbrand">Video Translator</span></div></div><nav aria-label="Основные разделы"><div class="navgroup">${['home','queue'].map(nav).join('')}</div><div class="navgroup">${['voices','models','logs'].map(nav).join('')}</div></nav><div class="navbottom stack"><div id="rail"></div><nav class="navgroup">${nav('settings')}${nav('about')}</nav></div></aside>
+ <div class="workspace"><header class="topbar"><div class="flex">${ib('menu','Открыть меню','Menu','','mobile',23)}<div><span class="compact-brand">ZeTer Video Translator</span><h1 tabindex="-1">${view==='editor'?'Редактор перевода':navData[view][2]}</h1></div></div><div class="toptools">${ib('toggle',s.light?'Тёмная тема':'Светлая тема',s.light?'Moon':'Sun','light','theme',19)}${ib('bell','Уведомления','Bell')}</div></header>
  <main id="main"></main></div>`
 }
 
@@ -13,10 +13,9 @@ const job=id=>s.jobs.find(t=>t.id===id), active=()=>s.jobs.find(t=>['run','revie
 const opt=(k,v)=>send('option',[k,v])
 function updateNav(){
  const n=s.jobs.filter(t=>['run','review','wait','resume'].includes(t.state)).length
- for(const [k,count] of [['queue',n],['editor',review?1:0]]){
-   const b=$(`aside [data-v="${k}"]`);$('.badge',b)?.remove()
-   if(count)b.insertAdjacentHTML('beforeend',`<b class="badge">${count}</b>`)
- }
+ const queueButton=$('aside .navitem[data-v="queue"]')
+ $('.badge',queueButton)?.remove()
+ if(n)queueButton.insertAdjacentHTML('beforeend',`<b class="badge">${n}</b>`)
  const t=active()
  $('#rail').innerHTML=t&&view!=='queue'?railJob(t):''
  $('.toptools [data-a="bell"]').innerHTML=ic('Bell',19)+(unread?'<span class="unread"></span>':'')
@@ -47,7 +46,7 @@ function render(top=false){
  }
 }
 function go(k){
- if(!Object.hasOwn(navData,k))return
+ if(k==='editor' ? !review : !Object.hasOwn(navData,k))return
  closeBox(false)
  if(voicePlaying)send('stop')
  view=k;render(true)

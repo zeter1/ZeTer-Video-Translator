@@ -8,6 +8,10 @@ logs/
 Логи проблем/
 translated_texts/
 tts_cache/
+/settings/
+/models/
+/backups/
+/.vt-import-*/
 work/
 
 # Local environments / editor state

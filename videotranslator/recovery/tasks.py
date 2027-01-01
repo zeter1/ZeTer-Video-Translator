@@ -265,7 +265,8 @@ def recover_interrupted_tasks(state: dict) -> bool:
         status = str(task.get("status") or "queued")
         batch = task.get("batch_state") or {}
         if status == "running":
-            if str(batch.get("status") or "") == "cancellation_requested":
+            if (task.get("stop_intent") == "cancel" or
+                    str(batch.get("status") or "") == "cancellation_requested"):
                 # The old process (and therefore its FFmpeg/TTS children) no longer
                 # exists after restart. Preserve the user's explicit Cancel intent
                 # instead of silently turning it into an automatic resume.
@@ -302,7 +303,7 @@ def recover_interrupted_tasks(state: dict) -> bool:
             else:
                 runtime["status_text"] = "Прервано — будет продолжено"
             changed = True
-        if task.get("status") != "completed" and (status == "running" or str(batch.get("status") or "") in {
+        if task.get("status") not in {"completed", "cancelled"} and (status == "running" or str(batch.get("status") or "") in {
             "running",
             "cancellation_requested",
             "worker_failed",

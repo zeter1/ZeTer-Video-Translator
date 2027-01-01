@@ -93,6 +93,53 @@ class StageResumeTests(unittest.TestCase):
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.store.root.iterdir()})
         self.assertIsNotNone(self.store.load_audio(settings))
 
+    def test_relocated_runtime_preserves_asr_and_voice_for_unchanged_source(self):
+        import shutil
+        settings = {"voice": "one"}
+        self.store.save_asr(self.result, {})
+        self.store.save_audio(settings, self.wav, [], 1.0, {})
+        relocated = self.root / "новая папка"
+        shutil.copytree(self.store.root.parent, relocated)
+        fresh = StageRecovery(relocated, self.source, {"model": "small"})
+        self.assertEqual(self.store.root.name, fresh.root.name)
+        self.assertEqual(fresh.load_asr()[0], self.result)
+        audio = Path(fresh.load_audio(settings)[0])
+        self.assertEqual(audio.parent, fresh.root)
+        self.assertEqual(audio.read_bytes(), self.wav.read_bytes())
+        self.assertTrue((self.store.root / "asr.json").is_file())
+        # A different external source is not equivalent merely by name/size.
+        replacement = self.root / "other" / self.source.name
+        replacement.parent.mkdir()
+        shutil.copy2(self.source, replacement)
+        other = StageRecovery(relocated, replacement, {"model": "small"})
+        self.assertIsNone(other.load_asr())
+        self.assertIsNone(other.load_audio(settings))
+
+    def test_hardlinked_checkpoint_is_not_reused_written_or_discarded(self):
+        import os
+        settings = {"voice": "one"}
+        self.store.save_asr(self.result, {})
+        self.store.save_audio(settings, self.wav, [], 1.0, {})
+        audio, manifest = self.store._audio_paths(settings)
+        foreign = self.root / "foreign.wav"
+        audio.rename(foreign)
+        try:
+            os.link(foreign, audio)
+        except OSError as exc:
+            self.skipTest(f"hardlink unavailable: {exc}")
+        original = foreign.read_bytes()
+        asr = self.store.root / "asr.json"
+        before = asr.read_bytes()
+        self.assertIsNone(self.store.load_audio(settings))
+        with self.assertRaises(OSError):
+            self.store.save_audio(settings, self.wav, [], 1.0, {})
+        with self.assertRaises(OSError):
+            self.store.discard(settings)
+        self.assertEqual(foreign.read_bytes(), original)
+        self.assertEqual(audio.read_bytes(), original)
+        self.assertEqual(asr.read_bytes(), before)
+        self.assertTrue(manifest.is_file())
+
     def test_progress_complete_records_only(self):
         p = self.root / "progress.txt"
         p.write_text("frame=12\nout_time_us=2000000\ntotal_size=100\nspeed=1.5x\nprogress=continue\nframe=13\nout_time_us=3000000\n", encoding="ascii")

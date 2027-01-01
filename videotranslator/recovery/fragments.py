@@ -10,29 +10,16 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import stat
 import tempfile
 
-from videotranslator.recovery.stages import StageRecovery, _digest, _identity
+from videotranslator.recovery.stages import StageRecovery, _digest, _identity, _check_recovery_entry
 
 SCHEMA = 1
 
 
 def _safe_entry(path, directory=False):
-    """Reject reparse points, links, nonregular files and shared file inodes."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return
-    if (stat.S_ISLNK(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
-        raise OSError("Fragment recovery: unexpected link or reparse point")
-    if directory:
-        if not stat.S_ISDIR(info.st_mode):
-            raise OSError("Fragment recovery: expected directory")
-    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise OSError("Fragment recovery: expected exclusively owned regular file")
-
+    """Use the same ownership boundary as ASR and voice checkpoints."""
+    _check_recovery_entry(path, directory=directory)
 
 def atomic_write_json(path, data):
     # Exclusive random temp rather than a predictable manifest temporary name.
@@ -50,7 +37,8 @@ def atomic_write_json(path, data):
 
 
 class FragmentStore:
-    def __init__(self, root, source, master, contract, intervals, cancel_event=None):
+    def __init__(self, root, source, master, contract, intervals, cancel_event=None, *,
+                 legacy_contract=None):
         self.intervals = tuple(tuple(item) for item in intervals)
         previous = 0
         if not self.intervals:
@@ -73,6 +61,20 @@ class FragmentStore:
             raise OSError("Fragment recovery: master changed during hashing")
         self.contract_hash = _digest([SCHEMA, contract, self.intervals, master_sha])
         self.stage = StageRecovery(root, source, ["fragment-v1", self.contract_hash], cancel_event)
+        self.stage._check_root()
+        # Prefer an existing portable key. A legacy directory is considered
+        # only when that key is absent; never merge, rename or rewrite old
+        # receipts. Its exact old identity and master hash must still match.
+        if legacy_contract is not None and not self.stage.root.exists():
+            if not isinstance(legacy_contract, dict) or not legacy_contract:
+                raise ValueError("invalid legacy render contract")
+            old_hash = _digest([SCHEMA, legacy_contract, self.intervals, master_sha])
+            old_stage = StageRecovery(root, source, ["fragment-v1", old_hash], cancel_event)
+            old_stage._check_root()
+            if old_stage.identity != identity_stage.identity:
+                raise OSError("Fragment recovery: source changed during initialization")
+            if old_stage.root.exists():
+                self.stage, self.contract_hash = old_stage, old_hash
         if self.stage.identity != identity_stage.identity:
             raise OSError("Fragment recovery: source changed during initialization")
         self.root = self.stage.root

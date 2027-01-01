@@ -20,6 +20,7 @@ import errno
 from urllib.parse import urlsplit
 
 from videotranslator.core.cancel import CancelledError
+from videotranslator.core.paths import legacy_whisper_cache_dir
 
 from videotranslator.config import (
     WHISPER_HALLUCINATION_SILENCE_THRESHOLD_SEC,
@@ -41,7 +42,7 @@ def is_cuda_available() -> bool:
 
 def automatic_whisper_model(cuda: bool) -> str:
     """Prefer a cached multilingual model. Avoid downloading an optional larger model."""
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home()/".cache")/"whisper"
+    cache = legacy_whisper_cache_dir()
     sizes = {"medium": 1_500_000_000, "small": 480_000_000, "base": 140_000_000}
     candidates = ["base", "small"]
     if cuda:
@@ -201,7 +202,7 @@ def _load_model_worker(size, device, cancel, emit, deadline, *, local_only=False
     import whisper
     if size not in whisper._MODELS:
         raise WhisperModelError("whisper_model_unknown", f"Unsupported Whisper model: {size}")
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home()/".cache")/"whisper"
+    cache = legacy_whisper_cache_dir()
     checkpoint = _ensure_model_checkpoint(whisper._MODELS[size], cache, cancel, emit, deadline,
                                           **({"local_only": True} if local_only else {}))
     _check_model_wait(cancel, deadline)

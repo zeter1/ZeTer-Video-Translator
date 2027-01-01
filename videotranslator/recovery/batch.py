@@ -26,6 +26,25 @@ def input_file_signature(path: str) -> dict:
     return result
 
 
+def verify_retry_source(entry, candidate, cancel_event):
+    """Worker only. A path change requires prior content proof, even at equal size."""
+    from videotranslator.recovery.completion import file_proof
+    from videotranslator.recovery.stages import _identity
+
+    path = Path(candidate)
+    old = entry["input"]
+    proof = entry.get("source_proof")
+    if not path.is_absolute() or (path != Path(old["path"]) and not proof):
+        raise ValueError("Unproven source relocation")
+    before = _identity(path)
+    actual = file_proof(path, cancel_event)
+    signature = input_file_signature(str(path))
+    if (before != _identity(path) or actual["size"] <= 0
+            or (proof is not None and actual != proof)):
+        raise ValueError("Source content changed")
+    return signature, actual, before
+
+
 def get_batch_recovery_state_path() -> Path:
     return get_translation_checkpoints_dir() / "latest_batch_recovery.json"
 
