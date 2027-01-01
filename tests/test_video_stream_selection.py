@@ -47,7 +47,8 @@ class VideoStreamSelectionTests(unittest.TestCase):
             def run(cmd, **kwargs):
                 commands.append(cmd)
                 return subprocess.CompletedProcess(cmd, 1, '', 'test failure')
-            with mock.patch.object(final_video, 'run_subprocess', side_effect=run), \
+            with mock.patch.object(final_video, 'verify_decoded_media', return_value={'valid': True, 'reason': 'ok'}), \
+ mock.patch.object(final_video, 'run_subprocess', side_effect=run), \
                  mock.patch.object(final_video, 'final_video_encoder_attempts',
                                    return_value=[('test', ['-c:v', 'libx264'])]):
                 with self.assertRaises(RuntimeError):

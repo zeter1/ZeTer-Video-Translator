@@ -305,7 +305,7 @@ class TTSGenerateMixin:
         attempts = 0
         waiting = False
         # A faster variant is optional: the existing WAV can be stretched locally.
-        if rate_pct and (budget.recovering() or guard.is_active()):
+        if rate_pct and (budget.remaining() <= 0 or budget.recovering() or guard.is_active()):
             return None
         while attempts < 8 and budget.remaining() > 0:
             self._check_cancel()
@@ -344,8 +344,8 @@ class TTSGenerateMixin:
                                       voice=voice, tts_segment_index=segment_index, attempt=attempts,
                                       attempts_total=8, request_mode=mode,
                                       recovery_remaining_sec=round(budget.remaining(), 2),
-                                      traceback=redact_diagnostic_text(traceback.format_exc()),
                                       exception={"type": type(exc).__name__, "category": classify_exception(exc),
+                                                 "traceback": redact_diagnostic_text(traceback.format_exc()),
                                                  "message": compact_exception(exc, max_len=1000),
                                                  "chain": exception_chain(exc)})
                         if rate_pct:
@@ -385,6 +385,9 @@ class TTSGenerateMixin:
                 delay = max(guard.seconds_until_probe(), min(60.0, 5.0 * 2**(attempts-1)))
             if attempts < 8 and budget.remaining() > 0:
                 self._sleep_or_cancel(min(delay, budget.remaining()))
+        self._check_cancel()
+        if rate_pct:
+            return None
         self._problem("tts_generation_attempts_exhausted", level="error",
                       message="Онлайн-голос не восстановился в пределах общего лимита; готовые реплики сохранены.",
                       voice=voice, tts_segment_index=segment_index, attempts=attempts,

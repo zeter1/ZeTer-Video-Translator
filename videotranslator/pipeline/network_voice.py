@@ -79,7 +79,8 @@ class NetworkVoiceMixin:
 
         self._emit_problem(
             "tts_voice_preservation_finished",
-            message=("Выбранный онлайн-голос восстановлен."
+            message=(("Выбранный онлайн-голос восстановлен." if reason == "edge_recovered"
+                      else "Ожидание выбранного онлайн-голоса завершено.")
                      if getattr(self, "_voice_mode", "auto") == "edge"
                      else "Автоматический выбор доступного TTS-маршрута завершён."),
             voice=self.selected_voice,

@@ -103,6 +103,7 @@ class OutputDurationTests(unittest.TestCase):
                                    return_value=str(root / 'pause.txt')), \
                  mock.patch.object(final_video, 'final_video_encoder_attempts',
                                    return_value=[('test encoder', ['-c:v', 'libx264'])]), \
+                 mock.patch.object(final_video, 'verify_decoded_media', return_value={'valid': True, 'reason': 'ok'}), \
                  mock.patch.object(final_video, 'run_subprocess', side_effect=fake_run), \
                  mock.patch.object(final_video, 'output_has_video_and_audio', side_effect=fake_validate):
                 result = final_video.assemble_final_video(

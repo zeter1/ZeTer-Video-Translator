@@ -391,8 +391,9 @@ def preview(jobs, files, cancel=lambda: False):
             _, _, s, index = pv.jobs[jid]
             result = validate_result(data, s.manifest, index)
             pv.partial += int(not result.complete)
-            part = next((p["number"] for p in (s.plan or {}).get("parts", []) if p["id"] == result.batch_id),
-                        list(index).index(result.batch_id) + 1)
+            part = next((p["number"] for p in (s.plan or {}).get("parts", []) if p["id"] == result.batch_id), None)
+            if part is None:
+                part = list(index).index(result.batch_id) + 1
             pv.details.append(f"{name} → {jobs[jid][1].name} · часть {part} · пропущено {len(result.missing_ids)}")
             for key, value in result.translations:
                 options = seen[jid].setdefault(key, [])
@@ -408,5 +409,5 @@ def preview(jobs, files, cancel=lambda: False):
         except (ValueError, OSError) as exc:
             pv.errors.append(f"{name} · {exc}")
         if total > MAX_IMPORT_BYTES:
-            break
+            raise ValueError("Общий лимит импорта превышен. Разделите файлы на группы; ничего не применено.")
     return pv

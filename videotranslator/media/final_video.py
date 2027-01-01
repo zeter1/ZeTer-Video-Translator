@@ -15,7 +15,7 @@ from videotranslator.config import voice_artifact_version as validate_voice_arti
 from videotranslator.media.mix_plan import build_neutral_mix_plan, validate_neutral_voice, ordinary_audio_graph, NeutralMixPlan
 from videotranslator.core.cancel import CancelledError
 from videotranslator.recovery.completion import prepare_publication, file_proof
-from videotranslator.core.diagnostics import compact_exception
+from videotranslator.core.diagnostics import compact_exception, redact_diagnostic_text
 from videotranslator.media.audio import build_original_voice_mix_tail, calc_final_encode_timeout, ffmpeg_has_filter, final_video_encoder_attempts
 from videotranslator.media.process import filter_script_args, run_subprocess as _legacy_run_subprocess
 from videotranslator.sync.pause import make_filter_script_for_pauses, sanitize_pause_plan, pause_frame_counts
@@ -24,6 +24,30 @@ from videotranslator.sync.pause import make_filter_script_for_pauses, sanitize_p
 def run_subprocess(*args, **kwargs):
     return call_legacy_override('run_subprocess', _legacy_run_subprocess, *args, **kwargs)
 from videotranslator.media.probe import output_has_video_and_audio, probe_media_timing, validate_output_media
+
+
+def verify_decoded_media(ffmpeg, path, duration, *, audio_map=None, log=None, cancel_event=None):
+    """Decode every selected packet/frame; metadata alone cannot detect corruption."""
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-xerror",
+           "-err_detect", "explode", "-i", os.fspath(path), "-map", "0:V:0"]
+    if audio_map is not None:
+        cmd.extend(["-map", audio_map])
+    cmd.extend(["-f", "null", "-"])
+    started = time.monotonic()
+    try:
+        result = run_subprocess(cmd, timeout=calc_final_encode_timeout(duration),
+                                log=log, cancel_event=cancel_event, max_capture_bytes=65536)
+    except CancelledError:
+        raise
+    except Exception as exc:
+        return {"valid": False, "reason": "decode_timeout" if isinstance(exc, subprocess.TimeoutExpired)
+                else "decode_exception", "elapsed_sec": round(time.monotonic()-started, 3),
+                "error": redact_diagnostic_text(compact_exception(exc, max_len=1000))}
+    stderr = (result.stderr or "").strip()
+    valid = result.returncode == 0 and not stderr
+    return {"valid": valid, "reason": "ok" if valid else "decode_error",
+            "return_code": result.returncode, "elapsed_sec": round(time.monotonic()-started, 3),
+            "stderr_tail": redact_diagnostic_text(stderr[-2000:]) if stderr else ""}
 
 
 class FinalVideoSaveError(RuntimeError):
@@ -335,6 +359,20 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             "Проверьте исходник или предварительно перемультиплексируйте/исправьте его."
         )
 
+    # Do not publish a transcode that merely conceals damaged source packets.
+    source_audio_map = None
+    if (keep_original or original) and source_timing.get("audio"):
+        source_audio_map = f"0:{audio_stream_index}" if audio_stream_index is not None else "0:a:0"
+    diag("source_video_decode_started", message="Полное декодирование исходных потоков перед сборкой.")
+    source_decode = verify_decoded_media(ffmpeg, input_video, video_dur,
+                                         audio_map=source_audio_map, log=log, cancel_event=cancel_event)
+    diag("source_video_decode_passed" if source_decode["valid"] else "source_video_decode_failed",
+         level="info" if source_decode["valid"] else "error", decode=source_decode,
+         message="Проверка декодирования исходника завершена.")
+    if not source_decode["valid"]:
+        raise RuntimeError("Исходное видео не прошло полную проверку декодирования: "
+                           + source_decode["reason"] + ". Проверьте или восстановите исходный файл.")
+
     if burn:
         frame_end = frame_start + expected_video_duration
         if any(start >= frame_end or end <= frame_start for start, end, _ in captions.cues):
@@ -395,6 +433,13 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
                 _, validation = validate_output_media(
                     ffprobe, path, log=None, expected_video_duration=expected_video_duration,
                     expected_audio_duration=expected_audio_duration)
+        if valid:
+            decoded = verify_decoded_media(ffmpeg, path, final_dur, audio_map="0:a:0",
+                                           log=log, cancel_event=cancel_event)
+            validation["decode"] = decoded
+            valid = decoded["valid"]
+            if not valid:
+                validation.update(valid=False, reason=decoded["reason"])
         if not valid:
             diag(
                 "video_output_validation_failed",
@@ -502,7 +547,7 @@ def assemble_final_video(ffmpeg: str, ffprobe: str, input_video: str, russian_au
             if captions and captions.format == "track":
                 mark("track")
                 build_path = captions.mux_track(ffmpeg, build_path, cancel_event, encode_timeout)
-                if not valid_media(build_path):
+                if not validate_candidate(build_path, encoder_name="subtitle remux")[0]:
                     raise RuntimeError("Сборка с дорожкой субтитров не прошла проверку видео и звука.")
             if cancel_event is not None and cancel_event.is_set():
                 raise CancelledError()
