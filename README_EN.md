@@ -614,6 +614,9 @@ Automated checks do not replace a real Windows end-to-end run with installed mod
 
 **Dmitry Kolesnichenko** develops Windows applications and web services. This repository is published as a portfolio project for architecture study and source viewing; no separate open-source license is provided. Third-party components have their own terms.
 
-[Website](https://dkoles.com) · [GitHub](https://github.com/zeter1) · [Development services](https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101) · [Contact](https://dkoles.com/news/dmitrij_kolesnichenko_obo_mne/2026-07-30-21#about-contact)
+- [Website](https://dkoles.com)
+- [GitHub](https://github.com/zeter1)
+- [Development services](https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101)
+- [Contact](https://dkoles.com/news/dmitrij_kolesnichenko_obo_mne/2026-07-30-21#about-contact)
 
 If the application is useful to you, consider starring the repository or suggesting an improvement through Issues.
