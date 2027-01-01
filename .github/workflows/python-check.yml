@@ -231,6 +231,10 @@ jobs:
           $exe = 'dist\ZeTer-Video-Translator.exe'
           $env:ZETER_MODEL_SELF_TEST_ROOT = Join-Path $env:RUNNER_TEMP 'zeter-model-probe'
           if (Test-Path $env:ZETER_MODEL_SELF_TEST_ROOT) { throw 'Model test profile must not already exist' }
+          # Exercise Piper's native phonemizer under a non-ASCII extraction path.
+          $temp = Join-Path $env:RUNNER_TEMP 'Распаковка голосов'
+          $null = New-Item -ItemType Directory -Path $temp
+          $env:TEMP = $env:TMP = $env:TMPDIR = $temp
           $process = Start-Process -FilePath $exe -ArgumentList '--model-self-test' -PassThru -Wait -WindowStyle Hidden
           $reportPath = Join-Path $env:ZETER_MODEL_SELF_TEST_ROOT 'model-self-test.json'
           if (Test-Path $reportPath) { Get-Content $reportPath -Encoding UTF8 }
