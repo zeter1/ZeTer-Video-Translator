@@ -43,7 +43,6 @@ ZeTer Video Translator — Pause Sync Quality
 - Запустить.bat                     — запуск на Windows
 - Установить_зависимости.bat        — установка Python-библиотек на Windows
 - CHANGELOG_RU.txt                  — список изменений
-- Точность перевода.txt             — заметки по качеству перевода/озвучки
 - build_exe.bat                     — сборка Windows EXE (по умолчанию надёжный ONEDIR)
 - docs/WINDOWS_BUILD.md             — правила проверки собранного EXE
 
