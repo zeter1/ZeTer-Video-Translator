@@ -62,8 +62,7 @@ jobs:
       - name: Run offline regression tests with coverage
         shell: pwsh
         run: |
-          $env:TEMP = $env:RUNNER_TEMP
-          $env:TMP = $env:RUNNER_TEMP
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           python tools/run_regression.py --coverage
 
       - name: Install FFmpeg for media acceptance
@@ -87,8 +86,7 @@ jobs:
         env:
           VT_RUN_MEDIA_TESTS: "1"
         run: |
-          $env:TEMP = $env:RUNNER_TEMP
-          $env:TMP = $env:RUNNER_TEMP
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           python tools/run_regression.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:CP76_GUI = "1"
@@ -103,6 +101,7 @@ jobs:
         env:
           PYTHONUTF8: "1"
         run: |
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           python tools/find_owner.py "final mp4 nvenc timeout"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/codex_context.py "final mp4 nvenc timeout" --code
@@ -195,6 +194,7 @@ jobs:
       - name: Verify source with installed runtime dependencies
         shell: pwsh
         run: |
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           python -m compileall -q video_translator.py videotranslator tests tools
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/run_regression.py
@@ -202,6 +202,7 @@ jobs:
       - name: Build self-contained Windows EXE
         shell: pwsh
         run: |
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           python tools/build_exe.py --onefile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -209,6 +210,7 @@ jobs:
         shell: pwsh
         timeout-minutes: 10
         run: |
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           $exe = 'dist\ZeTer-Video-Translator.exe'
           if (-not (Test-Path $exe)) { throw 'ZeTer-Video-Translator.exe was not created' }
           $env:ZETER_SELF_TEST_REPORT = Join-Path $env:RUNNER_TEMP 'zeter-packaged-self-test.json'
@@ -250,6 +252,7 @@ jobs:
         shell: pwsh
         timeout-minutes: 8
         run: |
+          $env:TEMP = $env:TMP = $env:TMPDIR = $env:RUNNER_TEMP
           $exe = 'dist\ZeTer-Video-Translator.exe'
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           if ((Get-Content -Raw 'dist\ZeTer-Video-Translator.sha256.txt').Trim() -cne "$hash  ZeTer-Video-Translator.exe") { throw 'Checksum mismatch after model tests' }
