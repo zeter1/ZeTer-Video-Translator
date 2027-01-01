@@ -18,6 +18,7 @@ from videotranslator.config import voice_artifact_version
 from videotranslator.media.audio import calc_audio_work_timeout, master_neutral_voice_audio, master_voice_audio as _legacy_master_voice_audio, sample_voice_audio_metrics
 from videotranslator.media.process import run_subprocess as _legacy_run_subprocess
 from videotranslator.network.http import progressive_retry_delay
+from videotranslator.pipeline.tts_generate import SelectedEdgeRecoveryBudget
 from videotranslator.sync.pause import calc_quality_slot, merge_nearby_pause_plan, normalize_tts_text, sanitize_pause_plan
 
 
@@ -79,6 +80,7 @@ class TimelineBuildMixin:
 # CODEX-PHASE TL1 PLAN_JOBS — derive per-segment timing slots
         is_russian = self.target_info.get("code") == "ru"
         self._voice_mode = self.audio_settings.get("voice_mode", "auto") if is_russian else "auto"
+        self._selected_edge_recovery_budget = SelectedEdgeRecoveryBudget()
         self._locked_piper = ""
         if self._voice_mode == "piper":
             self._locked_piper = self.audio_settings.get("preferred_piper_voice") or "piper-dmitri-ru"

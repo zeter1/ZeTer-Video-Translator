@@ -82,7 +82,7 @@ class ExchangeTests(unittest.TestCase):
             publish(s, dest)
 
     def test_import_coverage_all_twelve_parts_and_missing(self):
-        s = prepare(*self.job(12), 0, Profile(rows=1))
+        s = prepare(*self.job(12), 0, Profile(rows=1, reserve=0))
         answers = list(self.answers(s))
         self.assertEqual(len(answers), 12)
         files = []

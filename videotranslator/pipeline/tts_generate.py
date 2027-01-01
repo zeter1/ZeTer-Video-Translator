@@ -7,6 +7,7 @@ import threading
 import hashlib
 import os
 import time
+import traceback
 from videotranslator.core.cancel import CancelledError
 from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain, redact_diagnostic_text
 from videotranslator.config import NETWORK_CONNECT_TIMEOUT_SEC, NETWORK_READ_TIMEOUT_SEC
@@ -28,6 +29,59 @@ def _piper_model_revision(model_path) -> str:
     except OSError:
         config_part = "0:0"
     return f"{stat.st_size}:{stat.st_mtime_ns}:{config_part}"
+
+
+SELECTED_EDGE_RECOVERY_SEC = 300.0
+
+
+class SelectedEdgeRecoveryBudget:
+    """One cumulative outage budget and adaptive request admission per video.
+
+    Normal synthesis does not consume the budget. Outage time is counted once,
+    even when multiple workers wait concurrently.
+    """
+
+    def __init__(self, limit=SELECTED_EDGE_RECOVERY_SEC, clock=None):
+        self.limit = float(limit)
+        self.clock = clock or time.monotonic
+        self.lock = threading.Lock()
+        self.spent = 0.0
+        self.since = None
+        self.in_flight = 0
+
+    def _remaining(self):
+        elapsed = 0.0 if self.since is None else max(0.0, self.clock() - self.since)
+        return max(0.0, self.limit - self.spent - elapsed)
+
+    def remaining(self):
+        with self.lock:
+            return self._remaining()
+
+    def recovering(self):
+        with self.lock:
+            return self.since is not None
+
+    def failure(self):
+        with self.lock:
+            if self.since is None:
+                self.since = self.clock()
+
+    def recovered(self):
+        with self.lock:
+            if self.since is not None:
+                self.spent += max(0.0, self.clock() - self.since)
+                self.since = None
+
+    def try_enter(self):
+        with self.lock:
+            if self._remaining() <= 0 or self.in_flight >= (1 if self.since is not None else 2):
+                return False
+            self.in_flight += 1
+            return True
+
+    def leave(self):
+        with self.lock:
+            self.in_flight -= 1
 
 
 class TTSGenerateMixin:
@@ -93,9 +147,15 @@ class TTSGenerateMixin:
     async def _edge_tts_async(self, text: str, path: str, voice: str, rate: str = "+0%"):
         import edge_tts
         # Pitch специально оставляем 0 Hz: ускоряем темп, а не высоту голоса.
+        timeout = edge_tts_timeout_for_text(text)
+        budget = self.__dict__.get("_selected_edge_recovery_budget")
+        if getattr(self, "_voice_mode", "auto") == "edge" and budget is not None and budget.recovering():
+            timeout = min(timeout, budget.remaining())
+            if timeout <= 0:
+                raise TimeoutError("Исчерпан лимит восстановления Edge TTS для видео")
         await asyncio.wait_for(
             edge_tts.Communicate(text, voice, rate=rate, pitch="+0Hz").save(path),
-            timeout=edge_tts_timeout_for_text(text),
+            timeout=timeout,
         )
 
     def _run_edge_tts(self, text: str, path: str, voice: str, rate: str = "+0%"):
@@ -237,20 +297,28 @@ class TTSGenerateMixin:
 
     def _retry_selected_edge(self, text, path, voice, rate_pct, segment_index,
                              rate, target_code, text_hash, edge_key):
-        """Retry transient online failures with shared cooldown and one recovery probe.
-
-        The caller holds the cache key lock. Successful phrases remain in the
-        existing durable cache. Never silently substitute a voice.
-        """
+        """Use a shared per-video recovery budget; never substitute a selected voice."""
         guard = self.edge_network_guard
-        deadline = time.monotonic() + 900
+        budget = self.__dict__.get("_selected_edge_recovery_budget")
+        if budget is None:
+            budget = SelectedEdgeRecoveryBudget()
         attempts = 0
         waiting = False
-        while attempts < 8 and time.monotonic() < deadline:
+        # A faster variant is optional: the existing WAV can be stretched locally.
+        if rate_pct and (budget.recovering() or guard.is_active()):
+            return None
+        while attempts < 8 and budget.remaining() > 0:
             self._check_cancel()
+            if not budget.try_enter():
+                self._sleep_or_cancel(min(.25, budget.remaining()))
+                continue
+            acquired = False
             mode = "bypass"
-            self._acquire_network_gate(self.edge_parallel_gate)
             try:
+                self._acquire_network_gate(self.edge_parallel_gate)
+                acquired = True
+                if budget.remaining() <= 0:
+                    break
                 mode = guard.claim_probe_or_bypass()
                 if mode != "bypass":
                     attempts += 1
@@ -265,44 +333,63 @@ class TTSGenerateMixin:
                             guard.abandon_probe()
                         raise
                     except Exception as exc:
+                        if isinstance(exc, (PermissionError, FileNotFoundError)):
+                            if mode == "probe":
+                                guard.abandon_probe()
+                            raise
+                        budget.failure()
                         guard.record_failure("edge_tts", exc)
                         self._problem("tts_retry", level="warning",
-                                      message="Повтор выбранного онлайн-голоса после паузы.",
+                                      message="Повтор выбранного онлайн-голоса в общем лимите восстановления видео.",
                                       voice=voice, tts_segment_index=segment_index, attempt=attempts,
                                       attempts_total=8, request_mode=mode,
+                                      recovery_remaining_sec=round(budget.remaining(), 2),
+                                      traceback=redact_diagnostic_text(traceback.format_exc()),
                                       exception={"type": type(exc).__name__, "category": classify_exception(exc),
                                                  "message": compact_exception(exc, max_len=1000),
                                                  "chain": exception_chain(exc)})
-                        if isinstance(exc, (PermissionError, FileNotFoundError)):
-                            raise
+                        if rate_pct:
+                            return None
                         self.log(f"   Edge TTS: реплика {segment_index}, попытка {attempts}/8: {compact_exception(exc)}")
                     else:
                         guard.record_success("edge_tts")
+                        if not guard.is_active():
+                            budget.recovered()
                         self.tts_cache.store(edge_key, path, {
                             "provider": "edge_tts", "target_language": target_code, "voice": voice,
                             "rate_pct": rate_pct, "text_length": len(text), "text_sha256": text_hash,
                         })
                         self._increment_tts_stat("edge_created")
                         if attempts > 1 or waiting:
-                            self._problem("edge_selected_voice_recovered", message="Выбранный голос восстановлен.",
-                                          voice=voice, tts_segment_index=segment_index, attempt=attempts)
+                            self._problem("edge_selected_voice_recovered", message="Выбранный голос ответил.",
+                                          voice=voice, tts_segment_index=segment_index, attempt=attempts,
+                                          recovery_remaining_sec=round(budget.remaining(), 2))
                         return "edge_tts"
+                else:
+                    budget.failure()
             finally:
-                self.edge_parallel_gate.release()
+                if acquired:
+                    self.edge_parallel_gate.release()
+                budget.leave()
             if mode == "bypass":
                 if not waiting:
                     self._problem("edge_selected_voice_waiting", message="Ожидание восстановления онлайн-голоса.",
-                                  voice=voice, tts_segment_index=segment_index)
+                                  voice=voice, tts_segment_index=segment_index,
+                                  recovery_remaining_sec=round(budget.remaining(), 2))
                     self.log("   Ожидаю восстановления онлайн-озвучивания; голос не меняется.")
                     waiting = True
+                if rate_pct:
+                    return None
                 delay = max(1.0, min(30.0, guard.seconds_until_probe()))
             else:
                 delay = max(guard.seconds_until_probe(), min(60.0, 5.0 * 2**(attempts-1)))
-            if attempts < 8:
-                self._sleep_or_cancel(min(delay, max(0.0, deadline-time.monotonic())))
+            if attempts < 8 and budget.remaining() > 0:
+                self._sleep_or_cancel(min(delay, budget.remaining()))
         self._problem("tts_generation_attempts_exhausted", level="error",
-                      message="Онлайн-голос не восстановился в пределах лимита; готовые реплики сохранены.",
-                      voice=voice, tts_segment_index=segment_index, attempts=attempts)
+                      message="Онлайн-голос не восстановился в пределах общего лимита; готовые реплики сохранены.",
+                      voice=voice, tts_segment_index=segment_index, attempts=attempts,
+                      recovery_remaining_sec=round(budget.remaining(), 2),
+                      recovery_limit_sec=budget.limit)
         return None
 
     def _fallback_voice(self, text, path, voice, rate_pct, segment_index,

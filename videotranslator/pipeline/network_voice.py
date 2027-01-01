@@ -38,22 +38,29 @@ class NetworkVoiceMixin:
             self.edge_voice_fallback_requested.clear()
             self.edge_voice_fallback_request_reason = ""
 
-        self.log(
-            "      🔀 Edge TTS недоступен: ручная смена VPN не требуется; "
-            "программа автоматически выберет рабочий локальный/сетевой резерв."
-        )
+        selected = getattr(self, "_voice_mode", "auto") == "edge"
+        budget = self.__dict__.get("_selected_edge_recovery_budget")
+        if selected:
+            self.log("      Edge TTS недоступен: ожидаю выбранный голос в пределах общего лимита видео.")
+        else:
+            self.log(
+                "      🔀 Edge TTS недоступен: ручная смена VPN не требуется; "
+                "программа автоматически выберет рабочий локальный/сетевой резерв."
+            )
         self._emit_problem(
             "tts_voice_preservation_started",
             level="warning",
             message=(
+                "Edge TTS недоступен; ожидается выбранный голос без автоматической замены."
+                if selected else
                 "Edge TTS недоступен; ручное вмешательство не требуется, "
                 "запущен автоматический выбор резервного TTS."
             ),
             voice=self.selected_voice,
             incident=incident,
             reason=reason,
-            wait_sec=0,
-            automatic_fallback_after_sec=0,
+            wait_sec=round(budget.remaining(), 2) if selected and budget is not None else 0,
+            automatic_fallback_after_sec=None if selected else 0,
             user_action_required=False,
         )
         return incident
@@ -72,7 +79,9 @@ class NetworkVoiceMixin:
 
         self._emit_problem(
             "tts_voice_preservation_finished",
-            message="Автоматический выбор доступного TTS-маршрута завершён.",
+            message=("Выбранный онлайн-голос восстановлен."
+                     if getattr(self, "_voice_mode", "auto") == "edge"
+                     else "Автоматический выбор доступного TTS-маршрута завершён."),
             voice=self.selected_voice,
             incident=incident,
             reason=reason,
