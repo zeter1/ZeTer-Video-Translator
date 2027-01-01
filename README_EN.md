@@ -618,5 +618,6 @@ Automated checks do not replace a real Windows end-to-end run with installed mod
 - [GitHub](https://github.com/zeter1)
 - [Development services](https://dkoles.com/news/razrabotka_sajtov_programm_i_servisov_pod_vashi_zadachi/2026-11-11-101)
 - [Contact](https://dkoles.com/news/dmitrij_kolesnichenko_obo_mne/2026-07-30-21#about-contact)
+- `zeter11@gmail.com`
 
 If the application is useful to you, consider starring the repository or suggesting an improvement through Issues.
