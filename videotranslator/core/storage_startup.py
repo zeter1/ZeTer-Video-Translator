@@ -10,8 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import stat
 
-from videotranslator.core.paths import known_runtime_roots
-from videotranslator.core.storage_review import _check_path
+from videotranslator.core.paths import known_runtime_roots, _validated_storage_path
 from videotranslator.core.storage_transaction import _PREFIX
 
 
@@ -38,7 +37,8 @@ def find_startup_transaction_blockers(roots=None) -> tuple[StorageStartupBlocker
     for candidate in roots:
         backup = None
         try:
-            root = Path(candidate).expanduser().resolve()
+            backup = Path(candidate).expanduser().absolute() / "backups"
+            root = _validated_storage_path(candidate)
             backup = root / "backups"
             if backup in seen:
                 continue
@@ -47,7 +47,7 @@ def find_startup_transaction_blockers(roots=None) -> tuple[StorageStartupBlocker
                 info = backup.lstat()
             except FileNotFoundError:
                 continue
-            _check_path(backup)
+            _validated_storage_path(backup)
             if not stat.S_ISDIR(info.st_mode):
                 raise OSError("Backup location is not a directory")
             for child in backup.iterdir():

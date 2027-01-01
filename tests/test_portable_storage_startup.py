@@ -84,5 +84,30 @@ class StorageStartupTests(unittest.TestCase):
         app.assert_not_called()
 
 
+    def test_traversal_root_blocks_even_without_backups(self):
+        candidate = self.root / "missing" / ".." / "other"
+        blockers = find_startup_transaction_blockers([candidate])
+        self.assertEqual(1, len(blockers))
+        self.assertEqual([], list(self.root.iterdir()))
+
+    def test_redirected_root_blocks_even_without_backups(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        alias = self.root / "alias"
+        try:
+            alias.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink unavailable: {exc}")
+        blockers = find_startup_transaction_blockers([alias])
+        self.assertEqual(1, len(blockers))
+        self.assertEqual(alias / "backups", blockers[0].path)
+        self.assertEqual([], list(outside.iterdir()))
+
+    def test_non_directory_root_blocks_even_without_backups(self):
+        candidate = self.root / "file"
+        candidate.write_bytes(b"keep")
+        self.assertEqual(1, len(find_startup_transaction_blockers([candidate])))
+        self.assertEqual(b"keep", candidate.read_bytes())
+
 if __name__ == "__main__":
     unittest.main()

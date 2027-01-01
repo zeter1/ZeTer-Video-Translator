@@ -10,7 +10,7 @@ from pathlib import Path
 import stat
 
 from videotranslator.core.storage_locks import QueueMigrationLocks
-from videotranslator.core.paths import legacy_settings_path, legacy_default_models_dir
+from videotranslator.core.paths import legacy_settings_path, legacy_default_models_dir, _validated_storage_path
 
 
 @dataclass(frozen=True)
@@ -26,8 +26,7 @@ class LegacyStorageEntry:
 def _state(path: Path, *, directory: bool, translated: bool = False) -> str:
     """Classify known locations without reading contents or traversing aliases."""
     try:
-        if path.resolve() != path:
-            return "blocked"
+        _validated_storage_path(path, directory=directory)
         mode = path.lstat().st_mode
         if directory:
             if not stat.S_ISDIR(mode):
@@ -69,14 +68,16 @@ def discover_legacy_storage(
                 if root is not None:
                     queue_locks.owned_lock_path(root)
 
-    verify_queue_scope()
-    destination = Path(destination).expanduser().resolve()
-    home = Path(home_dir).expanduser().resolve()
-    roots = dict.fromkeys(Path(p).expanduser().resolve() for p in (
+    # Validate raw roots before deduplication: resolving a junction first
+    # could conceal a redirected source, destination or explicit override.
+    destination = _validated_storage_path(destination)
+    home = _validated_storage_path(home_dir)
+    roots = dict.fromkeys(_validated_storage_path(p) for p in (
         program_dir, fallback_dir, runtime_override, selected_old_dir,
     ) if p is not None)
-    explicit_models = (Path(models_override).expanduser().resolve()
+    explicit_models = (_validated_storage_path(models_override)
                        if models_override is not None else None)
+    verify_queue_scope()
     entries = []
     seen = set()
 

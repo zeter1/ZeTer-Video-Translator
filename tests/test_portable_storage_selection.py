@@ -78,5 +78,35 @@ class PortableStorageSelectionTests(unittest.TestCase):
         self.assertEqual([], list(outside.iterdir()))
 
 
+    def test_explicit_root_traversal_is_not_normalized(self):
+        with self.assertRaises(OSError):
+            self.select(self.program / ".." / "outside")
+        self.assertFalse(self.program.exists())
+        self.assertFalse((self.program.parent / "outside").exists())
+
+    def test_aliased_explicit_root_and_model_override_do_not_probe_target(self):
+        outside = self.program.parent / "outside"
+        outside.mkdir()
+        try:
+            self.program.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink unavailable: {exc}")
+        with self.assertRaises(OSError):
+            self.select(self.program)
+        with self.assertRaises(OSError):
+            paths.select_runtime_storage(self.fallback, self.fallback,
+                                         models_override=self.program)
+        self.assertEqual([], list(outside.iterdir()))
+
+    def test_aliased_primary_root_selects_fallback_without_writing_target(self):
+        outside = self.program.parent / "outside"
+        outside.mkdir()
+        try:
+            self.program.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink unavailable: {exc}")
+        self.assertEqual("fallback", self.select().mode)
+        self.assertEqual([], list(outside.iterdir()))
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,32 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import stat
+
+
+def _validated_storage_path(candidate, *, directory: bool = True) -> Path:
+    """Check the original absolute path before normalization or write probes.
+
+    Missing components are allowed. Existing ancestors must be ordinary
+    directories, not symlinks, junctions or other Windows reparse points.
+    A non-directory leaf is permitted only for read-only file classification.
+    This is a trusted-directory preflight, not hostile path-race protection.
+    """
+    path = Path(candidate).expanduser().absolute()
+    if ".." in path.parts:
+        raise OSError("Unsafe storage path traversal")
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise OSError("Redirected storage path")
+        if (part != path or directory) and not stat.S_ISDIR(info.st_mode):
+            raise OSError("Non-directory storage path")
+    if path.resolve() != path:
+        raise OSError("Redirected storage path")
+    return path
 
 
 def get_program_dir() -> Path:
@@ -67,6 +93,12 @@ def known_runtime_roots() -> tuple[Path, ...]:
     """Known historical roots for a read-only startup safety check."""
     configured = str(os.environ.get("VIDEO_TRANSLATOR_RUNTIME_DIR") or "").strip()
     roots = [get_program_dir(), _default_runtime_root()]
+    # The legacy program getter resolves aliases. Keep its actual location,
+    # but also inspect the original parent when that parent was redirected.
+    original = (Path(sys.executable).absolute().parent if getattr(sys, "frozen", False)
+                else Path(__file__).absolute().parents[2])
+    if original.resolve() != original:
+        roots.append(original)
     if configured:
         roots.append(Path(configured).expanduser())
     return tuple(roots)
@@ -186,11 +218,10 @@ _STORAGE_CATEGORIES = (
 def _storage_path(root: Path, category: str) -> Path:
     if category not in _STORAGE_CATEGORIES:
         raise ValueError(f"Unknown runtime storage category: {category}")
-    path = root / category
-    # Reject redirected categories (including junctions resolving elsewhere).
-    if path.resolve() != path:
-        raise OSError(f"Redirected runtime storage category: {category}")
-    return path
+    try:
+        return _validated_storage_path(root / category)
+    except OSError as exc:
+        raise OSError(f"Unsafe runtime storage category: {category}") from exc
 
 
 @dataclass(frozen=True)
@@ -204,9 +235,9 @@ class RuntimeStorageSelection:
         """Resolve a category for read-only inspection; never create directories."""
         path = (self.models_override if category == "models" and self.models_override is not None
                 else _storage_path(self.root, category))
-        if not path.is_absolute() or path.resolve() != path:
-            raise OSError("Redirected or relative runtime storage category")
-        return path
+        if not path.is_absolute():
+            raise OSError("Relative runtime storage category")
+        return _validated_storage_path(path)
 
     def directory(self, category: str) -> Path:
         """Use the selected root or fail; never silently change roots."""
@@ -226,12 +257,12 @@ def select_runtime_storage(
     """
     explicit_models = None
     if models_override is not None and str(models_override).strip():
-        explicit_models = Path(models_override).expanduser().absolute()
-        if explicit_models.resolve() != explicit_models or not _directory_is_writable(explicit_models):
+        explicit_models = _validated_storage_path(models_override)
+        if not _directory_is_writable(explicit_models):
             raise OSError("Explicit models directory is not writable or is redirected")
 
     def probe(candidate):
-        root = Path(candidate).expanduser().resolve()
+        root = _validated_storage_path(candidate)
         if explicit_models is not None:
             if root.is_relative_to(explicit_models) or any(
                 category != "models" and (

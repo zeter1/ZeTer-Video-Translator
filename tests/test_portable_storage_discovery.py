@@ -83,5 +83,34 @@ class PortableStorageDiscoveryTests(unittest.TestCase):
         self.assertEqual("blocked", self.discover()[0].source_state)
 
 
+    def test_root_traversal_is_rejected_before_inventory(self):
+        with self.assertRaises(OSError):
+            self.discover(selected_old_dir=self.program / ".." / "other")
+        self.assertEqual([], list(self.base.iterdir()))
+
+    def test_aliased_roots_are_not_normalized_into_valid_sources(self):
+        outside = self.base / "outside"
+        source = self.write(outside / "tts_cache" / "cache.wav")
+        try:
+            self.program.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink unavailable: {exc}")
+        with self.assertRaises(OSError):
+            self.discover()
+        self.assertEqual("test", source.read_text(encoding="utf-8"))
+        self.assertFalse(self.dest.exists())
+
+    def test_aliased_model_override_is_not_traversed(self):
+        outside = self.base / "outside"
+        self.write(outside / "model.bin")
+        override = self.base / "alias"
+        try:
+            override.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink unavailable: {exc}")
+        with self.assertRaises(OSError):
+            self.discover(models_override=override)
+        self.assertFalse(self.dest.exists())
+
 if __name__ == "__main__":
     unittest.main()
