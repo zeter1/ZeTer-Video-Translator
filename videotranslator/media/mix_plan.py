@@ -52,6 +52,17 @@ class NeutralMixPlan:
     def contract(self):
         return asdict(self)
 
+    def fragment_contract(self):
+        """Portable render key; FragmentStore separately hashes the master WAV.
+
+        Keep the full identity for live assert_current checks. Only the
+        checkpoint key omits the intermediate voice's location/inode.
+        """
+        contract = self.contract()
+        del contract["voice_identity"]
+        contract["voice_binding"] = "fragment-master-sha256-v1"
+        return contract
+
     def voice_filter(self):
         return neutral_voice_gain_filter(self.voice_volume_pct)
 

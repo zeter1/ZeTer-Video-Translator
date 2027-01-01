@@ -119,10 +119,17 @@ def build_fragmented_candidate(ffmpeg, ffprobe, source, master, temp_dir, output
                     selected_audio=audio_stream_index, keep_original=keep_original,
                     original_volume=orig_vol_pct, duck_original=duck_original,
                     plan=[(r.source_start,r.count,r.step) for r in plan])
+    legacy_contract = None
     if mix_plan is not None:
-        contract["neutral_mix_plan"] = mix_plan.contract()
+        # Keep the historical key usable at its original location, but bind
+        # new fragment checkpoints to the master bytes rather than its path.
+        legacy_contract = dict(contract, neutral_mix_plan=mix_plan.contract())
+        contract["neutral_mix_plan"] = mix_plan.fragment_contract()
     store = FragmentStore(get_translation_checkpoints_dir()/"stage-recovery-v1",
-                          source,master,contract,intervals,cancel_event)
+                          source,master,contract,intervals,cancel_event,
+                          legacy_contract=legacy_contract)
+    if mix_plan is not None:
+        mix_plan.assert_current(source, master)
     if store.stage.identity != identity:
         raise UnsupportedTimeline("source changed before recovery initialization")
     emit("fragment_path_selected", fragments=len(intervals), frames=total, encoder=encoder_args[1])
