@@ -14,15 +14,23 @@ class UIControlsMixin:
 
     def _threadsafe_progress(self, value: int, status: str = ""):
         task_id = str(getattr(self, "_active_task_id", "") or "")
-        self._safe_after(0, self._set_progress_for_task, task_id, value, status)
+        self._threadsafe_progress_for_attempt(task_id, None, value, status)
+
+
+    def _threadsafe_progress_for_attempt(self, task_id, run_id, value, status=""):
+        # Worker supplies the token captured at launch, not the current token.
+        args = (run_id,) if run_id is not None else ()
+        self._safe_after(0, self._set_progress_for_task, task_id, value, status, *args)
         if hasattr(self, "_update_active_task_progress"):
-            self._safe_after(0, self._update_active_task_progress, value, status, task_id)
+            self._safe_after(0, self._update_active_task_progress, value, status, task_id, *args)
 
 
-    def _set_progress_for_task(self, task_id: str, value: int, status: str = ""):
+    def _set_progress_for_task(self, task_id: str, value: int, status: str = "", run_id=None):
         """Ignore late progress callbacks after ownership moved to another queue task."""
         task_id = str(task_id or "")
         if task_id and task_id != str(getattr(self, "_active_task_id", "") or ""):
+            return
+        if run_id is not None and not self._active_worker_generation_matches(task_id, run_id):
             return
         self._set_progress(value, status)
 

@@ -457,7 +457,14 @@ class UITasksMixin:
             # _launch_queued_task records the failure and restores the UI.
             self._schedule_task_dispatch(150)
 
-    def _task_worker_file_started(self, task_id: str, file_index: int, files_total: int, file_path: str):
+    def _active_worker_generation_matches(self, task_id, run_id):
+        with self._task_queue_lock:
+            task = find_task(self._task_queue_state, task_id)
+            return bool(task_id and task_id == str(getattr(self, "_active_task_id", "") or "")
+                        and task and task.get("status") == "running"
+                        and (task.get("batch_state") or {}).get("run_id") == run_id)
+
+    def _task_worker_file_started(self, task_id: str, file_index: int, files_total: int, file_path: str, run_id=None):
         task_id = str(task_id or "")
         if not task_id:
             return
@@ -466,6 +473,8 @@ class UITasksMixin:
         with self._task_queue_lock:
             task = find_task(self._task_queue_state, task_id)
             if not task or str(task.get("status") or "") != "running":
+                return
+            if run_id is not None and (task.get("batch_state") or {}).get("run_id") != run_id:
                 return
             runtime = task.setdefault("runtime", {})
             runtime.update({
@@ -477,7 +486,7 @@ class UITasksMixin:
             })
         self._refresh_tasks_view(select_task_id=task_id)
 
-    def _update_active_task_progress(self, value: int, status: str = "", task_id: str = ""):
+    def _update_active_task_progress(self, value: int, status: str = "", task_id: str = "", run_id=None):
         task_id = str(task_id or getattr(self, "_active_task_id", "") or "")
         if not task_id:
             return
@@ -486,6 +495,8 @@ class UITasksMixin:
         with self._task_queue_lock:
             task = find_task(self._task_queue_state, task_id)
             if not task or str(task.get("status") or "") != "running":
+                return
+            if run_id is not None and (task.get("batch_state") or {}).get("run_id") != run_id:
                 return
             runtime = task.setdefault("runtime", {})
             runtime["progress"] = max(0, min(100, int(value or 0)))

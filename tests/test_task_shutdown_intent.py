@@ -145,6 +145,34 @@ class ShutdownIntentTests(unittest.TestCase):
         self.assertEqual("job", self.app._active_task_id)
         self.assertFalse(self.path.exists())
 
+    def test_stale_attempt_progress_and_file_start_do_not_touch_retried_task(self):
+        callbacks = []
+        self.app._safe_after = lambda delay, fn, *args: callbacks.append((fn, args))
+        self.app._set_progress = mock.Mock()
+        self.app._threadsafe_progress_for_attempt("job", "attempt-one", 73, "old")
+        self.app.task["batch_state"]["run_id"] = "attempt-two"
+        before = deepcopy(self.app.task["runtime"])
+        for fn, args in callbacks:
+            fn(*args)
+        self.app._task_worker_file_started("job", 1, 2, "old.mp4", "attempt-one")
+        self.assertEqual(before, self.app.task["runtime"])
+        self.app._set_progress.assert_not_called()
+
+    def test_current_attempt_progress_and_file_start_are_accepted(self):
+        self.app._safe_after = lambda delay, fn, *args: fn(*args)
+        self.app._set_progress = mock.Mock()
+        self.app._task_worker_file_started("job", 1, 2, "new.mp4", "attempt-one")
+        self.app._threadsafe_progress_for_attempt("job", "attempt-one", 42, "new")
+        self.app._set_progress.assert_called_once_with(42, "new")
+        self.assertEqual(42, self.app.task["runtime"]["progress"])
+        self.assertEqual("new.mp4", self.app.task["runtime"]["current_file"])
+
+    def test_terminal_attempt_delayed_progress_does_not_change_display(self):
+        self.app._set_progress = mock.Mock()
+        self.app.task["status"] = "completed"
+        self.app._set_progress_for_task("job", 0, "late", "attempt-one")
+        self.app._set_progress.assert_not_called()
+
     def test_cancelled_task_is_not_rewritten_to_interrupted_on_second_restart(self):
         self.app.cancel()
         first = self.reload()

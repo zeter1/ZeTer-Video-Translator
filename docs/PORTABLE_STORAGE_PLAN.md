@@ -114,3 +114,9 @@ P5: обновить RUNTIME_DATA/RESTART_RECOVERY/ARCHITECTURE/VERIFICATION и 
 - P2: если worker ещё жив после окна мягкой отмены, GUI продолжает асинхронно ждать остановку, один раз фиксирует timeout и показывает причину. Не уничтожает окно под живым worker и не считает выставленный cancel event доказательством завершения. Preview-only timeout остаётся прежним.
 - bootstrap: при неожиданном выходе mainloop/ошибке Tk удерживает ApplicationInstanceLock до join известного worker; запрашивает cooperative cancel. Блокирующий сторонний вызов может задержать завершение процесса — fail closed вместо передачи живой очереди. Не доказательство владения всеми моделями/кэшами/старыми версиями; повторные UI progress callbacks ещё требуют run_id.
 - 4 целевых синтетических теста; локальный RED/GREEN не подтверждён, требуется exact Windows CI. Startup migration, main, release, README и версия не изменены.
+
+
+## 2027-01-01 — привязка progress/file-start к попытке worker
+
+- P2: batch_worker захватывает run_id при входе и передаёт его для pipeline progress, file-start и отложенных reset/terminal/error progress. controls/tasks сверяют активную задачу и её попытку; поздние события прежней попытки того же task_id не меняют UI и runtime новой. Legacy пути без токена сохранены, это не универсальный аудит всех UI callbacks.
+- 3 целевых теста: stale same-ID, current attempt и terminal callback. Отдельный RED и локальный прогон не выполнены, нужен exact-head CI. Миграция live publication, полный writer exclusion, P0 integration и остальные gates остаются открыты. Main/version/release/README без изменений.

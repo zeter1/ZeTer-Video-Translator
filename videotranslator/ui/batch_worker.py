@@ -109,6 +109,13 @@ class UIBatchWorkerMixin:
         queue_owned = bool(
             queue_initialized and task_id and hasattr(self, "_on_task_batch_finished")
         )
+        run_id = batch_state.get("run_id") if queue_owned else None
+        progress_scope = (run_id,) if run_id is not None else ()
+        progress_callback = self._threadsafe_progress
+        if run_id is not None:
+            def progress_callback(value, status=""):
+                self._threadsafe_progress_for_attempt(task_id, run_id, value, status)
+
         batch_started_at = time.monotonic()
         receipt_settings = _digest([batch_state.get("settings") or {},
             voice, model, keep, volume, target_info, review, audio_settings])
@@ -275,7 +282,7 @@ class UIBatchWorkerMixin:
                     break
 
                 if hasattr(self, "_task_worker_file_started"):
-                    self._safe_after(0, self._task_worker_file_started, task_id, idx, total, file_path)
+                    self._safe_after(0, self._task_worker_file_started, task_id, idx, total, file_path, *progress_scope)
                 self._log(f"\n[{idx}/{total}] ▶ {os.path.basename(file_path)}")
                 file_started_at = time.monotonic()
                 if not file_path or not os.path.isfile(file_path):
@@ -400,7 +407,7 @@ class UIBatchWorkerMixin:
 # CODEX-PHASE BW3 RUN_VIDEO — construct pipeline and process current file
                 translator = VideoTranslator(
                     self._log,
-                    self._threadsafe_progress,
+                    progress_callback,
                     self._cancel_event,
                     review_callback=self.review_translations,
                     problem_cb=self._problem,
@@ -551,7 +558,7 @@ class UIBatchWorkerMixin:
                                               level="warning", exception=compact_exception(exc))
 
                 if queue_owned and hasattr(self, "_set_progress_for_task"):
-                    self._safe_after(300, self._set_progress_for_task, task_id, 0, "")
+                    self._safe_after(300, self._set_progress_for_task, task_id, 0, "", *progress_scope)
                 else:
                     self._safe_after(300, self._set_progress, 0, "")
 
@@ -607,7 +614,7 @@ class UIBatchWorkerMixin:
             if batch_state["status"] == WAITING.value:
                 status_text = "Ожидает перевода"
             if queue_owned and hasattr(self, "_set_progress_for_task"):
-                self._safe_after(0, self._set_progress_for_task, task_id, 0, status_text)
+                self._safe_after(0, self._set_progress_for_task, task_id, 0, status_text, *progress_scope)
             else:
                 self._safe_after(0, self._set_progress, 0, status_text)
             if queue_owned:
@@ -653,7 +660,7 @@ class UIBatchWorkerMixin:
             except Exception:
                 pass
             if queue_owned and hasattr(self, "_set_progress_for_task"):
-                self._safe_after(0, self._set_progress_for_task, task_id, 0, "Ошибка")
+                self._safe_after(0, self._set_progress_for_task, task_id, 0, "Ошибка", *progress_scope)
             else:
                 self._safe_after(0, self._set_progress, 0, "Ошибка")
             if queue_owned and hasattr(self, "_on_task_worker_crashed"):
