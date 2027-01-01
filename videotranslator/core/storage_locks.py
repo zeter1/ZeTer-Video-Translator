@@ -45,6 +45,8 @@ def _check_path(path: Path, *, file: bool = False):
 class QueueMigrationLocks:
     """Acquire legacy queue locks in deterministic order; release all on failure.
 
+    Each scope is single-use, including failed acquisitions. A retry requires a
+    fresh scope and a fresh inventory; stale references cannot regain ownership.
     May create the legacy lock-only scaffold in explicitly supplied roots.
     Never remove lock files: unlinking a held inode could permit a second owner.
     Requires a trusted local directory hierarchy, not hostile path-race safety.
@@ -67,10 +69,12 @@ class QueueMigrationLocks:
                 if root.is_relative_to(other) or other.is_relative_to(root):
                     raise StorageLockError('Overlapping queue roots')
         self._locks = {}
+        self._used = False
 
     def __enter__(self):
-        if self._locks:
-            raise StorageLockError('Queue migration lock scope already active')
+        if self._used:
+            raise StorageLockError('Queue migration lock scope cannot be reused')
+        self._used = True
         try:
             for root in self.roots:
                 path = queue_lock_path(root)
