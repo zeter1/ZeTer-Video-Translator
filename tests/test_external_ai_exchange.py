@@ -81,6 +81,35 @@ class ExchangeTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             publish(s, dest)
 
+    def test_import_coverage_all_twelve_parts_and_missing(self):
+        s = prepare(*self.job(12), 0, Profile(rows=1, reserve=0))
+        answers = list(self.answers(s))
+        self.assertEqual(len(answers), 12)
+        files = []
+        for i, answer in enumerate(answers):
+            f = self.root / f"ответ {i+1:02}.json"
+            f.write_bytes(self.raw(answer))
+            files.append(f)
+        pv = preview(self.jobs, files[::-1])
+        self.assertEqual(len(pv.details), 12)
+        self.assertIn("ответ 12.json", pv.details[0])
+        self.assertIn("12 из 12", "\n".join(pv.coverage_details()))
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from videotranslator.ui.qwen import Panel
+        panel = SimpleNamespace(app=SimpleNamespace(_problem=Mock()), owner=object())
+        with patch("videotranslator.ui.qwen.messagebox.askyesno", return_value=False) as dialog:
+            Panel.accept(panel, pv)
+        message = dialog.call_args.args[1]
+        for file in files:
+            self.assertIn(file.name, message)
+        self.assertIn("12 из 12", message)
+        incomplete = preview(self.jobs, [f for i, f in enumerate(files) if i not in (2, 9)])
+        summary = "\n".join(incomplete.coverage_details())
+        self.assertIn("10 из 12", summary)
+        self.assertIn("3, 10", summary)
+        self.assertFalse(s.translations)
+
     def test_bulk_restart(self):
         a, b = self.job(), self.job()
         files = []

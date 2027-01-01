@@ -4,11 +4,45 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from videotranslator.pipeline.tts_generate import TTSGenerateMixin
+from videotranslator.pipeline.tts_generate import TTSGenerateMixin, SelectedEdgeRecoveryBudget
 from videotranslator.network.guard import NetworkStormGuard
 
 
 class SelectedEdgeRetryTests(unittest.TestCase):
+    def test_budget_counts_outage_once_and_reduces_concurrency(self):
+        now = [0.0]
+        budget = SelectedEdgeRecoveryBudget(limit=10, clock=lambda: now[0])
+        self.assertTrue(budget.try_enter())
+        self.assertTrue(budget.try_enter())
+        budget.failure()
+        budget.leave()
+        self.assertFalse(budget.try_enter())
+        budget.leave()
+        self.assertTrue(budget.try_enter())
+        budget.leave()
+        now[0] = 4
+        budget.failure()
+        self.assertEqual(budget.remaining(), 6)
+        budget.recovered()
+        now[0] = 100
+        self.assertEqual(budget.remaining(), 6)
+        budget.failure()
+        now[0] = 106
+        self.assertEqual(budget.remaining(), 0)
+        self.assertFalse(budget.try_enter())
+
+    def test_exhausted_budget_prevents_new_network_requests(self):
+        h = Mock()
+        now = [0.0]
+        budget = SelectedEdgeRecoveryBudget(limit=5, clock=lambda: now[0])
+        h._selected_edge_recovery_budget = budget
+        budget.failure()
+        now[0] = 5
+        self.assertIsNone(TTSGenerateMixin._retry_selected_edge(
+            h, "test", "unused", "voice", 0, 9, "+0%", "ru", "hash", "key"))
+        h._run_edge_tts.assert_not_called()
+        h.tts_cache.store.assert_not_called()
+
     def test_retries_selected_voice_and_caches_only_success(self):
         with tempfile.TemporaryDirectory() as temp:
             path = str(Path(temp) / "audio.mp3")

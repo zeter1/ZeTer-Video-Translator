@@ -92,6 +92,23 @@ def calc_quality_slot(segments: list, index: int, video_dur: float) -> tuple[flo
     return spoken_slot, target_slot, hard_slot
 
 
+def distribute_long_pause(at, duration, segment, speech_end):
+    """Spread long freezes only within a sufficiently wide original speech gap.
+
+    Preserve total inserted time and the next phrase's original sync anchor.
+    No scene detection, interpolation or modification of translated text.
+    """
+    gap = at - speech_end
+    count = 1
+    if duration >= 2.0 and gap >= 1.0:
+        count = min(3, 1 + int((gap - .15) / .45), int(duration / max(.8, MIN_INSERTED_PAUSE)))
+        count = max(1, count)
+    return [{"at": at - .45 * (count - 1 - index),
+             "duration": duration / count, "segments": [segment],
+             "natural_gap_used": max(0.0, gap)}
+            for index in range(count)]
+
+
 def pause_frame_counts(pauses, fps):
     """Round absolute accumulated pause time, bounding drift to half a frame."""
     counts = []

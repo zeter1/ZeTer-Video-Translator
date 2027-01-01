@@ -30,7 +30,8 @@ class FinalSaveFailureTests(unittest.TestCase):
                 with self.assertRaises(final_video.FinalVideoSaveError) as raised:
                     final_video.assemble_final_video(ffmpeg, ffprobe, str(source), str(voice),
                                                      str(output), directory, 2., False, 0)
-            self.assertEqual(runner.call_count, 1)
+            self.assertEqual(runner.call_count, 3)  # source decode, encode, candidate decode
+            self.assertEqual(sum("-xerror" in call.args[0] for call in runner.call_args_list), 2)
             self.assertEqual(output.read_bytes(), b'existing user file')
             candidate = raised.exception.candidate_path
             self.assertTrue(final_video.output_has_video_and_audio(ffprobe, candidate, expected_duration=2.))
@@ -87,6 +88,7 @@ class FinalSaveFailureTests(unittest.TestCase):
             }
             pause_total = 117.597
             with mock.patch.object(final_video, 'probe_media_timing', return_value=source_timing), \
+                 mock.patch.object(final_video, 'verify_decoded_media', return_value={'valid': True, 'reason': 'ok'}), \
                  mock.patch.object(final_video, 'run_subprocess', side_effect=encode) as runner, \
                  mock.patch.object(final_video, 'output_has_video_and_audio', side_effect=validate), \
                  mock.patch.object(final_video, 'make_filter_script_for_pauses', return_value='filter.txt'), \
@@ -133,7 +135,8 @@ class FinalSaveFailureTests(unittest.TestCase):
                 path.write_bytes(b'validated candidate')
                 candidates.append(path)
                 return subprocess.CompletedProcess(cmd, 0, '', '')
-            with mock.patch.object(final_video, 'run_subprocess', side_effect=encode) as runner, \
+            with mock.patch.object(final_video, 'verify_decoded_media', return_value={'valid': True, 'reason': 'ok'}), \
+ mock.patch.object(final_video, 'run_subprocess', side_effect=encode) as runner, \
                  mock.patch.object(final_video, 'output_has_video_and_audio', return_value=True), \
                  mock.patch.object(final_video, 'make_filter_script_for_pauses', return_value='filter.txt'), \
                  mock.patch.object(final_video, 'final_video_encoder_attempts', return_value=[

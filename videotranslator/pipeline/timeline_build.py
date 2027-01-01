@@ -6,19 +6,21 @@ from videotranslator.core.compat_bridge import call_legacy_override
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import traceback
 from collections import Counter
 from videotranslator.tts.pronunciation import russian_speech
 from videotranslator.translation.context import concise_speech
 import os
 from videotranslator.config import MIN_INSERTED_PAUSE, PAUSE_FINISH_MARGIN, TTS_CACHE_SCHEMA_VERSION, TTS_FINAL_VOICE_REPAIR_MAX_SEGMENTS, TTS_PREPARED_CACHE_SCHEMA_VERSION, TTS_PREPARE_WORKERS
 from videotranslator.core.cancel import CancelledError
-from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain
+from videotranslator.core.diagnostics import classify_exception, compact_exception, exception_chain, redact_diagnostic_text
 from videotranslator.core.timefmt import fmt_time
 from videotranslator.config import voice_artifact_version
 from videotranslator.media.audio import calc_audio_work_timeout, master_neutral_voice_audio, master_voice_audio as _legacy_master_voice_audio, sample_voice_audio_metrics
 from videotranslator.media.process import run_subprocess as _legacy_run_subprocess
 from videotranslator.network.http import progressive_retry_delay
-from videotranslator.sync.pause import calc_quality_slot, merge_nearby_pause_plan, normalize_tts_text, sanitize_pause_plan
+from videotranslator.pipeline.tts_generate import SelectedEdgeRecoveryBudget
+from videotranslator.sync.pause import calc_quality_slot, merge_nearby_pause_plan, normalize_tts_text, sanitize_pause_plan, distribute_long_pause
 
 
 def master_voice_audio(*args, **kwargs):
@@ -79,6 +81,7 @@ class TimelineBuildMixin:
 # CODEX-PHASE TL1 PLAN_JOBS — derive per-segment timing slots
         is_russian = self.target_info.get("code") == "ru"
         self._voice_mode = self.audio_settings.get("voice_mode", "auto") if is_russian else "auto"
+        self._selected_edge_recovery_budget = SelectedEdgeRecoveryBudget()
         self._locked_piper = ""
         if self._voice_mode == "piper":
             self._locked_piper = self.audio_settings.get("preferred_piper_voice") or "piper-dmitri-ru"
@@ -138,6 +141,11 @@ class TimelineBuildMixin:
                 raise
             except Exception as exc:
                 self.log(f"      Не удалось подготовить первую фразу ({type(exc).__name__})")
+                self._problem("tts_first_segment_failed", level="warning", tts_segment_index=i,
+                              voice=voice, exception={"type": type(exc).__name__,
+                              "category": classify_exception(exc), "message": compact_exception(exc, max_len=1000),
+                              "chain": exception_chain(exc),
+                              "traceback": redact_diagnostic_text(traceback.format_exc())})
                 if prefer_local:
                     self._voice_mode = "auto"
                 first = (None, 0.0, {})
@@ -190,6 +198,7 @@ class TimelineBuildMixin:
                             "category": classify_exception(exc),
                             "message": compact_exception(exc, max_len=1000),
                             "chain": exception_chain(exc),
+                            "traceback": redact_diagnostic_text(traceback.format_exc()),
                         },
                     )
 
@@ -263,6 +272,7 @@ class TimelineBuildMixin:
                             "category": classify_exception(exc),
                             "message": compact_exception(exc, max_len=1000),
                             "chain": exception_chain(exc),
+                            "traceback": redact_diagnostic_text(traceback.format_exc()),
                         },
                     )
                 if failed_this_attempt:
@@ -473,6 +483,11 @@ class TimelineBuildMixin:
         max_speed = 1.0
         voice_metrics_count = spectral_changes = 0
         previous_metrics = {}
+        speech_ends = []
+        last_speech_end = 0.0
+        for segment in segments:
+            last_speech_end = max(last_speech_end, float(segment["end"]))
+            speech_ends.append(last_speech_end)
         for job in jobs:
             zero_index, i, seg, _text, start, end, spoken_slot, _target_slot, hard_slot = job
             final_path, tts_dur, stats = prepared.get(i, (None, 0.0, {}))
@@ -504,12 +519,13 @@ class TimelineBuildMixin:
             pause_extra = max(0.0, (tts_dur + PAUSE_FINISH_MARGIN) - hard_slot)
             if pause_extra >= MIN_INSERTED_PAUSE:
                 freeze_at_original = min(float(video_dur), shifted_start - accumulated_pause + hard_slot)
-                pause_plan.append({
-                    "at": freeze_at_original,
-                    "duration": pause_extra,
-                    "segments": [i],
-                    "natural_gap_used": max(0.0, hard_slot - spoken_slot),
-                })
+                distributed = distribute_long_pause(freeze_at_original, pause_extra, i,
+                                                    speech_ends[zero_index])
+                pause_plan.extend(distributed)
+                if len(distributed) > 1:
+                    self._problem("pause_long_gap_split", stage="tts", tts_segment_index=i,
+                                  original_start_sec=round(start, 3), original_end_sec=round(end, 3),
+                                  pause_extra_sec=round(pause_extra, 3), insertions=len(distributed))
                 accumulated_pause += pause_extra
 
             metrics = sample_voice_audio_metrics(final_path)

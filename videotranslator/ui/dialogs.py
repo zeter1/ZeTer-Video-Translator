@@ -49,7 +49,9 @@ def _exists(window):
 def _open(method, kind, title, message, parent=None, **kw):
     root = getattr(tk, "_default_root", None)
     view = getattr(root, "_vt_desktop", None)
-    if not view or view.closed:
+    desktop = bool(view and not view.closed)
+    import_dialog = method == "askyesno" and title == "Импорт перевода"
+    if not desktop and not import_dialog:
         if parent is not None:
             kw["parent"] = parent
         return getattr(native, method)(title, message, **kw)
@@ -62,14 +64,14 @@ def _open(method, kind, title, message, parent=None, **kw):
     popup = tk.Toplevel(owner, bg=p.line)
     popup.withdraw()
     popup.title(str(title))
-    popup.overrideredirect(True)
+    popup.overrideredirect(desktop)
     if owner.state() == "iconic":
         owner.deiconify()
     if owner.winfo_viewable():
         popup.transient(owner)
     popup._zeter_prompt = kind
     screen_w, screen_h = root.winfo_screenwidth(), root.winfo_screenheight()
-    width = min(492, screen_w - 40)
+    width = min(820 if import_dialog else 492, screen_w - 40)
     chosen = False
     def done(accepted):
         nonlocal chosen
@@ -112,7 +114,7 @@ def _open(method, kind, title, message, parent=None, **kw):
     popup.bind("<Return>", lambda event: done(event.widget is accept))
     popup.protocol("WM_DELETE_WINDOW", lambda: done(False))
     popup.geometry(f"{width}x260")
-    probe = tk.Label(panel, text=message, font=text["font"], wraplength=width-59, justify="left")
+    probe = tk.Label(panel, text=message if not import_dialog else "", font=text["font"], wraplength=width-59, justify="left")
     popup.update_idletasks()
     # Measure the actual wrapped content at this DPI, with a scrollbar for long diagnostics.
     import tkinter.font as tkfont
@@ -123,7 +125,9 @@ def _open(method, kind, title, message, parent=None, **kw):
     probe.destroy()
     desired = max(2, rows)*line + head.winfo_reqheight()+buttons.winfo_reqheight()+78
     height = min(desired, max(180, int(screen_h*.72)))
-    if desired > height:
+    if import_dialog:
+        height = max(180, int(screen_h * .72))
+    if import_dialog or desired > height:
         scroll = ttk.Scrollbar(body, orient="vertical", command=text.yview, style="Z.Vertical.TScrollbar")
         text.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
@@ -140,19 +144,19 @@ def _open(method, kind, title, message, parent=None, **kw):
     if owner.attributes("-topmost"):
         popup.attributes("-topmost", True)
     previous = owner.grab_current()
-    was_disabled = owner.attributes("-disabled")
+    was_disabled = owner.attributes("-disabled") if desktop else False
     try:
         popup.deiconify()
         popup.update_idletasks()
-        try:
-            _attach_native_owner(popup, owner)
-        except (OSError, tk.TclError):
-            # Never disable a window behind an unowned prompt. Fall back to
-            # Tk's platform dialog with explicit parent and the same result.
-            popup.destroy()
-            return getattr(native, method)(title, message, parent=owner, **kw)
-        owner.attributes("-disabled", True)
-        rounded(popup, width, height)
+        if desktop:
+            try:
+                _attach_native_owner(popup, owner)
+            except (OSError, tk.TclError):
+                # Never disable a window behind an unowned prompt.
+                popup.destroy()
+                return getattr(native, method)(title, message, parent=owner, **kw)
+            owner.attributes("-disabled", True)
+            rounded(popup, width, height)
         popup.lift()
         popup.grab_set()
         focus.focus_force()
@@ -160,8 +164,9 @@ def _open(method, kind, title, message, parent=None, **kw):
     finally:
         if _exists(popup):
             popup.destroy()
-        if not view.app._closing and _exists(owner):
-            owner.attributes("-disabled", was_disabled)
+        if _exists(owner) and (not desktop or not view.app._closing):
+            if desktop:
+                owner.attributes("-disabled", was_disabled)
             if previous is not None and _exists(previous):
                 previous.grab_set()
     return chosen if ask else "ok"

@@ -606,9 +606,15 @@ class Panel:
             partial=pv.partial, conflicts=len(pv.conflicts), invalid_count=len(pv.errors))
         summary = (f"Новых строк: {sum(map(len,pv.changes.values()))}. Повторов: {pv.repeated}. "
                    f"Частичных ответов: {pv.partial}. Конфликтов: {len(pv.conflicts)}. Ошибок: {len(pv.errors)}.")
-        details = "\n".join((pv.errors+pv.details)[:6])
-        if not messagebox.askyesno("Импорт перевода", summary+"\n"+details+
-                "\nПрименить корректные строки? Неполные переводы сохранятся как частичные.", parent=self.owner):
+        coverage = pv.coverage_details()
+        lines = [summary, f"Корректных ответов: {len(pv.details)}. Ошибочных записей: {len(pv.errors)}."]
+        if coverage:
+            lines.extend(["", "Полнота после импорта без разрешения конфликтов:", *coverage])
+        if pv.errors:
+            lines.extend(["", "Ошибки:", *pv.errors])
+        lines.extend(["", "Все проверенные ответы:", *pv.details, "",
+                      "Применить корректные строки? Неполные переводы сохранятся как частичные."])
+        if not messagebox.askyesno("Импорт перевода", "\n".join(lines), parent=self.owner):
             return
         resolutions = {}
         for key, choices in pv.conflicts.items():
