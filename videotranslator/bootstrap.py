@@ -4,7 +4,9 @@ import tkinter as tk
 from tkinter import messagebox
 
 from videotranslator.core.instance_lock import ApplicationInstanceAlreadyRunning, ApplicationInstanceLock
-from videotranslator.core.storage_startup import find_startup_transaction_blockers
+from videotranslator.core.storage_startup import (
+    find_startup_transaction_blockers, select_startup_queue, verify_startup_queue)
+from videotranslator.core.paths import pin_legacy_queue, release_legacy_queue
 from videotranslator.diagnostics.file_logger import FileLogger
 from videotranslator.diagnostics.problem_logger import ProblemLogger
 from videotranslator.ui.app import App
@@ -63,16 +65,42 @@ def _block_unresolved_migration():
     return True
 
 
+def _show_queue_selection_error(exc):
+    notice_root = None
+    try:
+        notice_root = tk.Tk()
+        notice_root.withdraw()
+        messagebox.showerror(
+            "Требуется выбор очереди переводов",
+            "Безопасный запуск очереди заблокирован.\n\n"
+            f"{exc}\n\nНе удаляйте старые данные. Переводы не открыты и не перенесены.",
+            parent=notice_root)
+    except Exception:
+        pass
+    finally:
+        try:
+            if notice_root is not None:
+                notice_root.destroy()
+        except Exception:
+            pass
+
+
 def main():
-    # The legacy instance-lock constructor may create a checkpoint scaffold.
-    # Check before it and repeat after acquiring the lock, before App.
+    # Check migration artifacts before any queue scaffold, then select the
+    # actual retained legacy queue and acquire its exact compatible OS lock.
     if _block_unresolved_migration():
         return
     startup_logger = None
     startup_problem_logger = None
     app = None
     root = None
-    instance_lock = ApplicationInstanceLock()
+    queue_binding = None
+    try:
+        selection = select_startup_queue()
+        instance_lock = ApplicationInstanceLock(selection.lock_path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        _show_queue_selection_error(exc)
+        return
     try:
         instance_lock.acquire()
     except ApplicationInstanceAlreadyRunning:
@@ -99,13 +127,23 @@ def main():
             except Exception:
                 pass
         return
+    except (OSError, RuntimeError, ValueError) as exc:
+        _show_queue_selection_error(exc)
+        return
     try:
         if _block_unresolved_migration():
             return
+        try:
+            verify_startup_queue(selection, instance_lock)
+            queue_binding = pin_legacy_queue(selection.translated)
+        except (OSError, RuntimeError, ValueError) as exc:
+            _show_queue_selection_error(exc)
+            return
         root = tk.Tk()
         app = App(root)
-        # Observed lock location at startup, not authorization to switch roots.
-        app._storage_queue_lock_path = getattr(instance_lock, "path", None)
+        # Retained legacy queue only; other category owners are not migrated.
+        app._storage_queue_lock_path = instance_lock.path
+        app._storage_queue_selection_reason = selection.reason
         root.mainloop()
     except Exception as exc:
         try:
@@ -145,3 +183,6 @@ def main():
         except Exception:
             pass
         _release_after_worker_exit(app, instance_lock)
+        # If joining a live worker failed, keep the binding as well as the lock.
+        if queue_binding is not None:
+            release_legacy_queue(queue_binding)

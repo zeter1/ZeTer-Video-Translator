@@ -179,13 +179,61 @@ def get_problem_logs_dir() -> Path:
     return _get_runtime_subdir("Логи проблем")
 
 
+@dataclass(frozen=True)
+class _LegacyQueueBinding:
+    translated: Path
+    checkpoints: Path
+    translated_identity: os.stat_result
+    checkpoints_identity: os.stat_result
+
+    def checked(self):
+        for path, identity in ((self.translated, self.translated_identity),
+                               (self.checkpoints, self.checkpoints_identity)):
+            _validated_storage_path(path)
+            if not os.path.samestat(path.lstat(), identity):
+                raise OSError("Active queue directory identity changed")
+        return self
+
+
+_legacy_queue_binding: _LegacyQueueBinding | None = None
+
+
+def pin_legacy_queue(translated: Path) -> _LegacyQueueBinding:
+    """Bootstrap only: bind already selected directories under the held lock.
+
+    No migration or root creation here. Once bound, a failed directory check
+    never redirects a caller into another queue.
+    """
+    global _legacy_queue_binding
+    if _legacy_queue_binding is not None:
+        raise RuntimeError("Runtime queue is already bound")
+    translated = _validated_storage_path(translated)
+    checkpoints = _validated_storage_path(translated / "Контрольные точки")
+    binding = _LegacyQueueBinding(translated, checkpoints, translated.lstat(), checkpoints.lstat())
+    binding.checked()
+    _legacy_queue_binding = binding
+    return binding
+
+
+def release_legacy_queue(binding: _LegacyQueueBinding) -> None:
+    """Bootstrap releases only its own binding, after the worker/lock lifetime."""
+    global _legacy_queue_binding
+    if _legacy_queue_binding is not binding:
+        raise RuntimeError("Runtime queue binding does not belong to this caller")
+    _legacy_queue_binding = None
+
+
 def get_translated_texts_dir() -> Path:
     """Папка готовых переводов/checkpoints с writable fallback."""
+    if _legacy_queue_binding is not None:
+        return _legacy_queue_binding.checked().translated
     return _get_runtime_subdir("translated_texts")
 
 
 def get_translation_checkpoints_dir() -> Path:
     """Контрольные точки перевода, чтобы сетевой сбой не обнулял долгую работу."""
+    if _legacy_queue_binding is not None:
+        return _legacy_queue_binding.checked().checkpoints
     checkpoint_dir = get_translated_texts_dir() / "Контрольные точки"
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     return checkpoint_dir

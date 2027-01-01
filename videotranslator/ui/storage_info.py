@@ -37,9 +37,17 @@ def show(app):
     frame.pack(fill="both", expand=True)
     configured = bool(str(os.environ.get("VIDEO_TRANSLATOR_RUNTIME_DIR") or "").strip())
     reason = ("Задан VIDEO_TRANSLATOR_RUNTIME_DIR; отдельные исторические владельцы сохраняют свои пути."
-              if configured else "Действует прежний выбор папки отдельно для каждой категории; причина fallback ранее не сохранялась.")
+              if configured else "Остальные категории используют прежние правила; причины их fallback не сохранялись.")
     ttk.Label(frame, text="Текущий режим: прежнее раздельное хранение. Единый корень ещё не активирован.",
               wraplength=900).pack(fill="x")
+    queue_reason = {
+        "existing_legacy_queue": "Очередь закреплена в найденной существующей папке.",
+        "explicit_override": "Очередь закреплена в явно заданной папке.",
+        "portable_queue": "Новая очередь закреплена рядом с программой.",
+        "fallback_queue": "Очередь закреплена в резервной папке: папка рядом с программой недоступна для записи.",
+    }.get(getattr(app, "_storage_queue_selection_reason", None))
+    if queue_reason:
+        reason += " " + queue_reason
     ttk.Label(frame, text=reason, wraplength=900).pack(fill="x", pady=(3, 8))
     ttk.Label(frame, text="Фактические пути и известные места показаны отдельно. Размеры могут пересекаться. "
               "Предпросмотр не проверяет пригодность для переноса и ничего не копирует.",

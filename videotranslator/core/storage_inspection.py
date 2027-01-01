@@ -52,6 +52,7 @@ def storage_locations(*, program_dir, known_roots, config_file=None, models_root
     if tinyasr_dir is not None:
         add("Node.js (частный)", Path(tinyasr_dir).parent / "nodejs", "Действующее правило ASR")
     if queue_lock_path is not None:
+        add("Переводы", Path(queue_lock_path).parent.parent, "Фактическая очередь")
         add("Контрольные точки", Path(queue_lock_path).parent, "Блокировка очереди при запуске")
     add("Журнал проблем", logs_root, "Текущий логгер")
 

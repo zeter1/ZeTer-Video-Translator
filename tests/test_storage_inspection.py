@@ -28,6 +28,8 @@ class StorageInspectionTests(unittest.TestCase):
         self.assertEqual("Блокировка очереди при запуске",
                          next(row.role for row in rows if row.path == lock.parent))
         self.assertEqual(1, sum(row.path == lock.parent for row in rows))
+        self.assertEqual("Фактическая очередь",
+                         next(row.role for row in rows if row.path == lock.parent.parent))
         self.assertTrue(any(row.path == old / "translated_texts" and "просмотр" in row.role for row in rows))
         self.assertFalse(any(row.path == old for row in rows))
         self.assertFalse(next(row.measure for row in rows if row.path == app))

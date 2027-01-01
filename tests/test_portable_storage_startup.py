@@ -1,10 +1,15 @@
 """Fail-closed pre-App startup barrier, using only synthetic temporary data."""
 from pathlib import Path
+import os
 import tempfile
 import unittest
 from unittest import mock
 
-from videotranslator.core.storage_startup import find_startup_transaction_blockers, StorageStartupBlocker
+from videotranslator.core.storage_startup import (
+    find_startup_transaction_blockers, StorageStartupBlocker,
+    select_startup_queue, verify_startup_queue, LegacyQueueSelection, LegacyQueueSelectionError)
+from videotranslator.core import paths
+from videotranslator.core.instance_lock import ApplicationInstanceLock
 
 
 class StorageStartupTests(unittest.TestCase):
@@ -73,6 +78,8 @@ class StorageStartupTests(unittest.TestCase):
         blocker = StorageStartupBlocker(self.root, "pending")
         with mock.patch.object(bootstrap, "find_startup_transaction_blockers",
                                side_effect=[(), (blocker,)]), \
+                mock.patch.object(bootstrap, "select_startup_queue",
+                                  return_value=LegacyQueueSelection(self.root, "portable_queue", (self.root,), None)), \
                 mock.patch.object(bootstrap.tk, "Tk"), \
                 mock.patch.object(bootstrap.messagebox, "showerror") as warning, \
                 mock.patch.object(bootstrap, "ApplicationInstanceLock") as lock, \
@@ -108,6 +115,118 @@ class StorageStartupTests(unittest.TestCase):
         candidate.write_bytes(b"keep")
         self.assertEqual(1, len(find_startup_transaction_blockers([candidate])))
         self.assertEqual(b"keep", candidate.read_bytes())
+
+class LegacyQueueStartupTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.program = self.root / "Программа"
+        self.fallback = self.root / "fallback"
+        self.override = self.root / "override"
+        self.enterContext(mock.patch.object(paths, "get_program_dir", return_value=self.program))
+        self.enterContext(mock.patch.object(paths, "_default_runtime_root", return_value=self.fallback))
+        self.enterContext(mock.patch.dict(os.environ, {"VIDEO_TRANSLATOR_RUNTIME_DIR": ""}))
+
+    def queue_data(self, root, contents=b"old task"):
+        path = root / "translated_texts" / "Контрольные точки" / "translation_tasks.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+        return path
+
+    def test_existing_fallback_selected_and_bound_without_silent_switch(self):
+        task = self.queue_data(self.fallback)
+        selection = select_startup_queue()
+        self.assertEqual(self.fallback, selection.root)
+        self.assertEqual("existing_legacy_queue", selection.reason)
+        self.assertFalse(self.program.exists())
+        with ApplicationInstanceLock(selection.lock_path) as lock:
+            verify_startup_queue(selection, lock)
+            binding = paths.pin_legacy_queue(selection.translated)
+            try:
+                with mock.patch.dict(os.environ, {"VIDEO_TRANSLATOR_RUNTIME_DIR": str(self.override)}), \
+                        mock.patch.object(paths, "_directory_is_writable", side_effect=AssertionError("re-probe")):
+                    self.assertEqual(task.parent, paths.get_translation_checkpoints_dir())
+                    self.assertEqual(task.parent.parent, paths.get_translated_texts_dir())
+            finally:
+                paths.release_legacy_queue(binding)
+        self.assertEqual(b"old task", task.read_bytes())
+        self.assertFalse(self.program.exists())
+        self.assertFalse(self.override.exists())
+
+    def test_conflict_requires_existing_explicit_choice_not_empty_override(self):
+        first = self.queue_data(self.program, b"one")
+        second = self.queue_data(self.fallback, b"two")
+        with self.assertRaises(LegacyQueueSelectionError):
+            select_startup_queue()
+        with mock.patch.dict(os.environ, {"VIDEO_TRANSLATOR_RUNTIME_DIR": str(self.override)}):
+            with self.assertRaises(LegacyQueueSelectionError):
+                select_startup_queue()
+        self.assertFalse(self.override.exists())
+        with mock.patch.dict(os.environ, {"VIDEO_TRANSLATOR_RUNTIME_DIR": str(self.fallback)}):
+            choice = select_startup_queue()
+            self.assertEqual((self.fallback, "explicit_override"), (choice.root, choice.reason))
+            with ApplicationInstanceLock(choice.lock_path) as lock:
+                verify_startup_queue(choice, lock)
+        self.assertEqual(b"one", first.read_bytes())
+        self.assertEqual(b"two", second.read_bytes())
+
+    def test_existing_unwritable_queue_does_not_create_new_queue(self):
+        task = self.queue_data(self.fallback)
+        with mock.patch.object(paths, "_directory_is_writable", return_value=False):
+            with self.assertRaises(LegacyQueueSelectionError):
+                select_startup_queue()
+        self.assertEqual(b"old task", task.read_bytes())
+        self.assertFalse(self.program.exists())
+
+    def test_clean_fallback_and_new_alternate_state_detected_after_lock(self):
+        probe = paths._directory_is_writable
+        with mock.patch.object(paths, "_directory_is_writable",
+                               side_effect=lambda p: False if p.is_relative_to(self.program) else probe(p)):
+            choice = select_startup_queue()
+        self.assertEqual((self.fallback, "fallback_queue"), (choice.root, choice.reason))
+        with ApplicationInstanceLock(choice.lock_path) as lock:
+            verify_startup_queue(choice, lock)
+            task = self.queue_data(self.program)
+            with self.assertRaises(LegacyQueueSelectionError):
+                verify_startup_queue(choice, lock)
+        self.assertEqual(b"old task", task.read_bytes())
+        self.assertFalse((choice.lock_path.parent / "translation_tasks.json").exists())
+
+    def test_lost_bound_directory_is_not_recreated_or_redirected(self):
+        translated = self.program / "translated_texts"
+        checkpoints = translated / "Контрольные точки"
+        checkpoints.mkdir(parents=True)
+        binding = paths.pin_legacy_queue(translated)
+        try:
+            checkpoints.rename(translated / "retained")
+            with self.assertRaises(OSError):
+                paths.get_translation_checkpoints_dir()
+            self.assertFalse(checkpoints.exists())
+            self.assertFalse(self.fallback.exists())
+        finally:
+            paths.release_legacy_queue(binding)
+
+    def test_bootstrap_pins_before_app_and_releases_after_mainloop(self):
+        from videotranslator import bootstrap
+        task = self.queue_data(self.fallback)
+        app = mock.Mock()
+        app._worker_thread = None
+        def construct(root):
+            self.assertEqual(task.parent, paths.get_translation_checkpoints_dir())
+            return app
+        with mock.patch.object(bootstrap, "find_startup_transaction_blockers", return_value=()), \
+                mock.patch.object(bootstrap.tk, "Tk"), \
+                mock.patch.object(bootstrap, "App", side_effect=construct) as factory:
+            bootstrap.main()
+        factory.assert_called_once()
+        self.assertEqual("existing_legacy_queue", app._storage_queue_selection_reason)
+        self.assertEqual(task.parent / ".application.lock", app._storage_queue_lock_path)
+        self.assertIsNone(paths._legacy_queue_binding)
+        with ApplicationInstanceLock(app._storage_queue_lock_path):
+            pass
+        self.assertFalse(self.program.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
