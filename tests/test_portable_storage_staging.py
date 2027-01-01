@@ -113,6 +113,78 @@ os._exit(0)
         self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), result.files[0].sha256)
         self.assertEqual([copy], list(result.directory.iterdir()))
 
+    def test_windows_path_and_handle_ctime_are_separate(self):
+        from videotranslator.core.storage_staging import _require_open_signature, _require_signature
+        # Same identity, size, mtime and birthtime; Windows APIs can expose
+        # different ctime semantics (CPython issue #157671).
+        path_signature = (1, 2, 0o100644, 10, 100, 90, 90)
+        handle_signature = (1, 2, 0o100644, 10, 100, 110, 90)
+        _require_open_signature(handle_signature, path_signature, windows=True)
+        for index in (0, 1, 2, 3, 4, 6):
+            with self.subTest(field=index):
+                changed = list(handle_signature)
+                changed[index] += 1
+                with self.assertRaises(StagingError):
+                    _require_open_signature(tuple(changed), path_signature, windows=True)
+        with self.assertRaises(StagingError):
+            _require_open_signature(handle_signature, path_signature, windows=False)
+        # Within each observation API ctime must still be stable.
+        with self.assertRaisesRegex(StagingError, "ctime_ns"):
+            _require_signature(handle_signature, path_signature, "Same API change")
+        with self.assertRaises(StagingError):
+            _require_open_signature((1, 0, *handle_signature[2:]),
+                                    (1, 0, *path_signature[2:]), windows=True)
+
+    def test_queue_stage_excludes_only_held_exact_lock(self):
+        from videotranslator.core.storage_locks import QueueMigrationLocks
+        root = self.root / "runtime"
+        queue = root / "translated_texts"
+        with QueueMigrationLocks([root]) as scope:
+            lock = scope.owned_lock_path(root)
+            payload = lock.parent / "translation_tasks.json"
+            payload.write_bytes(b'{"tasks":[]}')
+            with self.assertRaises(StagingError):
+                stage_directory(queue, self.staging, reserve_bytes=0)
+            result = stage_directory(queue, self.staging, reserve_bytes=0, queue_locks=scope)
+            self.assertEqual(payload.read_bytes(),
+                             (result.directory / payload.relative_to(queue)).read_bytes())
+            self.assertFalse((result.directory / lock.relative_to(queue)).exists())
+            self.assertEqual(lock, scope.owned_lock_path(root))
+            foreign = queue / ".application.lock"
+            foreign.write_bytes(b"foreign")
+            with self.assertRaises(StagingError):
+                stage_directory(queue, self.staging, reserve_bytes=0, queue_locks=scope)
+            foreign.unlink()
+        with self.assertRaises(StagingError):
+            stage_directory(queue, self.staging, reserve_bytes=0, queue_locks=scope)
+        self.assertTrue(lock.exists())
+
+    def test_queue_stage_rejects_nonqueue_source_and_unheld_root(self):
+        from videotranslator.core.storage_locks import QueueMigrationLocks
+        with QueueMigrationLocks([self.root / "runtime"]) as scope:
+            with self.assertRaises(StagingError):
+                stage_directory(self.source, self.staging, reserve_bytes=0, queue_locks=scope)
+            other = self.root / "other" / "translated_texts"
+            other.mkdir(parents=True)
+            with self.assertRaises(StagingError):
+                stage_directory(other, self.staging, reserve_bytes=0, queue_locks=scope)
+        self.assertEqual([], list(self.staging.iterdir()))
+
+    def test_mutated_source_after_copy_is_rejected(self):
+        from videotranslator.core import storage_staging
+        path = self.source / "file"
+        path.write_bytes(b"abc")
+        original = storage_staging._copy_verified
+        def mutate(*args, **kwargs):
+            result = original(*args, **kwargs)
+            path.write_bytes(b"changed")
+            return result
+        with patch.object(storage_staging, "_copy_verified", side_effect=mutate):
+            with self.assertRaises(StagingError):
+                stage_directory(self.source, self.staging, reserve_bytes=0)
+        self.assertEqual([], list(self.staging.iterdir()))
+        self.assertEqual(b"changed", path.read_bytes())
+
     def test_invalid_sqlite_does_not_leave_stage(self):
         db = self.source / "broken.db"
         original = b"not a database"
