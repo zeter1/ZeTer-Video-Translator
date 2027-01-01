@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 import stat
 
+from videotranslator.core.storage_locks import QueueMigrationLocks
+
 
 @dataclass(frozen=True)
 class LegacyStorageEntry:
@@ -48,13 +50,25 @@ def discover_legacy_storage(
     *, destination: Path, program_dir: Path, fallback_dir: Path, home_dir: Path,
     runtime_override: Path | None = None, models_override: Path | None = None,
     selected_old_dir: Path | None = None,
+    queue_locks: QueueMigrationLocks | None = None,
 ) -> tuple[LegacyStorageEntry, ...]:
     """Enumerate only explicitly known legacy locations; never copy or delete.
 
     Multiple sources and occupied destinations require further review; no
     equivalence, integrity, ownership or safe-to-activate decision is made here.
     A configured models store is reported as retained, not a migration target.
+    With a live queue lock scope, ignore only its exact empty lock scaffolds.
+    Queue locks do not establish ownership of shared settings or models.
     """
+    raw_roots = (destination, program_dir, fallback_dir, runtime_override, selected_old_dir)
+
+    def verify_queue_scope():
+        if queue_locks is not None:
+            for root in raw_roots:
+                if root is not None:
+                    queue_locks.owned_lock_path(root)
+
+    verify_queue_scope()
     destination = Path(destination).expanduser().resolve()
     home = Path(home_dir).expanduser().resolve()
     roots = dict.fromkeys(Path(p).expanduser().resolve() for p in (
@@ -65,6 +79,12 @@ def discover_legacy_storage(
     entries = []
     seen = set()
 
+    def classify(path, *, directory, translated):
+        if translated and queue_locks is not None:
+            if queue_locks.is_empty_queue_scaffold(path.parent):
+                return "empty"
+        return _state(path, directory=directory, translated=translated)
+
     def add(source, target, category, *, directory=True, retained=False):
         if source == target and not retained:
             return
@@ -73,10 +93,10 @@ def discover_legacy_storage(
             return
         seen.add(key)
         translated = category == "translated_texts"
-        source_state = _state(source, directory=directory, translated=translated)
+        source_state = classify(source, directory=directory, translated=translated)
         if source_state in {"missing", "empty"}:
             return
-        target_state = _state(target, directory=directory, translated=translated)
+        target_state = classify(target, directory=directory, translated=translated)
         entries.append(LegacyStorageEntry(source, target, category, source_state, target_state, retained))
 
     for root in roots:
@@ -99,4 +119,5 @@ def discover_legacy_storage(
             add(default_models, default_models, "legacy_models", retained=True)
     else:
         add(default_models, destination / "models", "models")
+    verify_queue_scope()
     return tuple(entries)
