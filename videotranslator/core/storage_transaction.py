@@ -1,6 +1,6 @@
-"""Private, restart-inspectable migration preparation.
+"""Private preparation and guarded, recoverable migration publication.
 
-This module never publishes to live destinations or selects a runtime root.
+Publication requires fresh application proof; this module never selects a runtime root.
 The caller must hold all real application writer locks and supply owner and
 schema verification. No default proof or automatic cleanup is provided.
 """
@@ -9,16 +9,18 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 import os
+import stat
 from pathlib import Path
 import tempfile
 
 from videotranslator.core.storage_locks import QueueMigrationLocks
 from videotranslator.core.storage_review import (
-    MigrationReview, _check_path, review_legacy_storage,
+    MigrationReview, _check_path, _review_one, _hash_source, _TARGETS, _overlap,
+    review_legacy_storage,
 )
 from videotranslator.core.storage_staging import (
     StagedFile, StagedDirectory, StagingError, stage_directory, stage_file,
-    stage_mixed_directory, verify_staged_directory,
+    stage_mixed_directory, verify_staged_directory, _checked_stat, _signature,
 )
 
 
@@ -234,13 +236,13 @@ def _read_manifest(root, staging_parent):
     data = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(data, dict) or type(data.get("version")) is not int or
             data["version"] != 1 or data.get("id") != root.name or
-            data.get("state") not in {"preparing", "blocked", "prepared"} or
+            data.get("state") not in {"preparing", "blocked", "prepared", "publishing", "committed"} or
             not isinstance(data.get("planned"), list) or not isinstance(data.get("stages"), list)):
         raise StagingError("Unsupported transaction journal")
     return root, data
 
 
-def _read_stages(root, data):
+def _read_stages(root, data, *, verify=True):
     if not data["planned"] or len(data["planned"]) != len(data["stages"]):
         raise StagingError("Incomplete transaction")
     names = {_MANIFEST}
@@ -267,7 +269,8 @@ def _read_stages(root, data):
         if any(not isinstance(p, str) or "\\" in p for p in dirs):
             raise StagingError("Invalid staged directories")
         result = StagedDirectory(root / name, tuple(files))
-        verify_staged_directory(result.directory, result.files, dirs)
+        if verify:
+            verify_staged_directory(result.directory, result.files, dirs)
         stages.append(result)
     if {p.name for p in root.iterdir()} != names:
         raise StagingError("Unexpected transaction contents")
@@ -315,3 +318,289 @@ def revalidate_prepared_migration(root: Path, entries, *, destination: Path,
         _validate_copy(item, stage, schema_validator)
         _owners(review, destination, queue_locks, owner_guard)
     return PreparedMigration(root, review)
+
+
+# Publication never releases a writer guard, removes originals, or authorizes
+# application activation. Move only disjoint, completely verified units.
+# A partial publication must be recovered before any application reads it.
+def _move_no_replace(source, target):
+    """Same-volume atomic rename, with no overwrite even for empty directories."""
+    import ctypes
+    if os.name == "nt":
+        from ctypes import wintypes
+        move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+        move.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+        move.restype = wintypes.BOOL
+        if not move(str(source), str(target), 0x8):
+            raise ctypes.WinError(ctypes.get_last_error())
+    else:
+        # POSIX rename() alone may replace an empty destination directory.
+        # Fail closed on systems without a no-replace rename primitive.
+        libc = ctypes.CDLL(None, use_errno=True)
+        move = getattr(libc, "renameat2", None)
+        if move is None:
+            raise StagingError("Atomic no-replace rename unavailable")
+        move.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                         ctypes.c_char_p, ctypes.c_uint)
+        move.restype = ctypes.c_int
+        if move(-100, os.fsencode(source), -100, os.fsencode(target), 1):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), str(target))
+    _sync_directory(source.parent)
+    _sync_directory(target.parent)
+
+
+@dataclass(frozen=True)
+class _PublishUnit:
+    source: Path
+    target: Path
+    directory: bool
+    files: tuple[StagedFile, ...]
+    dirs: tuple[str, ...]
+
+
+def _relative(value):
+    p = Path(value)
+    if (p.anchor or not p.parts or ".." in p.parts or
+            any(":" in c or "\\" in c or c.rstrip(" .") != c for c in p.parts)
+            or p.as_posix() != value):
+        raise StagingError("Invalid publication relative path")
+    return p
+
+
+def _publication_layout(review, stages, records, destination, queue_locks):
+    units, containers = [], {}
+    for item, stage, record in zip(review.items, stages, records, strict=True):
+        entry = item.entry
+        files = {_relative(f.relative_path): f for f in stage.files}
+        if len(files) != len(stage.files):
+            raise StagingError("Duplicate publication file")
+        dirs = {_relative(p) for p in record["directories"]}
+        if len(dirs) != len(record["directories"]) or dirs.intersection(files):
+            raise StagingError("Invalid publication directory inventory")
+        if any(set(p.parents) - dirs - {Path()} for p in dirs | files.keys()):
+            raise StagingError("Incomplete publication directory inventory")
+        source_root, target_root = stage.directory, entry.destination
+        if entry.category in {"settings", "glossary"}:
+            rel = Path(entry.source.name)
+            if set(files) != {rel} or dirs:
+                raise StagingError("Unexpected standalone file layout")
+            units.append(_PublishUnit(source_root / rel, target_root, False,
+                                      (files[rel],), ()))
+            containers[source_root] = {rel.name}
+            continue
+
+        # The target queue contains a held lock. Never move its enclosing
+        # directory; move only the checkpoint directory's individual children.
+        anchors = {Path()}
+        if entry.category == "translated_texts":
+            lock = queue_locks.owned_lock_path(destination)
+            cp = lock.parent.relative_to(target_root)
+            anchors.add(cp)
+            if cp not in dirs or cp / lock.name in dirs | files.keys():
+                raise StagingError("Unexpected staged queue lock layout")
+        for anchor in anchors:
+            src, dst = source_root / anchor, target_root / anchor
+            containers[src] = set()
+            containers[dst] = set()
+            for child in dirs | files.keys():
+                if child.parent != anchor:
+                    continue
+                containers[src].add(child.name)
+                containers[dst].add(child.name)
+                if child in anchors:
+                    continue
+                is_dir = child in dirs
+                members = tuple(StagedFile(p.relative_to(child).as_posix(), f.size, f.sha256)
+                                for p, f in files.items() if p != child and p.is_relative_to(child))
+                subdirs = tuple(p.relative_to(child).as_posix() for p in dirs
+                                if p != child and p.is_relative_to(child))
+                units.append(_PublishUnit(source_root / child, target_root / child, is_dir,
+                                          members if is_dir else (files[child],), subdirs))
+            if anchor != Path():
+                containers[dst].add(lock.name)
+    units.sort(key=lambda u: str(u.target))
+    if not units:
+        raise StagingError("Empty publication plan")
+    targets = [os.path.normcase(str(u.target)) for u in units]
+    if len(set(targets)) != len(targets):
+        raise StagingError("Duplicate publication target")
+    return tuple(units), containers
+
+
+def _object_identity(path):
+    _check_path(path)
+    info = _checked_stat(path)
+    if not info.st_ino:
+        raise StagingError("Publication object identity unavailable")
+    return [info.st_dev, info.st_ino]
+
+
+def _exists(path):
+    _check_path(path)
+    try:
+        _checked_stat(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _verify_unit(unit, path, identity):
+    if _object_identity(path) != identity:
+        raise StagingError("Publication object identity changed")
+    if unit.directory:
+        verify_staged_directory(path, unit.files, unit.dirs)
+    else:
+        info = _checked_stat(path)
+        _, digest = _hash_source(path, _signature(info))
+        expected, = unit.files
+        if (info.st_size, digest) != (expected.size, expected.sha256):
+            raise StagingError("Publication file integrity mismatch")
+
+
+def _positions(units, containers, identities):
+    if (not isinstance(identities, list) or len(identities) != len(units) or
+            any(not isinstance(i, list) or len(i) != 2 or
+                any(type(v) is not int or v < 0 for v in i) or not i[1]
+                for i in identities)):
+        raise StagingError("Invalid publication identities")
+    for path, allowed in containers.items():
+        if _exists(path):
+            if not stat.S_ISDIR(_checked_stat(path).st_mode):
+                raise StagingError("Invalid publication container")
+            if {p.name for p in path.iterdir()} - allowed:
+                raise StagingError("Unexpected publication contents")
+    result = []
+    for unit, identity in zip(units, identities, strict=True):
+        source, target = _exists(unit.source), _exists(unit.target)
+        if source == target:
+            raise StagingError("Publication unit missing or target occupied")
+        path = unit.target if target else unit.source
+        _verify_unit(unit, path, identity)
+        result.append(target)
+    return tuple(result)
+
+
+def _make_parent(path):
+    _check_path(path)
+    if not _exists(path):
+        _make_parent(path.parent)
+        path.mkdir()
+        _sync_directory(path.parent)
+    if not stat.S_ISDIR(_checked_stat(path).st_mode):
+        raise StagingError("Publication parent is not a directory")
+
+
+def _fresh_source_review(entries, data, destination, database_inventory, queue_locks):
+    """Check trusted discovery after partial publication, ignoring only occupancy.
+    
+    No destination is taken from a journal. Normal preparation still refuses
+    occupied targets. Recovery additionally checks every moved object identity.
+    """
+    entries = tuple(entries)
+    active = tuple(e for e in entries if not e.retained)
+    retained = tuple(e for e in entries if e.retained)
+    inventory = {Path(k): tuple(v) for k, v in (database_inventory or {}).items()}
+    if inventory.keys() - {e.source for e in active}:
+        raise StagingError("Unknown database inventory")
+    items = []
+    for index, entry in enumerate(active):
+        expected = _TARGETS.get(entry.category)
+        if (expected is None or entry.destination != destination / expected or
+                entry.source_state != "present" or _overlap(entry.source, destination)):
+            raise StagingError("Unsafe recovery plan")
+        _check_path(entry.source)
+        _check_path(entry.destination)
+        for other in active[:index]:
+            if _overlap(entry.source, other.source) or _overlap(entry.destination, other.destination):
+                raise StagingError("Conflicting recovery plan")
+        for other in retained:
+            if _overlap(entry.source, other.source) or _overlap(entry.destination, other.source):
+                raise StagingError("Retained storage overlaps recovery")
+        items.append(_review_one(entry, inventory.get(entry.source, ()), queue_locks))
+    if [_plan_record(item, destination) for item in items] != data["planned"]:
+        raise StagingError("Source or migration plan changed since preparation")
+    return MigrationReview(tuple(items), retained, (), 0, None)
+
+
+def publish_prepared_migration(root, entries, *, destination, staging_parent,
+                               owner_guard, schema_validator, database_inventory=None,
+                               queue_locks=None):
+    """Publish a verified prepared transaction; durable intent precedes all moves.
+
+    A failed or interrupted move leaves publishing state, never a successful
+    commit. Recovery must run before loading any live state. No production
+    callers are authorized until the application supplies real writer proof.
+    """
+    destination, staging_parent = Path(destination).absolute(), Path(staging_parent).absolute()
+    entries = tuple(entries)
+    prepared = revalidate_prepared_migration(root, entries, destination=destination,
+        staging_parent=staging_parent, owner_guard=owner_guard, schema_validator=schema_validator,
+        database_inventory=database_inventory, queue_locks=queue_locks)
+    root, data = _read_manifest(prepared.directory, staging_parent)
+    if data["state"] != "prepared":
+        raise StagingError("Transaction not prepared")
+    stages = _read_stages(root, data)
+    review = prepared.review
+    units, containers = _publication_layout(review, stages, data["stages"], destination, queue_locks)
+    identities = [_object_identity(u.source) for u in units]
+    if any(_positions(units, containers, identities)):
+        raise StagingError("Unexpected already published unit")
+    _owners(review, destination, queue_locks, owner_guard)
+    data["publication_identities"] = identities
+    data["state"] = "publishing"
+    _write_journal(root, data)
+    for unit, identity in zip(units, identities, strict=True):
+        _owners(review, destination, queue_locks, owner_guard)
+        _verify_unit(unit, unit.source, identity)
+        _make_parent(unit.target.parent)
+        _check_path(unit.target)
+        _move_no_replace(unit.source, unit.target)
+    _owners(review, destination, queue_locks, owner_guard)
+    if not all(_positions(units, containers, identities)):
+        raise StagingError("Publication incomplete")
+    _owners(review, destination, queue_locks, owner_guard)
+    data["state"] = "committed"
+    _write_journal(root, data)
+    # This is a byte-publication marker only, not startup authorization.
+    return TransactionInspection("committed", len(stages))
+
+
+def rollback_interrupted_publication(root, entries, *, destination, staging_parent,
+                                    owner_guard, schema_validator, database_inventory=None,
+                                    queue_locks=None):
+    """Restore a partially published transaction to its original private stage.
+
+    Reacquire actual writer exclusion first. Never remove a foreign target,
+    overwrite a stage, or roll back a committed transaction. If a unit or source
+    changed, leave all remaining data intact and require explicit resolution.
+    """
+    if not callable(owner_guard) or not callable(schema_validator):
+        raise StagingError("Missing application migration proof")
+    destination, staging_parent = Path(destination).absolute(), Path(staging_parent).absolute()
+    if staging_parent != destination / "backups":
+        raise StagingError("Unexpected transaction parent")
+    root, data = _read_manifest(root, staging_parent)
+    if data["state"] != "publishing":
+        raise StagingError("No interrupted publication")
+    review = _fresh_source_review(entries, data, destination, database_inventory, queue_locks)
+    _owners(review, destination, queue_locks, owner_guard)
+    stages = _read_stages(root, data, verify=False)
+    units, containers = _publication_layout(review, stages, data["stages"], destination, queue_locks)
+    identities = data.get("publication_identities")
+    positions = _positions(units, containers, identities)
+    for unit, identity, live in reversed(tuple(zip(units, identities, positions, strict=True))):
+        _owners(review, destination, queue_locks, owner_guard)
+        if live:
+            _verify_unit(unit, unit.target, identity)
+            _check_path(unit.source)
+            _move_no_replace(unit.target, unit.source)
+    if any(_positions(units, containers, identities)):
+        raise StagingError("Rollback incomplete")
+    for item, stage in zip(review.items, stages, strict=True):
+        _validate_copy(item, stage, schema_validator)
+        _owners(review, destination, queue_locks, owner_guard)
+    data.pop("publication_identities")
+    data["state"] = "prepared"
+    _write_journal(root, data)
+    return TransactionInspection("prepared", len(stages))

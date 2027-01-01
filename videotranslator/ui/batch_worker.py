@@ -111,9 +111,10 @@ class UIBatchWorkerMixin:
         )
         run_id = batch_state.get("run_id") if queue_owned else None
         progress_scope = (run_id,) if run_id is not None else ()
-        progress_callback = self._threadsafe_progress
-        if run_id is not None:
-            def progress_callback(value, status=""):
+        def progress_callback(value, status=""):
+            if run_id is None:
+                self._threadsafe_progress(value, status)
+            else:
                 self._threadsafe_progress_for_attempt(task_id, run_id, value, status)
 
         batch_started_at = time.monotonic()

@@ -7,6 +7,7 @@ from unittest import mock
 from videotranslator.core.storage_migration import discover_legacy_storage
 from videotranslator.core.storage_transaction import (
     inspect_transaction, prepare_migration, revalidate_prepared_migration,
+    publish_prepared_migration, rollback_interrupted_publication,
 )
 from videotranslator.core.storage_staging import StagingError
 
@@ -120,6 +121,81 @@ class StorageTransactionTests(unittest.TestCase):
             prepare_migration(entries, reserve_bytes=0, **self.options())
         self.assertEqual(b"new data", target.read_bytes())
         self.assertEqual([], list(self.backups.iterdir()))
+
+
+    def test_publication_preserves_source_and_never_activates(self):
+        prepared = self.prepare()
+        result = publish_prepared_migration(prepared.directory, self.entries(), **self.options())
+        self.assertEqual("committed", result.state)
+        self.assertFalse(result.may_activate)
+        self.assertEqual(self.source.read_bytes(), (self.dest / "work" / self.source.name).read_bytes())
+        self.assertTrue((self.dest / "work" / "empty").is_dir())
+        self.assertEqual("committed", inspect_transaction(prepared.directory, staging_parent=self.backups).state)
+        with self.assertRaises(StagingError):
+            rollback_interrupted_publication(prepared.directory, self.entries(), **self.options())
+
+    def test_interrupted_publication_rolls_back_and_retries(self):
+        from videotranslator.core import storage_transaction as tx
+        prepared = self.prepare()
+        real_move = tx._move_no_replace
+        calls = []
+        def interrupt(source, target):
+            if calls:
+                raise OSError("synthetic interruption")
+            real_move(source, target)
+            calls.append(target)
+        with mock.patch.object(tx, "_move_no_replace", side_effect=interrupt):
+            with self.assertRaises(OSError):
+                publish_prepared_migration(prepared.directory, self.entries(), **self.options())
+        self.assertEqual("publishing", inspect_transaction(prepared.directory, staging_parent=self.backups).state)
+        self.assertEqual(1, len(calls))
+        self.assertTrue(calls[0].exists())
+        self.assertEqual(b"synthetic data", self.source.read_bytes())
+        result = rollback_interrupted_publication(prepared.directory, self.entries(), **self.options())
+        self.assertEqual("prepared", result.state)
+        self.assertFalse(calls[0].exists())
+        result = publish_prepared_migration(prepared.directory, self.entries(), **self.options())
+        self.assertEqual("committed", result.state)
+
+    def test_no_replace_primitive_does_not_replace_empty_directory(self):
+        from videotranslator.core.storage_transaction import _move_no_replace
+        src, dst = self.base / "a", self.base / "b"
+        src.mkdir()
+        dst.mkdir()
+        (src / "data").write_bytes(b"keep")
+        with self.assertRaises(OSError):
+            _move_no_replace(src, dst)
+        self.assertTrue((src / "data").is_file())
+        self.assertEqual([], list(dst.iterdir()))
+
+    def test_publication_conflict_leaves_prepared_and_foreign_target(self):
+        prepared = self.prepare()
+        target = self.dest / "work" / self.source.name
+        target.parent.mkdir()
+        target.write_bytes(b"foreign")
+        with self.assertRaises(StagingError):
+            publish_prepared_migration(prepared.directory, self.entries(), **self.options())
+        self.assertEqual(b"foreign", target.read_bytes())
+        self.assertEqual("prepared", inspect_transaction(prepared.directory, staging_parent=self.backups).state)
+
+    def test_queue_publication_keeps_exact_held_lock(self):
+        from videotranslator.core.storage_locks import QueueMigrationLocks
+        old_cp = self.old / "translated_texts" / "Контрольные точки"
+        old_cp.mkdir(parents=True)
+        (old_cp / "translation_tasks.json").write_text("{}", encoding="utf-8")
+        with QueueMigrationLocks([self.old, self.dest, self.base / "fallback"]) as scope:
+            def discover():
+                return discover_legacy_storage(destination=self.dest, program_dir=self.old,
+                    fallback_dir=self.base / "fallback", home_dir=self.base / "home", queue_locks=scope)
+            options = self.options() | {"queue_locks": scope}
+            prepared = prepare_migration(discover(), reserve_bytes=0, **options)
+            lock = scope.owned_lock_path(self.dest)
+            before = lock.stat()
+            result = publish_prepared_migration(prepared.directory, discover(), **options)
+            self.assertEqual("committed", result.state)
+            self.assertEqual(before.st_ino, scope.owned_lock_path(self.dest).stat().st_ino)
+            self.assertEqual("{}", (lock.parent / "translation_tasks.json").read_text(encoding="utf-8"))
+            self.assertEqual("{}", (old_cp / "translation_tasks.json").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
