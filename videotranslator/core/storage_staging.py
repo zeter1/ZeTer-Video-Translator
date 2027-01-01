@@ -1,7 +1,7 @@
 """Private staging primitive; no migration publication or root activation.
 
 Caller must hold all relevant writer locks and supply a private staging parent.
-Ordinary directory staging rejects databases and queue locks. SQLite has a separate path.
+Ordinary directory staging rejects databases and foreign queue locks. SQLite has a separate path.
 """
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ import sqlite3
 import stat
 import tempfile
 import time
+
+from videotranslator.core.storage_locks import QueueMigrationLocks, StorageLockError
 
 
 class StagingError(RuntimeError):
@@ -47,15 +49,43 @@ def _checked_stat(path: Path):
 
 def _signature(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
-            info.st_mtime_ns, info.st_ctime_ns)
+            info.st_mtime_ns, info.st_ctime_ns, getattr(info, "st_birthtime_ns", None))
 
 
 def _require_signature(actual, expected, message):
     # Report the mismatching fields without exposing filenames or metadata values.
-    fields = ("device", "inode", "mode", "size", "mtime_ns", "ctime_ns")
+    fields = ("device", "inode", "mode", "size", "mtime_ns", "ctime_ns", "birthtime_ns")
     changed = [name for name, a, b in zip(fields, actual, expected) if a != b]
+    if len(actual) != len(expected):
+        raise StagingError("Incompatible storage signatures")
     if changed:
         raise StagingError(f"{message}: {', '.join(changed)}")
+
+
+def _require_open_signature(actual, expected, *, windows: bool):
+    # On Windows path stat may expose creation time as ctime, whereas
+    # fstat exposes metadata change time (CPython issue #157671).
+    # Compare creation time separately and retain strict same-API ctime
+    # checks before/after copying. Do not tolerate inode/size/mtime changes.
+    if not expected[1] or not actual[1]:
+        raise StagingError("Source file identity unavailable")
+    if windows:
+        actual = (*actual[:5], expected[5], actual[6])
+    _require_signature(actual, expected, "Source changed while opening")
+
+
+def _queue_lock_for_source(source: Path, queue_locks: QueueMigrationLocks | None):
+    if queue_locks is None:
+        return None
+    if not isinstance(queue_locks, QueueMigrationLocks):
+        raise StagingError("Expected a held queue migration scope")
+    try:
+        lock_path = queue_locks.owned_lock_path(source.parent)
+        if lock_path.parent.parent != source:
+            raise StagingError("Queue lock exclusion requires the exact queue directory")
+        return lock_path
+    except StorageLockError as exc:
+        raise StagingError("Cannot verify owned queue lock") from exc
 
 
 def _cleanup_failed_stage(stage: Path, error: BaseException):
@@ -65,12 +95,16 @@ def _cleanup_failed_stage(stage: Path, error: BaseException):
         error.add_note(f"Private stage cleanup failed: {type(cleanup).__name__} (errno={cleanup.errno})")
 
 
-def _inventory(root: Path):
+def _inventory(root: Path, *, queue_locks: QueueMigrationLocks | None = None):
+    owned = _queue_lock_for_source(root, queue_locks)
     entries = {}
     pending = [root]
     while pending:
         path = pending.pop()
         info = _checked_stat(path)
+        if path == owned:
+            _queue_lock_for_source(root, queue_locks)
+            continue
         relative = path.relative_to(root)
         entries[relative] = _signature(info)
         if stat.S_ISDIR(info.st_mode):
@@ -80,6 +114,7 @@ def _inventory(root: Path):
             if (name == ".application.lock" or
                     name.endswith(("-wal", "-shm", "-journal", ".db", ".sqlite", ".sqlite3"))):
                 raise StagingError("Database or queue lock requires dedicated migration")
+    _queue_lock_for_source(root, queue_locks)
     return entries
 
 
@@ -89,7 +124,9 @@ def _copy_verified(source: Path, target: Path, signature, *, allow_sqlite: bool 
     count = 0
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(source, flags), "rb") as reader:
-        _require_signature(_signature(os.fstat(reader.fileno())), signature, "Source changed while opening")
+        opened = _signature(os.fstat(reader.fileno()))
+        _require_open_signature(opened, signature, windows=os.name == "nt")
+        _require_signature(_signature(_checked_stat(source)), signature, "Source path changed while opening")
         with target.open("xb") as writer:
             while chunk := reader.read(1024 * 1024):
                 if not allow_sqlite and count == 0 and chunk.startswith(b"SQLite format 3\x00"):
@@ -99,7 +136,8 @@ def _copy_verified(source: Path, target: Path, signature, *, allow_sqlite: bool 
                 count += len(chunk)
             writer.flush()
             os.fsync(writer.fileno())
-        _require_signature(_signature(os.fstat(reader.fileno())), signature, "Source changed during copy")
+        _require_signature(_signature(os.fstat(reader.fileno())), opened, "Source changed during copy")
+        _require_signature(_signature(_checked_stat(source)), signature, "Source path changed during copy")
     with target.open("rb") as reader:
         actual = hashlib.file_digest(reader, "sha256").hexdigest()
     if count != signature[3] or target.stat().st_size != count or actual != digest.hexdigest():
@@ -107,12 +145,15 @@ def _copy_verified(source: Path, target: Path, signature, *, allow_sqlite: bool 
     return StagedFile(target.name, count, actual)
 
 
-def stage_directory(source: Path, staging_parent: Path, *, reserve_bytes: int = 1024 ** 3) -> StagedDirectory:
+def stage_directory(source: Path, staging_parent: Path, *, reserve_bytes: int = 1024 ** 3,
+                    queue_locks: QueueMigrationLocks | None = None) -> StagedDirectory:
     """Copy an ordinary directory to a new private stage; never publish or replace.
 
     Locks, schema validation, persistent journal and crash recovery belong to the
     migration coordinator. Source signatures are an additional change detector,
-    not a substitute for writer exclusion. On handled failure remove our stage.
+    not a substitute for writer exclusion. A held queue scope permits exclusion
+    of only its exact legacy lock; it is not proof of other writer exclusion.
+    On handled failure remove our stage.
     """
     source = Path(source).absolute()
     staging_parent = Path(staging_parent).absolute()
@@ -122,13 +163,14 @@ def stage_directory(source: Path, staging_parent: Path, *, reserve_bytes: int = 
         raise StagingError("Expected existing directories")
     if source.is_relative_to(staging_parent) or staging_parent.is_relative_to(source):
         raise StagingError("Overlapping source and staging paths")
-    entries = _inventory(source)
+    entries = _inventory(source, queue_locks=queue_locks)
     required = sum(s[3] for s in entries.values() if stat.S_ISREG(s[2]))
     if shutil.disk_usage(staging_parent).free < required + reserve_bytes:
         raise StagingError("Insufficient space for staging")
     stage = Path(tempfile.mkdtemp(prefix=".vt-migration-", dir=staging_parent))
     files = []
     try:
+        _queue_lock_for_source(source, queue_locks)
         for relative, signature in sorted(entries.items(), key=lambda item: (len(item[0].parts), item[0].as_posix())):
             if not relative.parts:
                 continue
@@ -138,7 +180,7 @@ def stage_directory(source: Path, staging_parent: Path, *, reserve_bytes: int = 
             else:
                 result = _copy_verified(source / relative, target, signature)
                 files.append(StagedFile(relative.as_posix(), result.size, result.sha256))
-        if _inventory(source) != entries:
+        if _inventory(source, queue_locks=queue_locks) != entries:
             raise StagingError("Source inventory changed during staging")
         return StagedDirectory(stage, tuple(files))
     except Exception as exc:
