@@ -1,7 +1,7 @@
 # CONTEXT BENCHMARK
 
 Representative Codex tasks routed through `tools/codex_context.py --code`.
-Python package size used as comparison baseline: **35800 source lines**.
+Python package size used as comparison baseline: **35837 source lines**.
 
 | Task | Card | Primary | Source lines | Budget | Reduction vs package |
 |---|---|---|---:|---:|---:|

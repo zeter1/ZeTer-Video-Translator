@@ -270,6 +270,7 @@ jobs:
           path: |
             ${{ runner.temp }}/zeter-packaged-self-test.json
             ${{ runner.temp }}/zeter-model-probe/model-self-test.json
+            ${{ runner.temp }}/zeter-packaged-gui-evidence/
           if-no-files-found: warn
           retention-days: 30
 

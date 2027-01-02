@@ -18,6 +18,7 @@ LOG = logging.getLogger(__name__)
 ASSETS = Path(__file__).with_name("assets")
 ORIGIN = "https://preview.zeter.invalid/"
 THEME = "#101115"
+STARTUP_TIMEOUT_SEC = 60  # Cold WebView2/CLR startup; fallback remains bounded.
 
 
 def document(key, scripts):
@@ -76,22 +77,43 @@ class Window:
         self.rect = None
         self.failure = ""
         self.seq = 0
+        self.startup_phase = "scheduled"
+        self.started_at = time.monotonic()
+
+    def _startup_phase(self, phase):
+        self.startup_phase = phase
+        self.app._problem("desktop_startup_phase", phase=phase,
+                          elapsed_sec=round(time.monotonic() - self.started_at, 3))
+
+    def _report_view_exception(self, exc):
+        logger = getattr(self.app, "problem_logger", None)
+        if logger:
+            try:
+                logger.write_exception("desktop_view_failed", exc, stage="interface",
+                                       phase=self.startup_phase)
+            except Exception:
+                LOG.warning("Could not write WebView2 exception evidence")
 
     def _begin(self):
         self.after_id = None
         if self.closed or self.app._closing:
             return
         try:
-            self.deadline = time.monotonic() + 18
+            self.started_at = time.monotonic()
+            self.deadline = self.started_at + STARTUP_TIMEOUT_SEC
+            self._startup_phase("ole")
             if ctypes.windll.ole32.OleInitialize(None) not in (0, 1):
                 raise RuntimeError("STA")
             self.sta = True
+            self._startup_phase("runtime")
             self.handle, runtime = load_runtime()
             profile = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
             self.profile = profile / "ZeTer Video Translator" / "WebView2"
+            self._startup_phase("environment")
             self.pending = runtime.CreateAsync(None, str(self.profile), None)
             self._tick()
         except Exception as exc:
+            self._report_view_exception(exc)
             self.fallback(type(exc).__name__)
 
     def _complete(self):
@@ -99,10 +121,15 @@ class Window:
         from System.Drawing import Color
         from Microsoft.Web.WebView2.Core import CoreWebView2WebResourceContext
         task = self.pending
-        if task.IsFaulted or task.IsCanceled:
-            raise RuntimeError("WebView2 initialization")
+        if task.IsCanceled:
+            raise RuntimeError("WebView2 initialization cancelled")
+        if task.IsFaulted:
+            # Read the actual .NET exception instead of discarding its HRESULT.
+            error = task.Exception.GetBaseException()
+            raise RuntimeError(f"WebView2 {self.startup_phase}: {error}")
         if not hasattr(self, "env"):
             self.env = task.Result
+            self._startup_phase("controller")
             self.pending = self.env.CreateCoreWebView2ControllerAsync(IntPtr(self.view.winfo_id()))
             return
         self.pending = None
@@ -129,6 +156,7 @@ class Window:
         w.ProcessFailed += self._failed
         w.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All)
         w.WebResourceRequested += self._resource
+        self._startup_phase("navigation")
         w.NavigateToString(document(self.key, self.scripts))
 
     def _size(self, event=None):
@@ -159,7 +187,7 @@ class Window:
 
     def _failed(self, _, e):
         if str(e.ProcessFailedKind) in ("BrowserProcessExited", "RenderProcessExited"):
-            self.failure = "WebView2 process"
+            self.failure = "WebView2 process: " + str(e.ProcessFailedKind)
 
     def _resource(self, _, e):
         if str(e.Request.Uri).startswith(("data:", "about:")):
@@ -203,14 +231,24 @@ class Window:
         self.seq = seq
         if command == "ready" and not self.active:
             self.active = True
+            self._startup_phase("sync")
             self.sync()
         elif command == "paint" and self.active:
-            self.painted = True
             self.splash.pack_forget()
             self.controller.IsVisible = True
             self.app.notebook.pack_forget()
+            self.painted = True
+            self._startup_phase("painted")
             self.app._problem("desktop_painted", interface="webview2")
         elif command == "uiError":
+            metadata = obj if isinstance(obj, dict) else {}
+            kind = metadata.get("kind")
+            allowed = {"Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "URIError", "EvalError"}
+            details = {"kind": kind if isinstance(kind, str) and kind in allowed else "Unknown"}
+            for field in ("line", "column"):
+                value = metadata.get(field)
+                details[field] = value if type(value) is int and 0 <= value <= 1000000 else 0
+            self.app._problem("desktop_script_error", level="error", **details)
             self.failure = "Interface script"
         elif self.active:
             if command in {"exportDiagnostics", "clearLog", "qwen", "exchange", "launch", "task", "model", "resume", "pick", "pickFolder", "remove", "clear", "folder", "speechModels", "review", "mixReview"}:
@@ -255,16 +293,15 @@ class Window:
                 self.after_id = self.root.after(32, self._tick)
         except Exception as exc:
             LOG.exception("Desktop view failure: %s", type(exc).__name__)
-            if getattr(self.app, "problem_logger", None):
-                try:
-                    self.app.problem_logger.write_exception("desktop_view_failed", exc, stage="interface")
-                except Exception:
-                    pass
+            self._report_view_exception(exc)
             self.fallback(type(exc).__name__)
 
     def fallback(self, reason):
         if self.closed:
             return
+        self.app._problem("desktop_fallback", level="warning", reason=reason,
+                          phase=self.startup_phase, painted=self.painted,
+                          elapsed_sec=round(time.monotonic() - self.started_at, 3))
         self.close(reopen=True)
         self.view.destroy()
         self.app.notebook.pack(fill="both", expand=True)

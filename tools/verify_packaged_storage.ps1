@@ -33,7 +33,15 @@ $batch = @{batch_id='smoke';status='cancellation_requested';output_dir=$probe;se
 @{schema_version=1;tasks=@(@{task_id='smoke';status='running';batch_state=$batch})} |
     ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $queuePath -Encoding utf8NoBOM
 $previous = @()
+$evidence = Join-Path $base 'zeter-packaged-gui-evidence'
+$null = New-Item -ItemType Directory -Path $evidence
 foreach ($mode in 'classic','modern') {
+    $modeEvidence = Join-Path $evidence $mode
+    $null = New-Item -ItemType Directory -Path $modeEvidence
+    $checkpoint = 'launch'
+    $priorSessions = @($previous)
+    $ready = $false
+    $window = $null
     $info = [Diagnostics.ProcessStartInfo]::new($exe)
     $info.UseShellExecute = $false
     $info.WorkingDirectory = $probe
@@ -52,13 +60,13 @@ foreach ($mode in 'classic','modern') {
     $process = [Diagnostics.Process]::Start($info)
     try {
         $deadline = [DateTime]::UtcNow.AddSeconds(120)
-        $ready = $false
+        $checkpoint = 'readiness'
         do {
-            if ($process.HasExited) { throw "Early exit in $mode" }
+            if ($process.HasExited) { throw "Early exit in $mode (exit code $($process.ExitCode))" }
             $window = Get-Process -Name 'ZeTer-Video-Translator' -ErrorAction SilentlyContinue |
                 Where-Object { $_.Path -eq $exe -and $_.MainWindowHandle -ne 0 -and
                     $_.MainWindowTitle -eq 'ZeTer Video Translator' } | Select-Object -First 1
-            if ($window -and (Test-Path -LiteralPath $logs)) {
+            if (Test-Path -LiteralPath $logs) {
                 $events = @(Get-ChildItem -LiteralPath $logs -Filter 'events.jsonl' -File -Recurse |
                     Where-Object { $_.FullName -notin $previous })
                 foreach ($file in $events) {
@@ -69,17 +77,24 @@ foreach ($mode in 'classic','modern') {
                         try { $lines = $reader.ReadToEnd() -split "\n" }
                         finally { $reader.Dispose() }
                     } finally { $stream.Dispose() }
-                    $ready = ($lines -match '"event"\s*:\s*"storage_selected"') -and
+                    if ($mode -eq 'modern' -and ($lines -match '"event"\s*:\s*"(desktop_fallback|desktop_view_failed|desktop_script_error)"')) {
+                        throw 'Modern WebView2 reported a failure; see packaged GUI evidence'
+                    }
+                    $ready = $window -and ($lines -match '"event"\s*:\s*"storage_selected"') -and
                         ($mode -eq 'classic' -or ($lines -match '"event"\s*:\s*"desktop_painted"'))
                     if ($ready) { break }
                 }
             }
             if (!$ready) { Start-Sleep -Milliseconds 250 }
         } while (!$ready -and [DateTime]::UtcNow -lt $deadline)
-        if (!$ready -or !$window.WaitForInputIdle(15000) -or !$window.CloseMainWindow()) {
-            throw "$mode failed to reach an interactive GUI"
-        }
+        if (!$ready) { throw "$mode failed to reach an interactive GUI (readiness timeout)" }
+        $checkpoint = 'input-idle'
+        if (!$window.WaitForInputIdle(15000)) { throw "$mode failed to reach input idle" }
+        $checkpoint = 'close-window'
+        if (!$window.CloseMainWindow()) { throw "$mode failed to close its main window" }
+        $checkpoint = 'process-exit'
         if (!$process.WaitForExit(60000) -or $process.ExitCode -ne 0) { throw "Shutdown failed in $mode" }
+        $checkpoint = 'verify-persisted-state'
         $previous += $events.FullName
         $records = @(Get-Content -LiteralPath $file.FullName -Encoding utf8 | ForEach-Object { $_ | ConvertFrom-Json })
         $storage = @($records | Where-Object event -eq 'storage_selected')
@@ -110,13 +125,43 @@ foreach ($mode in 'classic','modern') {
         $currentHash = (Get-FileHash -LiteralPath $queuePath).Hash
         if ($mode -eq 'classic') { $firstHash = $currentHash }
         elseif ($currentHash -ne $firstHash) { throw 'Cancelled queue rewritten on restart' }
+        $checkpoint = 'passed'
         Write-Output "PASS $mode $ExpectedVersion, portable queue, settings and normal close"
     } finally {
-        if (!$process.HasExited) {
-            $process.Kill($true)
-            if (!$process.WaitForExit(20000)) { throw 'Test process shutdown timed out' }
+        try {
+            if (!$process.HasExited) {
+                $process.Kill($true)
+                if (!$process.WaitForExit(20000)) { throw 'Test process shutdown timed out' }
+            }
+        } finally {
+            # The probe uses only synthetic input and a fresh isolated profile.
+            # Preserve even failed startup sessions, not only model self-tests.
+            try {
+                @{mode=$mode; checkpoint=$checkpoint; ready=[bool]$ready;
+                  window_found=[bool]$window; exited=$process.HasExited;
+                  exit_code=$(if ($process.HasExited) { $process.ExitCode } else { $null })} |
+                    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $modeEvidence 'probe.json') -Encoding utf8NoBOM
+                if (Test-Path -LiteralPath $logs) {
+                    $sessions = @(Get-ChildItem -LiteralPath $logs -Filter 'events.jsonl' -File -Recurse |
+                        Where-Object { $_.FullName -notin $priorSessions })
+                    $number = 0
+                    foreach ($session in $sessions) {
+                        $number++
+                        $sessionDir = Join-Path $modeEvidence "session-$number"
+                        $null = New-Item -ItemType Directory -Path $sessionDir
+                        foreach ($name in 'events.jsonl','problems.jsonl','summary.json','build_info.json','diagnostic_health.json','fatal.log') {
+                            $source = Join-Path $session.DirectoryName $name
+                            if (Test-Path -LiteralPath $source -PathType Leaf) {
+                                Copy-Item -LiteralPath $source -Destination $sessionDir
+                            }
+                        }
+                    }
+                }
+            } catch {
+                Write-Warning "Unable to preserve GUI diagnostic evidence: $($_.Exception.Message)"
+            }
+            $process.Dispose()
         }
-        $process.Dispose()
     }
 }
 if ((Get-FileHash -LiteralPath $exe).Hash -ne $ExpectedSha256) { throw 'Package changed during GUI test' }

@@ -1,6 +1,6 @@
 let s={jobs:[],files:[],current:'',jobFilter:'all',library:'voices',voiceTab:'all',sample:'Добрый день. Это проверка русского голоса.',sampleSpeed:'1.00',term:'',logTask:'all',level:'all',events:[],only:false,find:'',phrase:0,editError:''},opened='',opener='',snackTimeout,seq=0,view='home'
 const send=(command,obj=null)=>window.chrome.webview.postMessage([channel,++seq,command,obj])
-window.addEventListener('error',()=>send('uiError'))
+window.addEventListener('error',e=>send('uiError',{kind:e.error?.name||'Unknown',line:e.lineno||0,column:e.colno||0}))
 let state={},catalog={items:[]},review=null,voicePlaying='',notices=[],unread=false
 function nav(k){const [label,i]=navData[k],sel=k===view;return `<button ${act('go',k)} class="navitem ${sel?'active':''}" ${sel?'aria-current="page"':''} title="${label}">${ic(i,20)}<span>${label}</span></button>`}
 function shell(){
