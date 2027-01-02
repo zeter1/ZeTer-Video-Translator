@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime
 import os
 import tkinter as tk
 from tkinter import ttk
 from typing import Callable
+from videotranslator.recovery.tasks import voice_switch_row
 
 
 _TASK_STATUS_LABELS = {
     "WAITING_EXTERNAL_TRANSLATION": "Ожидает перевода",
+    "waiting_edge_tts": "Ожидание соединения",
+    "paused_edge_tts": "Приостановлено",
     "queued": "В очереди",
     "running": "Переводится",
     "interrupted": "Будет продолжена",
@@ -21,6 +25,8 @@ _TASK_STATUS_LABELS = {
 
 _FILE_STATUS_LABELS = {
     "WAITING_EXTERNAL_TRANSLATION": "Ожидает перевода",
+    "waiting_edge_tts": "Ожидание соединения",
+    "paused_edge_tts": "Приостановлено",
     "pending": "Ожидает",
     "processing": "Переводится",
     "succeeded": "Готово",
@@ -89,7 +95,28 @@ def build_task_details_snapshot(task: dict | None) -> dict:
             file_index = max(1, int(entry.get("file_index") or position))
         except (TypeError, ValueError, OverflowError):
             file_index = position
+        retry = entry.get("edge_retry")
+        retry = retry if isinstance(retry, dict) else {}
+        wait_detail = ""
+        if file_status == "waiting_edge_tts":
+            try:
+                ready = max(0, int(retry.get("ready", 0)))
+                total_phrases = max(0, int(retry.get("total", 0)))
+                retry_time = datetime.fromtimestamp(float(retry.get("retry_at", 0))).strftime("%H:%M:%S")
+                ready = min(ready, total_phrases)
+                wait_detail = f"Подготовлено {ready}/{total_phrases} реплик. Повтор в {retry_time}."
+                if task_status == "paused_edge_tts":
+                    wait_detail = f"Подготовлено {ready}/{total_phrases} реплик. Автоповтор приостановлен."
+            except (TypeError, ValueError, OverflowError, OSError):
+                wait_detail = "Ожидание восстановления Edge TTS."
         rows.append({
+            "wait_detail": wait_detail,
+            "can_switch_voice": (task_status in {"waiting_edge_tts", "paused_edge_tts", "failed", "interrupted", "queued"}
+                                 or (task_status == "running" and 53 <= progress < 84
+                                     and not task.get("voice_switch_request")
+                                     and file_status == "processing"))
+                                and voice_switch_row(task, file_index) is not None,
+            "voice_override": entry.get("voice_override"),
             "row_id": f"file-{position}",
             "file_index": file_index,
             "can_rebuild": bool(entry.get("external_job") and file_status=="succeeded"),
@@ -114,10 +141,22 @@ def build_task_details_snapshot(task: dict | None) -> dict:
                   if (settings.get("audio") or {}).get("voice_mode") == "piper"
                   else str(settings.get("voice") or "—"))
     for row in rows:
-        row["voice"] = "Оригинальный звук" if (row["subtitles"] or {}).get("mode") == "orig" else voice
+        override = row.pop("voice_override", None)
+        row["voice"] = ("Оригинальный звук" if (row["subtitles"] or {}).get("mode") == "orig" else
+                        str(override["voice"]) if isinstance(override, dict) and override.get("voice") else voice)
+        if isinstance(override, dict) and override.get("mode") == "remaining":
+            row["voice"] += " + сохранённые реплики Edge"
     current_row = next((r for r in rows if r["is_current"]), rows[0] if rows else None)
     total = len(rows)
     status_text = str(runtime.get("status_text") or "").strip()
+    if task_status in {"waiting_edge_tts", "paused_edge_tts"}:
+        waiting_row = next((r for r in rows if r["wait_detail"]), None)
+        if waiting_row:
+            status_text = waiting_row["wait_detail"]
+            current_row = waiting_row
+            current_file = waiting_row["input_name"]
+            for row in rows:
+                row["is_current"] = row is waiting_row
     if not status_text:
         status_text = _TASK_STATUS_LABELS.get(task_status, task_status or "—")
 

@@ -277,3 +277,44 @@ class WorkflowTests(unittest.TestCase):
         q = dict(tasks=[task])
         self.assertIsNone(tasks.next_runnable_task(q))
         self.assertEqual(tasks._normalize_task(task)["status"], WAITING.value)
+
+    def test_worker_switch_resumes_confirmed_translation_without_asr_or_edge_consent(self):
+        from test_task_queue_pass12 import BatchWorkerPass12Tests
+        from videotranslator.pipeline.tts_generate import EdgeTTSDeferred
+        args = (*self.args[:2], "ru-RU-DmitryNeural", *self.args[3:])
+        audio = {"voice_mode": "edge"}
+        self.tr.confirm_edge = Mock(return_value=True)
+        self.assertIs(self.tr.process(*args, external=True, audio_settings=audio), WAITING)
+        store, video = next(iter(registry(self.root).values()))
+        first = store.read()
+        store.edit_translations({x.id: "Слово" for x in first.manifest.segments}, video, 0)
+        confirmed = store.confirm(video, 1)
+        self.tr.build_timeline.side_effect = EdgeTTSDeferred(dict(ready=1, total=2, retry_round=1, retry_after_sec=5))
+        self.assertFalse(self.tr.process(*args, external=True, audio_settings=audio))
+        self.tr.confirm_edge.assert_called_once()
+        self.assertEqual(self.tr.last_edge_deferred["ready"], 1)
+        self.tr.confirm_edge.reset_mock()
+        batch = vt.create_batch_recovery_state([str(video)], str(self.root),
+                    {"voice": args[2], "audio": audio})
+        batch["external"] = True
+        row = batch["files"][0]
+        row.update(status=tasks.WAITING_EDGE_TTS, external_job=confirmed.manifest.job_id)
+        task = tasks.create_translation_task(batch)
+        task["status"] = tasks.WAITING_EDGE_TTS
+        self.assertTrue(tasks.apply_voice_switch(task, dict(file_index=1, voice="piper-dmitri-ru", mode="remaining")))
+        batch = task["batch_state"]
+        self.tr.build_timeline.side_effect = None
+        self.tr.build_timeline.return_value = (str(self.root/"test.wav"), [], 8)
+        app = BatchWorkerPass12Tests.Harness()
+        with patch.object(batch_worker, "save_batch_recovery_state"), patch.object(
+                batch_worker, "VideoTranslator", return_value=self.tr), patch.object(Job, "require_voice"):
+            app._worker(batch, str(self.root), args[2], "base", False, 0, {"code":"ru"}, False, audio)
+        self.assertEqual(batch["status"], "completed", self.logs[-8:])
+        self.assertEqual(self.tr.audio_settings["voice_mode"], "piper")
+        self.assertEqual(self.tr.audio_settings["preferred_piper_voice"], "piper-dmitri-ru")
+        self.assertEqual(self.tr._voice_switch["mode"], "remaining")
+        self.assertEqual(self.tr.build_timeline.call_args.args[0][0]["translated"], "Слово")
+        self.transcribe_video.assert_called_once()
+        self.tr.translate_records_batch.assert_not_called()
+        self.tr.confirm_edge.assert_not_called()
+        self.assertEqual(store.read().generation, confirmed.generation)

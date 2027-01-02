@@ -233,6 +233,14 @@ class Desktop(Window, Samples):
             self.pending_logs.clear()
 
     def task_action(self, data):
+        if isinstance(data, list) and len(data) == 6 and data[0] == "switchVoice":
+            _, key, status, index, voice, mode = data
+            if self.app._switch_task_voice(key, index, voice, mode, expected_status=status):
+                self.post("note", "Смена голоса сохранена. Озвучка продолжится.")
+            else:
+                self.post("note", "Смена голоса не выполнена: проверьте состояние задачи и выбранную модель.")
+            self.queue_dirty = True
+            return
         op, key, status = data
         a = self.app
         task = a._task_snapshot(key)
@@ -246,6 +254,8 @@ class Desktop(Window, Samples):
             a._open_task_details(key)
         elif op == "cancel" and key == a._active_task_id and status == "running":
             a.cancel()
+        elif op == "pauseEdge" and status == "waiting_edge_tts":
+            a._pause_edge_waiting_task(key)
         elif op in ("retry", "remove") and status != "running" and a.tasks_tree.exists(key):
             a.tasks_tree.selection_set(key)
             if op == "retry":

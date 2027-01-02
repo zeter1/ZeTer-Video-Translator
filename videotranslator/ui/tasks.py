@@ -6,6 +6,7 @@ from copy import deepcopy
 from datetime import datetime
 from uuid import uuid4
 import os
+import time
 import logging
 import sqlite3
 from tkinter import ttk
@@ -15,6 +16,11 @@ from videotranslator.recovery.batch import batch_recovery_pending_entries, load_
 from videotranslator.recovery.tasks import (
     RUNNABLE_TASK_STATUSES,
     TERMINAL_TASK_STATUSES,
+    WAITING_EDGE_TTS,
+    PAUSED_EDGE_TTS,
+    next_edge_retry_delay,
+    apply_voice_switch,
+    voice_switch_row,
     create_task_queue_state,
     create_translation_task,
     find_task,
@@ -38,6 +44,8 @@ def _remember_external_completion(tasks):
 _STATUS_LABELS = {
     "queued": "В очереди",
     "WAITING_EXTERNAL_TRANSLATION": "Ожидает перевода",
+    WAITING_EDGE_TTS: "Ожидание соединения",
+    PAUSED_EDGE_TTS: "Приостановлено",
     "running": "Переводится",
     "interrupted": "Продолжение",
     "completed": "Готово",
@@ -103,6 +111,10 @@ class UITasksMixin:
         self.btn_tasks_resume.pack(side="left", padx=(0, 5))
         self.btn_tasks_retry = ttk.Button(controls, text="↻ Повторить выбранную", command=self._retry_selected_task)
         self.btn_tasks_retry.pack(side="left", padx=5)
+        self.btn_tasks_pause_edge = ttk.Button(controls, text="Приостановить ожидание", command=self._pause_edge_waiting_task)
+        self.btn_tasks_pause_edge.pack(side="left", padx=5)
+        self.btn_tasks_switch_voice = ttk.Button(controls, text="Сменить голос", command=self._choose_task_voice)
+        self.btn_tasks_switch_voice.pack(side="left", padx=5)
         self.btn_tasks_remove = ttk.Button(controls, text="🗑 Удалить выбранную", command=self._remove_selected_task)
         self.btn_tasks_remove.pack(side="left", padx=5)
         self.btn_tasks_clear = ttk.Button(controls, text="Очистить завершённые", command=self._clear_finished_tasks)
@@ -415,19 +427,25 @@ class UITasksMixin:
                     return
                 self._active_task_id = None
                 self._refresh_tasks_view()
+                delay = next_edge_retry_delay(self._task_queue_state)
+                if delay is not None:
+                    self._schedule_task_dispatch(max(100, min(1000, int(delay * 1000))))
                 try:
-                    self.lbl_tasks_status.config(text="Очередь выполнена")
+                    self.lbl_tasks_status.config(text="Ожидание восстановления Edge TTS" if delay is not None else "Очередь выполнена")
                 except Exception:
                     pass
                 return
             previous_state = deepcopy(self._task_queue_state)
             previous_dirty = bool(getattr(self, "_task_queue_dirty", False))
+            edge_resume = task["status"] == WAITING_EDGE_TTS
             task["status"] = "running"
             task["started_at"] = task.get("started_at") or _now_iso()
             task["updated_at"] = _now_iso()
             runtime = task.setdefault("runtime", {})
             runtime.update({"progress": 0, "status_text": "Запуск..."})
             batch_state = task.get("batch_state") or {}
+            if edge_resume:
+                batch_state["edge_auto_resume"] = True
             task.pop("stop_intent", None)
             batch_state["run_id"] = uuid4().hex
             batch_state["status"] = "running"
@@ -513,7 +531,13 @@ class UITasksMixin:
                 return
             intent = task.get("stop_intent")
             task["batch_state"] = deepcopy(batch_state)
-            if successful == total:
+            request = task.pop("voice_switch_request", None)
+            switched = bool(request and intent != "cancel" and
+                            successful != total and (not cancelled or intent == "shutdown") and
+                            apply_voice_switch(task, request))
+            if switched:
+                pass  # The exact file is queued with its new voice.
+            elif successful == total:
                 task["status"] = "completed"
                 task["finished_at"] = _now_iso()
             elif intent == "cancel":
@@ -521,6 +545,9 @@ class UITasksMixin:
                 task["finished_at"] = _now_iso()
             elif batch_state.get("status") == "WAITING_EXTERNAL_TRANSLATION" and not cancelled:
                 task["status"] = batch_state["status"]
+                task["finished_at"] = ""
+            elif batch_state.get("status") == WAITING_EDGE_TTS and not cancelled:
+                task["status"] = WAITING_EDGE_TTS
                 task["finished_at"] = ""
             elif intent == "shutdown" or self._closing:
                 task["status"] = "interrupted"
@@ -536,7 +563,8 @@ class UITasksMixin:
             task["updated_at"] = _now_iso()
             runtime = task.setdefault("runtime", {})
             runtime["progress"] = 100 if successful == total else runtime.get("progress", 0)
-            runtime["status_text"] = _STATUS_LABELS.get(task["status"], task["status"])
+            runtime["status_text"] = ("Смена голоса: продолжение локальной озвучкой" if switched
+                                      else _STATUS_LABELS.get(task["status"], task["status"]))
         persisted = self._persist_task_queue_safely()
         if persisted:
             _remember_external_completion([{"batch_state": batch_state}])
@@ -563,6 +591,9 @@ class UITasksMixin:
                 if is_current:
                     self.lbl_tasks_status.config(text="Задача завершена — проверяю следующую в очереди")
                 show_topmost_notification(self.root, title, text, output_dir=output_dir)
+            elif switched:
+                if is_current:
+                    self.lbl_tasks_status.config(text="Голос изменён. Продолжаю локальную озвучку.")
             elif batch_state.get("status") == "WAITING_EXTERNAL_TRANSLATION" and not cancelled:
                 if is_current:
                     self.lbl_tasks_status.config(text="Распознавание завершено. Откройте «Перевод с ИИ».")
@@ -571,6 +602,9 @@ class UITasksMixin:
                             if e.get("status") == task["status"] and e.get("external_job")]
                     if jobs:
                         self._safe_after(0, show, self, jobs)
+            elif task["status"] == WAITING_EDGE_TTS:
+                if is_current:
+                    self.lbl_tasks_status.config(text="Ожидание соединения Edge TTS. Другие задачи продолжатся.")
             elif cancelled:
                 if is_current:
                     self.lbl_tasks_status.config(text="Текущая задача отменена")
@@ -599,10 +633,15 @@ class UITasksMixin:
             task["batch_state"] = deepcopy(batch_state)
             task["status"] = ("cancelled" if intent == "cancel" else
                               "interrupted" if intent == "shutdown" or self._closing else "failed")
+            # A crashed worker must never leave a stale switch request on a
+            # cancelled task. An interrupted worker can resume the saved choice.
+            request = task.pop("voice_switch_request", None)
+            if request and task["status"] == "interrupted":
+                apply_voice_switch(task, request)
             if task["status"] in {"cancelled", "interrupted"}:
                 task["batch_state"]["status"] = task["status"]
             task["updated_at"] = _now_iso()
-            task["finished_at"] = "" if task["status"] == "interrupted" else _now_iso()
+            task["finished_at"] = "" if task["status"] in {"interrupted", "queued"} else _now_iso()
             task.setdefault("runtime", {})["status_text"] = _STATUS_LABELS[task["status"]]
         self._persist_task_queue_safely()
         if is_current:
@@ -741,6 +780,7 @@ class UITasksMixin:
             if str(task.get("status") or "") == "completed":
                 already_completed = True
             else:
+                preserve_edge_grant = task.get("status") == WAITING_EDGE_TTS and not caption_change
                 task["status"] = "queued"
                 task["finished_at"] = ""
                 task["updated_at"] = _now_iso()
@@ -756,6 +796,15 @@ class UITasksMixin:
                     for item in items:
                         item["subtitle_override"] = style
                 batch["status"] = "queued"
+                batch.pop("edge_auto_resume", None)
+                for entry in batch.get("files") or []:
+                    if entry.get("status") == WAITING_EDGE_TTS:
+                        entry["status"] = "pending"
+                    if preserve_edge_grant and isinstance(entry.get("edge_retry"), dict):
+                        entry["edge_retry"]["retry_at"] = 0
+                        entry["edge_retry"]["retry_round"] = 0
+                    else:
+                        entry.pop("edge_retry", None)
                 batch.pop("run_id", None)
                 task.pop("stop_intent", None)
                 runtime = task.setdefault("runtime", {})
@@ -779,6 +828,132 @@ class UITasksMixin:
             return
         self._refresh_tasks_view(select_task_id=task_id)
         self._schedule_task_dispatch(10)
+        return True
+
+    def _local_switch_choices(self):
+        from videotranslator.models.catalog import voice_model, voice_choices
+        choices = {}
+        for voice_id, _ in self.runtime_model_manager.installed_local_voices(language="ru"):
+            item = voice_model(voice_id)
+            if not item:
+                continue
+            if item.get("engine") == "piper" and not self.runtime_model_manager.status("piper-engine").get("installed"):
+                continue
+            label = voice_choices(item).get(voice_id, voice_id)
+            if item.get("engine") == "silero":
+                label += " (только некоммерческое использование)"
+            choices[voice_id] = label
+        return choices
+
+    def _choose_task_voice(self):
+        from tkinter import simpledialog
+        task_id = self._selected_task_id()
+        task = self._task_snapshot(task_id)
+        rows = [r for r in (task.get("batch_state") or {}).get("files", [])
+                if voice_switch_row(task, r.get("file_index")) is not None]
+        if task.get("status") == "running":
+            translator = getattr(self, "_active_translator", None)
+            rows = [r for r in rows if r.get("file_index") == getattr(translator, "_queue_file_index", None)]
+        if not rows:
+            messagebox.showinfo("Смена голоса", "Выберите незавершённое видео с голосом Edge TTS.", parent=self.root)
+            return
+        if len(rows) > 1:
+            listing = "\n".join(f"{r['file_index']}: {os.path.basename((r.get('input') or {}).get('path',''))}" for r in rows)
+            index = simpledialog.askinteger("Видео", listing + "\nНомер видео:", parent=self.root)
+            if index not in [r["file_index"] for r in rows]:
+                return
+        else:
+            index = rows[0]["file_index"]
+        choices = list(self._local_switch_choices().items())
+        if not choices:
+            messagebox.showinfo("Смена голоса", "Установите локальный голос в разделе «Модели».", parent=self.root)
+            return
+        listing = "\n".join(f"{i}: {label}" for i, (_, label) in enumerate(choices, 1))
+        number = simpledialog.askinteger("Локальный голос", listing + "\nНомер голоса:",
+                                         minvalue=1, maxvalue=len(choices), parent=self.root)
+        if number is None:
+            return
+        mode = simpledialog.askinteger("Режим продолжения",
+            "1 — сохранить пригодные реплики Edge из кэша\n2 — озвучить все реплики новым голосом",
+            minvalue=1, maxvalue=2, parent=self.root)
+        if mode is not None:
+            self._switch_task_voice(task_id, index, choices[number-1][0], "remaining" if mode == 1 else "all",
+                                    expected_status=task.get("status"))
+
+    def _switch_task_voice(self, task_id, file_index, voice, mode, *, expected_status=None):
+        if type(file_index) is not int or mode not in {"remaining", "all"} or not isinstance(voice, str):
+            return False
+        if voice not in self._local_switch_choices():
+            messagebox.showwarning("Смена голоса", "Выбранный локальный голос не установлен или недоступен.", parent=self.root)
+            return False
+        request = {"file_index": file_index, "voice": voice, "mode": mode}
+        with self._task_queue_lock:
+            task = find_task(self._task_queue_state, task_id)
+            if (not task or self._closing or task.get("stop_intent") == "cancel"
+                    or (expected_status is not None and task.get("status") != expected_status)
+                    or voice_switch_row(task, file_index) is None):
+                return False
+            previous = deepcopy(task)
+            previous_dirty = bool(getattr(self, "_task_queue_dirty", False))
+
+            def persist():
+                if self._persist_task_queue_safely():
+                    return True
+                task.clear()
+                task.update(previous)
+                self._task_queue_dirty = previous_dirty
+                return False
+
+            if task.get("status") == "running":
+                translator = getattr(self, "_active_translator", None)
+                if (translator is None or getattr(translator, "_queue_task_id", None) != task_id
+                        or getattr(translator, "_queue_file_index", None) != file_index
+                        or getattr(translator, "current_stage", None) != "tts_and_timeline"
+                        or getattr(translator, "_voice_mode", None) != "edge"):
+                    return False
+                budget = translator.__dict__.get("_selected_edge_recovery_budget")
+                if budget is None:
+                    return False
+                def commit():
+                    task["voice_switch_request"] = request
+                    task.setdefault("runtime", {})["status_text"] = "Смена голоса: завершаю текущие запросы"
+                    return persist()
+                if not budget.request_voice_switch(commit):
+                    return False
+            else:
+                if task.get("status") not in {WAITING_EDGE_TTS, PAUSED_EDGE_TTS, "failed", "interrupted", "queued"}:
+                    return False
+                if not apply_voice_switch(task, request) or not persist():
+                    return False
+        self._problem("task_voice_switch_requested", task_id=task_id, file_index=file_index,
+                      new_voice=voice, mode=mode)
+        self._refresh_tasks_view(select_task_id=task_id)
+        self._schedule_task_dispatch(100)
+        return True
+
+    def _pause_edge_waiting_task(self, task_id=None):
+        task_id = task_id or self._selected_task_id()
+        with self._task_queue_lock:
+            task = find_task(self._task_queue_state, task_id)
+            if not task or task.get("status") != WAITING_EDGE_TTS:
+                return False
+            previous = deepcopy(task)
+            previous_dirty = bool(getattr(self, "_task_queue_dirty", False))
+            task["status"] = PAUSED_EDGE_TTS
+            task["updated_at"] = _now_iso()
+            task["batch_state"]["status"] = PAUSED_EDGE_TTS
+            task.setdefault("runtime", {})["status_text"] = "Приостановлено пользователем; готовые реплики сохранены"
+            for entry in task["batch_state"].get("files") or []:
+                if isinstance(entry.get("edge_retry"), dict):
+                    entry["edge_retry"].pop("consent_scope", None)
+            if not self._persist_task_queue_safely():
+                task.clear()
+                task.update(previous)
+                self._task_queue_dirty = previous_dirty
+                self._show_queue_save_error("приостановка ожидания")
+                return False
+        self._refresh_tasks_view(select_task_id=task_id)
+        self._schedule_task_dispatch(100)
         return True
 
     def _remove_selected_task(self):
@@ -857,7 +1032,7 @@ class UITasksMixin:
                 succeeded = sum(str(entry.get("status") or "") == "succeeded" for entry in entries)
                 runtime = task.get("runtime") or {}
                 status = str(task.get("status") or "queued")
-                if status == "running":
+                if status in {"running", WAITING_EDGE_TTS, PAUSED_EDGE_TTS}:
                     progress = f"{succeeded}/{total} • {int(runtime.get('progress') or 0)}%"
                 else:
                     progress = f"{succeeded}/{total}"

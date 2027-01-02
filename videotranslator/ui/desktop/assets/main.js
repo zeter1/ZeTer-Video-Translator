@@ -12,7 +12,7 @@ function shell(){
 const job=id=>s.jobs.find(t=>t.id===id), active=()=>s.jobs.find(t=>['run','review'].includes(t.state))
 const opt=(k,v)=>send('option',[k,v])
 function updateNav(){
- const n=s.jobs.filter(t=>['run','review','wait','resume'].includes(t.state)).length
+ const n=s.jobs.filter(t=>['run','review','wait','resume','edgewait'].includes(t.state)).length
  const queueButton=$('aside .navitem[data-v="queue"]')
  $('.badge',queueButton)?.remove()
  if(n)queueButton.insertAdjacentHTML('beforeend',`<b class="badge">${n}</b>`)

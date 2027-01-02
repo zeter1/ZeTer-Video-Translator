@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from videotranslator.core.compat_bridge import call_legacy_override
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import traceback
 from collections import Counter
@@ -19,7 +19,7 @@ from videotranslator.config import voice_artifact_version
 from videotranslator.media.audio import calc_audio_work_timeout, master_neutral_voice_audio, master_voice_audio as _legacy_master_voice_audio, sample_voice_audio_metrics
 from videotranslator.media.process import run_subprocess as _legacy_run_subprocess
 from videotranslator.network.http import progressive_retry_delay
-from videotranslator.pipeline.tts_generate import SelectedEdgeRecoveryBudget
+from videotranslator.pipeline.tts_generate import EdgeTTSDeferred, SelectedEdgeRecoveryBudget
 from videotranslator.sync.pause import calc_quality_slot, merge_nearby_pause_plan, normalize_tts_text, sanitize_pause_plan, distribute_long_pause
 
 
@@ -81,7 +81,10 @@ class TimelineBuildMixin:
 # CODEX-PHASE TL1 PLAN_JOBS — derive per-segment timing slots
         is_russian = self.target_info.get("code") == "ru"
         self._voice_mode = self.audio_settings.get("voice_mode", "auto") if is_russian else "auto"
-        self._selected_edge_recovery_budget = SelectedEdgeRecoveryBudget()
+        self._selected_edge_recovery_budget = SelectedEdgeRecoveryBudget(
+            defer_enabled=self.__dict__.get("_edge_queue_defer", False),
+            initial_round=self.__dict__.get("_edge_retry_round", 0),
+        )
         self._locked_piper = ""
         if self._voice_mode == "piper":
             self._locked_piper = self.audio_settings.get("preferred_piper_voice") or "piper-dmitri-ru"
@@ -110,6 +113,39 @@ class TimelineBuildMixin:
         if not jobs:
             raise RuntimeError("Нужна хотя бы одна фраза для озвучки.")
         jobs_by_index = {job[1]: job for job in jobs}
+        self._tts_total_jobs = len(jobs)
+        budget = self._selected_edge_recovery_budget
+
+        ready_indices = set()
+        previous_ready = set()
+        scope = self.__dict__.get("_edge_granted_scope")
+        if scope and scope == self.__dict__.get("_edge_resume_consent"):
+            previous_ready = {i for i in self.__dict__.get("_edge_previous_ready_indices", [])
+                              if type(i) is int and i in jobs_by_index}
+
+        def ready_count():
+            return len(ready_indices)
+
+        def check_selected_edge():
+            if self._voice_mode != "edge":
+                return
+            deferred = budget.deferral()
+            if deferred:
+                deferred["retry_after_sec"] = max(deferred["retry_after_sec"], self.edge_network_guard.seconds_until_probe())
+                known_ready = sorted(ready_indices | previous_ready)
+                deferred.update(ready=len(known_ready), ready_indices=known_ready,
+                                checked_ready=ready_count(), total=len(jobs))
+                raise EdgeTTSDeferred(deferred)
+            if budget.permanent_error:
+                raise RuntimeError(f"Ошибка онлайн-озвучки Edge TTS: {budget.permanent_error}. Готовые реплики сохранены; голос не заменён.")
+
+        def report_prepared():
+            count = ready_count()
+            label = f"Озвучено {count}/{len(jobs)} реплик"
+            if self._voice_mode == "edge" and budget.recovering():
+                delay = max(budget.seconds_until_retry(), self.edge_network_guard.seconds_until_probe())
+                label = f"Ожидание Edge TTS: {count}/{len(jobs)} реплик. Повтор через {int(delay + .999)} с"
+            self.set_progress(55 + int(count / max(1, len(jobs)) * 28), label)
 
         self._problem(
             "tts_parallel_preparation_started",
@@ -130,6 +166,7 @@ class TimelineBuildMixin:
             # local preflight must not prevent the normal online fallback path.
             prefer_local = (automatic and self._voice_mode == "auto"
                             and self.hybrid_translation_settings.get("local_piper_fallback", True))
+            self._edge_preflight_active = self._voice_mode == "edge"
             try:
                 if prefer_local:
                     self._voice_mode = "piper"
@@ -149,7 +186,15 @@ class TimelineBuildMixin:
                 if prefer_local:
                     self._voice_mode = "auto"
                 first = (None, 0.0, {})
+            finally:
+                self._edge_preflight_active = False
             prepared[i] = first
+            if first[0]:
+                ready_indices.add(i)
+            report_prepared()
+            if not first[0]:
+                budget.close_voice_switch_window()
+                check_selected_edge()
             if first[0]:
                 provider = first[2].get("source_provider")
                 if provider == "piper":
@@ -157,54 +202,74 @@ class TimelineBuildMixin:
                     self._locked_piper = first[2].get("actual_voice", "")
                     self.log(f"   Диктор для всего видео — {self._locked_piper}")
                     self.set_progress(55, f"Озвучка всего видео — {self._locked_piper}")
+            elif self._voice_mode == "edge":
+                raise RuntimeError("Не удалось подготовить первую реплику Edge TTS. Причина записана в журнале; голос не заменён.")
             elif self._voice_mode != "auto":
                 raise RuntimeError("Закреплённый голос недоступен. Проверьте голос во вкладке «Модели».")
             else:
                 preparation_failures.append(i)
+        # Keep only a bounded window of futures. When the service is deferred,
+        # finish in-flight requests and never mark unsubmitted segments as failed.
         with ThreadPoolExecutor(max_workers=TTS_PREPARE_WORKERS, thread_name_prefix="tts-prepare") as executor:
-            future_by_index = {
-                i: executor.submit(self._prepare_tts_segment, text, voice, i, target_slot, hard_slot)
-                for _zero_index, i, _seg, text, _start, _end, _spoken_slot, target_slot, hard_slot in jobs if i not in prepared
-            }
-            for completed, job in enumerate(jobs, 1):
+            remaining = iter(job for job in jobs if job[1] not in prepared)
+            pending = {}
+
+            def submit_next():
+                if self._voice_mode == "edge" and budget.is_stopped():
+                    return
+                job = next(remaining, None)
+                if job is not None:
+                    _zero_index, i, _seg, text, _start, _end, _spoken_slot, target_slot, hard_slot = job
+                    pending[executor.submit(self._prepare_tts_segment, text, voice, i, target_slot, hard_slot)] = job
+
+            for _ in range(TTS_PREPARE_WORKERS):
+                submit_next()
+            while pending:
                 self._check_cancel()
-                zero_index, i, seg, text, start, end, spoken_slot, target_slot, hard_slot = job
-                self.set_progress(55 + int(completed / max(1, len(jobs)) * 28), f"Озвучка {completed}/{len(jobs)}...")
-                if completed > 1:
-                    self._problem("tts_preparation_progress", completed=completed-1, total=len(jobs))
-                if i in prepared:
+                done, _ = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
+                if not done:
+                    if self._voice_mode == "edge" and budget.recovering():
+                        report_prepared()
                     continue
-                try:
-                    final_path, tts_dur, stats = future_by_index[i].result()
-                    prepared[i] = (final_path, tts_dur, stats)
-                    if not final_path:
+                for future in sorted(done, key=lambda item: pending[item][1]):
+                    job = pending.pop(future)
+                    _zero_index, i, _seg, text, _start, _end, _spoken_slot, _target_slot, _hard_slot = job
+                    try:
+                        final_path, tts_dur, stats = future.result()
+                        prepared[i] = (final_path, tts_dur, stats)
+                        if final_path:
+                            ready_indices.add(i)
+                        if not final_path and not (self._voice_mode == "edge" and budget.is_stopped()):
+                            preparation_failures.append(i)
+                    except CancelledError:
+                        raise
+                    except Exception as exc:
                         preparation_failures.append(i)
-                except CancelledError:
-                    raise
-                except Exception as exc:
-                    preparation_failures.append(i)
-                    prepared[i] = (None, 0.0, {})
-                    self.log(f"      ⚠️ TTS-сегмент {i} не подготовлен: {compact_exception(exc)}")
-                    self._problem(
-                        "tts_segment_failed",
-                        level="warning",
-                        message="Первый проход подготовки TTS-сегмента завершился исключением; будет второй проход.",
-                        tts_segment_index=i,
-                        voice=voice,
-                        text_length=len(text),
-                        text_sha256=hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest(),
-                        exception={
-                            "type": type(exc).__name__,
-                            "category": classify_exception(exc),
-                            "message": compact_exception(exc, max_len=1000),
-                            "chain": exception_chain(exc),
-                            "traceback": redact_diagnostic_text(traceback.format_exc()),
-                        },
-                    )
+                        prepared[i] = (None, 0.0, {})
+                        self.log(f"      TTS-сегмент {i} не подготовлен: {compact_exception(exc)}")
+                        self._problem(
+                            "tts_segment_failed", level="warning",
+                            message="Первый проход подготовки TTS-сегмента завершился исключением.",
+                            tts_segment_index=i, voice=voice, text_length=len(text),
+                            text_sha256=hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest(),
+                            exception={"type": type(exc).__name__, "category": classify_exception(exc),
+                                       "message": compact_exception(exc, max_len=1000),
+                                       "chain": exception_chain(exc),
+                                       "traceback": redact_diagnostic_text(traceback.format_exc())},
+                        )
+                    report_prepared()
+                    self._problem("tts_preparation_progress", completed=ready_count(), total=len(jobs))
+                    submit_next()
+        budget.close_voice_switch_window()
+        check_selected_edge()
+        preparation_failures.sort()
 
 # CODEX-PHASE TL3 RECOVERY — sequential retry and controlled gTTS fallback
 # CODEX-PHASE TL3A EDGE_RECOVERY — sequential selected-voice recovery for first-pass failures
-        if preparation_failures and self._voice_mode in {"edge", "piper"}:
+        if preparation_failures and self._voice_mode == "edge":
+            raise RuntimeError(f"Edge TTS: не удалось подготовить реплики {', '.join(map(str, preparation_failures[:10]))}. "
+                               "Подробная причина в журнале; готовые реплики сохранены, голос не заменён.")
+        if preparation_failures and self._voice_mode == "piper":
             raise RuntimeError(f"Голос {self._locked_piper or voice} недоступен для фразы {preparation_failures[0]}. "
                                "Готовые реплики сохранены, другой голос не подставлен.")
         if preparation_failures:
@@ -580,6 +645,7 @@ class TimelineBuildMixin:
                                                for (p, model), n in voice_counts.items()]
             self.tts_stats["voice_consistency"] = (
                 "mixed_gtts_fallback" if self.tts_stats.get("gtts_fallback", 0)
+                else "mixed_user_voice_switch" if self.__dict__.get("_voice_switch") and piper_total and len(voice_counts)>1
                 else "mixed_piper_fallback" if piper_total and len(voice_counts)>1
                 else "piper_only" if piper_total else "selected_voice_only"
             )

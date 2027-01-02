@@ -20,6 +20,7 @@ from videotranslator.media.process import find_ffmpeg as _legacy_find_ffmpeg, fi
 from videotranslator.media.video import output_has_video_and_audio as _legacy_output_has_video_and_audio
 from videotranslator.network.translation_circuit import SharedTranslationCircuit
 from videotranslator.translation.workflow import WAITING
+from videotranslator.recovery.tasks import WAITING_EDGE_TTS, edge_retry_delay
 from videotranslator.pipeline.translator import VideoTranslator as _legacy_VideoTranslator
 from videotranslator.recovery.batch import get_batch_recovery_state_path as _legacy_get_batch_recovery_state_path, input_file_signature, save_batch_recovery_state, verify_retry_source
 from videotranslator.reports.output import make_unique_output_path
@@ -60,6 +61,11 @@ def _confirm_edge(app, translator, filename, voice):
     def current():
         return (not app._closing and not app._cancel_event.is_set()
                 and app._active_translator is translator)
+    scope = getattr(translator, "_edge_consent_scope", "")
+    if (isinstance(scope, str) and len(scope) == 64
+            and scope == getattr(translator, "_edge_resume_consent", None) and current()):
+        translator._edge_granted_scope = scope
+        return True
     def ask():
         nonlocal accepted
         try:
@@ -68,6 +74,9 @@ def _confirm_edge(app, translator, filename, voice):
                 accepted = messagebox.askyesno("Онлайн-озвучка Edge",
                     f"{filename}\nГолос — {label}.\n\nПередать текст перевода этого видео в Microsoft "
                     "для озвучки? Видео и исходный звук останутся на компьютере. "
+                    "При временных сбоях разрешён автоматический повтор того же подтверждённого "
+                    "текста этим голосом, в том числе после перезапуска. При изменении текста "
+                    "или голоса понадобится новое подтверждение. "
                     "При отказе сборка остановится, перевод сохранится.", parent=app.root)
         finally:
             done.set()
@@ -76,7 +85,10 @@ def _confirm_edge(app, translator, filename, voice):
     while not done.wait(0.1):
         if not current():
             return False
-    return accepted is True and current()
+    granted = accepted is True and current()
+    if granted and isinstance(scope, str) and len(scope) == 64:
+        translator._edge_granted_scope = scope
+    return granted
 
 
 class UIBatchWorkerMixin:
@@ -191,9 +203,12 @@ class UIBatchWorkerMixin:
                     and settings.get("format") == "srt")
 
         def receipt_for(entry):
+            value = receipt_settings
             if "subtitle_override" in entry:
-                return _digest([receipt_settings, entry["subtitle_override"]])
-            return receipt_settings
+                value = _digest([value, entry["subtitle_override"]])
+            if "voice_override" in entry:
+                value = _digest([value, "voice_override", entry["voice_override"]])
+            return value
 
         def owned_output(entry, idx):
             if requires_srt(entry) and "srt_proof" not in (entry.get("completion_receipt") or {}):
@@ -235,6 +250,14 @@ class UIBatchWorkerMixin:
                 else:
                     entry = raw_entry
 
+                if queue_owned and entry.get("status") == WAITING_EDGE_TTS and edge_retry_delay(entry) > 0:
+                    continue
+                if queue_owned and batch_state.get("edge_auto_resume") is True and entry.get("status") in {
+                    "failed", "missing", "cancelled", WAITING.value
+                }:
+                    continue
+                edge_meta = entry.get("edge_retry")
+                edge_meta = edge_meta if isinstance(edge_meta, dict) else {}
                 idx = safe_nonnegative_int(entry.get("file_index"), position) or position
                 input_info = entry.get("input") if isinstance(entry.get("input"), dict) else {}
                 file_path = str(input_info.get("path") or "")
@@ -435,8 +458,27 @@ class UIBatchWorkerMixin:
                     network_notice_cb=self._threadsafe_network_notice,
                 )
                 translator.shared_translation_circuit = shared_translation_circuit
+                translator._queue_file_index = idx
+                translator._queue_task_id = task_id
+                file_audio_settings = audio_settings
+                override = entry.get("voice_override")
+                if isinstance(override, dict):
+                    from videotranslator.models.catalog import voice_model
+                    if override.get("mode") not in {"remaining", "all"} or not voice_model(override.get("voice", "")):
+                        raise ValueError("Invalid local voice override")
+                    file_audio_settings = dict(audio_settings or {}, voice_mode="piper",
+                                               preferred_piper_voice=override["voice"],
+                                               local_piper_fallback=True, auto_ru=False)
+                    translator._voice_switch = dict(override)
+                    self._problem("tts_user_voice_switch", file_index=idx, old_voice=voice,
+                                  new_voice=override["voice"], mode=override["mode"])
                 self._active_translator = translator
-                if (audio_settings or {}).get("voice_mode") == "edge":
+                if (file_audio_settings or {}).get("voice_mode") == "edge":
+                    translator._edge_queue_defer = queue_owned
+                    translator._edge_retry_round = min(5, safe_nonnegative_int(edge_meta.get("retry_round"), 0))
+                    translator._edge_resume_consent = edge_meta.get("consent_scope", "")
+                    prior_indices = edge_meta.get("ready_indices", [])
+                    translator._edge_previous_ready_indices = prior_indices if isinstance(prior_indices, list) else []
                     translator.confirm_edge = lambda name, code, owner=translator: _confirm_edge(self, owner, name, code)
                 source_identity = _identity(Path(file_path))
                 if verified_identity is not None and source_identity != verified_identity:
@@ -489,14 +531,33 @@ class UIBatchWorkerMixin:
                         volume,
                         target_info=target_info,
                         review_before_tts=review,
-                        audio_settings=audio_settings,
+                        audio_settings=file_audio_settings,
                         **mix_kwargs,
                     )
                     effective_output_path = str(getattr(translator, "completed_output_path", "") or output_path)
-                    if file_ok is WAITING:
+                    deferred = getattr(translator, "last_edge_deferred", None)
+                    if queue_owned and isinstance(deferred, dict) and not self._cancel_event.is_set():
+                        delay = min(120.0, max(1.0, float(deferred["retry_after_sec"])))
+                        scope = getattr(translator, "_edge_granted_scope", "")
+                        entry["edge_retry"] = {
+                            "retry_at": time.time() + delay,
+                            "retry_round": min(5, safe_nonnegative_int(deferred.get("retry_round"), 0)),
+                            "ready": safe_nonnegative_int(deferred.get("ready"), 0),
+                            "ready_indices": deferred.get("ready_indices", []),
+                            "checked_ready": safe_nonnegative_int(deferred.get("checked_ready"), 0),
+                            "total": safe_nonnegative_int(deferred.get("total"), 0),
+                            "first_failed_segment": deferred.get("first_failed_segment"),
+                            "consent_scope": scope if isinstance(scope, str) and len(scope) == 64 else "",
+                        }
+                        entry.update(status=WAITING_EDGE_TTS, last_error="")
+                        if batch_state.get("external") is True and getattr(translator, "external_job_id", None):
+                            entry["external_job"] = translator.external_job_id
+                    elif file_ok is WAITING:
+                        entry.pop("edge_retry", None)
                         entry.update(status=WAITING.value, external_job=translator.external_job_id,
                                      output_path="", last_error="")
                     elif file_ok:
+                        entry.pop("edge_retry", None)
                         successful += 1
                         if batch_state.get("external") is True and getattr(translator, "external_job_id", None):
                             entry["external_job"] = translator.external_job_id
@@ -507,6 +568,7 @@ class UIBatchWorkerMixin:
                             "last_error": "",
                         })
                     else:
+                        entry.pop("edge_retry", None)
                         self._log(f"⚠️ Файл не обработан: {file_path}")
                         reason = getattr(translator, "last_file_error", "")
                         entry.update({
@@ -517,8 +579,9 @@ class UIBatchWorkerMixin:
                     entry["elapsed_sec"] = round(time.monotonic() - file_started_at, 3)
                     self._problem(
                         "batch_file_finished",
-                        level="info" if file_ok or file_ok is WAITING else "warning",
-                        message="Обработка файла закончена.",
+                        level="info" if file_ok or file_ok is WAITING or entry["status"] == WAITING_EDGE_TTS else "warning",
+                        message=("Задача ожидает Edge TTS." if entry["status"] == WAITING_EDGE_TTS
+                                 else "Обработка файла закончена."),
                         file_index=idx,
                         files_total=total,
                         input_path=os.path.abspath(file_path),
@@ -532,6 +595,7 @@ class UIBatchWorkerMixin:
                     self._log(f"\n❌ НЕОЖИДАННАЯ ОШИБКА ФАЙЛА: {file_path}")
                     self._log(f"{type(exc).__name__}: {exc}")
                     self._log(traceback.format_exc())
+                    entry.pop("edge_retry", None)
                     entry.update({
                         "status": "failed",
                         "elapsed_sec": round(time.monotonic() - file_started_at, 3),
@@ -582,6 +646,8 @@ class UIBatchWorkerMixin:
                                 self._problem("completed_checkpoint_cleanup_failed",
                                               level="warning", exception=compact_exception(exc))
 
+                if queue_owned and isinstance(getattr(translator, "last_edge_deferred", None), dict) and translator.last_edge_deferred.get("voice_switch_requested"):
+                    break
                 if queue_owned and hasattr(self, "_set_progress_for_task"):
                     self._safe_after(300, self._set_progress_for_task, task_id, 0, "", *progress_scope)
                 else:
@@ -601,14 +667,19 @@ class UIBatchWorkerMixin:
                 for entry in entries
             )
             waiting = sum(isinstance(e, dict) and e.get("status") == WAITING.value for e in entries)
+            edge_waiting = sum(isinstance(e, dict) and e.get("status") == WAITING_EDGE_TTS for e in entries)
             batch_state["status"] = (
                 "completed" if successful == total else "cancelled" if cancelled
-                else WAITING.value if waiting == pending else "incomplete"
+                else WAITING_EDGE_TTS if edge_waiting else WAITING.value if waiting == pending else "incomplete"
             )
+            if not edge_waiting:
+                batch_state.pop("edge_auto_resume", None)
             save_state_safely()
             self._resume_batch_state = None if successful == total else batch_state
 
             summary = batch_summary(successful, total, waiting, failed, cancelled)
+            if edge_waiting:
+                summary += f"\nОжидают восстановления Edge TTS: {edge_waiting}. Повтор автоматически."
             if failed and batch_state.get("diagnostic_session_id"):
                 summary += "\nДля разбора ошибки откройте «Задачи» → «Подробности» → «Диагностика ZIP»."
             self._log(
@@ -620,7 +691,7 @@ class UIBatchWorkerMixin:
             )
             self._problem(
                 "batch_finished",
-                level="info" if successful == total or batch_state["status"] == WAITING.value else "warning",
+                level="info" if successful == total or batch_state["status"] in {WAITING.value, WAITING_EDGE_TTS} else "warning",
                 message=("Пакет ожидает внешнего перевода." if batch_state["status"] == WAITING.value
                          else "Пакетная обработка завершена."),
                 successful=successful,
@@ -628,16 +699,19 @@ class UIBatchWorkerMixin:
                 failed=failed,
                 pending=pending,
                 waiting=waiting,
+                edge_waiting=edge_waiting,
                 batch_status=batch_state["status"],
                 cancelled=cancelled,
                 elapsed_sec=round(time.monotonic() - batch_started_at, 3),
                 output_dir=os.path.abspath(out_folder),
                 normal_log=log_path,
             )
-            has_errors = successful + waiting < total and not cancelled
+            has_errors = successful + waiting + edge_waiting < total and not cancelled
             status_text = "Отменено" if cancelled else ("Завершено с ошибками" if has_errors else "Завершено")
             if batch_state["status"] == WAITING.value:
                 status_text = "Ожидает перевода"
+            elif batch_state["status"] == WAITING_EDGE_TTS:
+                status_text = "Ожидание Edge TTS"
             if queue_owned and hasattr(self, "_set_progress_for_task"):
                 self._safe_after(0, self._set_progress_for_task, task_id, 0, status_text, *progress_scope)
             else:

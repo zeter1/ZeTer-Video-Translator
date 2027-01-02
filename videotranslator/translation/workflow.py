@@ -147,6 +147,16 @@ class Job:
             from videotranslator.config import get_voice_options
             voice = translator.selected_voice
             _require(voice in get_voice_options("Русский").values(), "Этот голос Edge недоступен")
+            # Scope a repeat permission to this exact confirmed revision, source,
+            # selected voice and synthesis settings. Preferences alone never grant it.
+            snapshot = getattr(self, "snapshot", None)
+            if snapshot is not None and snapshot.confirmed:
+                payload = [snapshot.manifest.job_id, snapshot.generation,
+                           snapshot.manifest.source_fingerprint, voice, snapshot.translations,
+                           self.info.get("flags", {}), translator.audio_settings]
+                translator._edge_consent_scope = hashlib.sha256(
+                    json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                               separators=(",", ":")).encode("utf-8")).hexdigest()
             confirm = getattr(translator, "confirm_edge", None)
             _require(callable(confirm) and confirm(self.video.name, voice) is True,
                      "Отправка текста в Microsoft не разрешена. Озвучка остановлена.")

@@ -41,7 +41,7 @@ class NetworkVoiceMixin:
         selected = getattr(self, "_voice_mode", "auto") == "edge"
         budget = self.__dict__.get("_selected_edge_recovery_budget")
         if selected:
-            self.log("      Edge TTS недоступен: ожидаю выбранный голос в пределах общего лимита видео.")
+            self.log("      Edge TTS недоступен: ожидаю восстановления выбранного голоса без автоматической замены.")
         else:
             self.log(
                 "      🔀 Edge TTS недоступен: ручная смена VPN не требуется; "
@@ -59,7 +59,7 @@ class NetworkVoiceMixin:
             voice=self.selected_voice,
             incident=incident,
             reason=reason,
-            wait_sec=round(budget.remaining(), 2) if selected and budget is not None else 0,
+            wait_sec=budget.diagnostic_remaining() if selected and budget is not None else 0,
             automatic_fallback_after_sec=None if selected else 0,
             user_action_required=False,
         )

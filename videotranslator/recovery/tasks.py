@@ -6,6 +6,8 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 import os
+import math
+import time
 from uuid import uuid4
 
 from videotranslator.config import TASK_QUEUE_SCHEMA_VERSION
@@ -13,9 +15,11 @@ from videotranslator.core.io import atomic_write_json, backup_corrupt_file
 from videotranslator.core.paths import get_translation_checkpoints_dir
 
 
-RUNNABLE_TASK_STATUSES = {"queued", "interrupted"}
+WAITING_EDGE_TTS = "waiting_edge_tts"
+PAUSED_EDGE_TTS = "paused_edge_tts"
+RUNNABLE_TASK_STATUSES = {"queued", "interrupted", WAITING_EDGE_TTS}
 TERMINAL_TASK_STATUSES = {"completed", "failed", "cancelled"}
-KNOWN_TASK_STATUSES = RUNNABLE_TASK_STATUSES | TERMINAL_TASK_STATUSES | {"running", "WAITING_EXTERNAL_TRANSLATION"}
+KNOWN_TASK_STATUSES = RUNNABLE_TASK_STATUSES | TERMINAL_TASK_STATUSES | {"running", "WAITING_EXTERNAL_TRANSLATION", PAUSED_EDGE_TTS}
 
 
 def _now_iso() -> str:
@@ -258,6 +262,56 @@ def save_task_queue_state(state: dict, path: Path | None = None) -> None:
     atomic_write_json(path or get_task_queue_state_path(), state)
 
 
+def voice_switch_row(task, file_index):
+    """Only an unfinished external Russian dubbing file with a selected Edge voice."""
+    batch = task.get("batch_state") or {}
+    settings = batch.get("settings") or {}
+    if batch.get("external") is not True or (settings.get("audio") or {}).get("voice_mode") != "edge":
+        return None
+    if not str(settings.get("voice") or "").startswith("ru-RU-"):
+        return None
+    for row in batch.get("files") or []:
+        if not isinstance(row, dict) or row.get("file_index") != file_index:
+            continue
+        captions = row.get("subtitle_override", settings.get("subtitles")) or {}
+        if not isinstance(captions, dict):
+            return None
+        if (row.get("status") in {"processing", "failed", "pending", "cancelled", WAITING_EDGE_TTS}
+                and row.get("external_job") and not row.get("completion_receipt")
+                and not row.get("voice_override") and captions.get("mode") != "orig"):
+            return row
+    return None
+
+
+def apply_voice_switch(task, request):
+    """Apply a durable user instruction to one file, preserving other receipts."""
+    from videotranslator.models.catalog import voice_model
+    if not isinstance(request, dict) or request.get("mode") not in {"remaining", "all"}:
+        return False
+    if task.get("status") in {"completed", "cancelled"}:
+        return False
+    voice = request.get("voice")
+    if not isinstance(voice, str) or not voice_model(voice):
+        return False
+    row = voice_switch_row(task, request.get("file_index"))
+    if row is None:
+        return False
+    row["voice_override"] = {"voice": voice, "mode": request["mode"]}
+    row["status"] = "pending"
+    row["last_error"] = ""
+    row.pop("edge_retry", None)
+    batch = task["batch_state"]
+    batch["status"] = "queued"
+    batch["edge_auto_resume"] = True
+    task["status"] = "queued"
+    task["finished_at"] = ""
+    task["updated_at"] = _now_iso()
+    task.setdefault("runtime", {})["status_text"] = "Смена голоса: продолжение локальной озвучкой"
+    task.pop("voice_switch_request", None)
+    task.pop("stop_intent", None)
+    return True
+
+
 def recover_interrupted_tasks(state: dict) -> bool:
     """Convert tasks left running by process exit into resumable FIFO entries."""
     changed = False
@@ -274,6 +328,7 @@ def recover_interrupted_tasks(state: dict) -> bool:
                 task["finished_at"] = task.get("finished_at") or _now_iso()
                 task["updated_at"] = _now_iso()
                 batch["status"] = "cancelled"
+                task.pop("voice_switch_request", None)
                 runtime = task.setdefault("runtime", {})
                 runtime["status_text"] = "Отменено"
                 changed = True
@@ -293,7 +348,8 @@ def recover_interrupted_tasks(state: dict) -> bool:
                     for entry in entries
                 )
             )
-            task["status"] = "completed" if completed_on_disk else "interrupted"
+            task["status"] = ("completed" if completed_on_disk else
+                              WAITING_EDGE_TTS if batch.get("status") == WAITING_EDGE_TTS else "interrupted")
             task["updated_at"] = _now_iso()
             runtime = task.setdefault("runtime", {})
             if completed_on_disk:
@@ -301,21 +357,56 @@ def recover_interrupted_tasks(state: dict) -> bool:
                 runtime["progress"] = 100
                 runtime["status_text"] = "Готово"
             else:
-                runtime["status_text"] = "Прервано — будет продолжено"
+                runtime["status_text"] = ("Ожидание Edge TTS" if task["status"] == WAITING_EDGE_TTS
+                                          else "Прервано — будет продолжено")
             changed = True
-        if task.get("status") not in {"completed", "cancelled"} and (status == "running" or str(batch.get("status") or "") in {
+        if task.get("status") not in {"completed", "cancelled", WAITING_EDGE_TTS, PAUSED_EDGE_TTS} and (status == "running" or str(batch.get("status") or "") in {
             "running",
             "cancellation_requested",
             "worker_failed",
         }):
             batch["status"] = "interrupted"
             changed = True
+        request = task.get("voice_switch_request")
+        if request is not None:
+            if task.get("status") not in {"completed", "cancelled"}:
+                apply_voice_switch(task, request)
+            task.pop("voice_switch_request", None)
+            changed = True
     return changed
 
 
-def next_runnable_task(state: dict) -> dict | None:
+def edge_retry_delay(entry, now=None):
+    """Persist wall-clock deadlines, with safe recovery from corrupt/shifted clocks."""
+    now = time.time() if now is None else now
+    try:
+        retry_at = float((entry.get("edge_retry") or {}).get("retry_at", 0))
+        delay = retry_at - now
+        if not math.isfinite(delay) or delay > 180:
+            return 0.0
+        return max(0.0, delay)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def next_edge_retry_delay(state, now=None):
+    delays = []
     for task in state.get("tasks") or []:
-        if str(task.get("status") or "queued") in RUNNABLE_TASK_STATUSES:
+        if task.get("status") == WAITING_EDGE_TTS:
+            entries = (task.get("batch_state") or {}).get("files") or []
+            delays.append(min((edge_retry_delay(e, now) for e in entries
+                               if isinstance(e, dict) and e.get("status") == WAITING_EDGE_TTS), default=0.0))
+    return min(delays) if delays else None
+
+
+def next_runnable_task(state: dict, now=None) -> dict | None:
+    # Newly queued files have priority over a service retry, so an unavailable
+    # online voice does not monopolize the single worker.
+    for task in state.get("tasks") or []:
+        if str(task.get("status") or "queued") in {"queued", "interrupted"}:
+            return task
+    for task in state.get("tasks") or []:
+        if task.get("status") == WAITING_EDGE_TTS and next_edge_retry_delay({"tasks": [task]}, now) <= 0:
             return task
     return None
 

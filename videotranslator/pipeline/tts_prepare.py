@@ -13,9 +13,38 @@ from videotranslator.sync.pause import edge_rate_from_speed
 class TTSPrepareMixin:
     """Focused behavior-preserving mixin extracted for AI-local navigation."""
 
+    def _restore_previous_edge_audio(self, text, voice, index, rate_pct):
+        """Read only exact matching cached Edge audio; never call the online service."""
+        switch = self.__dict__.get("_voice_switch")
+        if (not isinstance(switch, dict) or switch.get("mode") != "remaining"
+                or self._voice_mode != "piper" or rate_pct != 0):
+            return None
+        self._check_cancel()
+        key = self.tts_cache.make_key(text, voice, 0, "edge_tts", self.target_info.get("code") or "target")
+        raw = os.path.join(self.temp_dir, f"seg_{index:05d}_retained_edge.mp3")
+        wav = os.path.join(self.temp_dir, f"seg_{index:05d}_retained_edge.wav")
+        with self.tts_cache.key_lock(key):
+            if not self.tts_cache.restore(key, raw):
+                return None
+        if not polish_tts_audio(self.ffmpeg, raw, wav, lambda msg: self._tts_segment_log(index, msg),
+                                cancel_event=self.cancel, audio_settings=self.audio_settings):
+            return None
+        duration = get_audio_duration(self.ffprobe, wav, lambda msg: self._tts_segment_log(index, msg))
+        if not math.isfinite(duration) or duration <= 0:
+            return None
+        self._increment_tts_stat("cache_hits")
+        self._increment_tts_stat("edge_cache_hits")
+        self._increment_tts_stat("retained_edge_segments")
+        self._problem("tts_user_retained_edge", tts_segment_index=index, voice=voice)
+        return wav, "edge_tts"
+
     def _get_prepared_tts_audio(self, text: str, voice: str, index: int,
                                 rate_pct: int, tag: str) -> tuple[str | None, str]:
         """Возвращает подготовленный WAV и фактического провайдера финального исходника."""
+        if self.__dict__.get("_voice_switch"):
+            retained = TTSPrepareMixin._restore_previous_edge_audio(self, text, voice, index, rate_pct)
+            if retained:
+                return retained
         target_code = self.target_info.get("code") or "target"
         prepared_path = os.path.join(self.temp_dir, f"seg_{index:05d}_{tag}.wav")
         prepared_settings = self.audio_settings
@@ -191,7 +220,8 @@ class TTSPrepareMixin:
             min(speed_needed_total, self.speech_speed_limit),
             speed_limit=self.speech_speed_limit,
         )
-        if native_rate > 0 and current_provider in {"edge_tts", "gtts"}:
+        if (native_rate > 0 and current_provider in {"edge_tts", "gtts"}
+                and not (self.__dict__.get("_voice_switch") and self._voice_mode == "piper")):
             self._check_cancel()
             candidate_result = self._get_prepared_tts_audio(
                 text, voice, index, native_rate, f"edge_{native_rate}"

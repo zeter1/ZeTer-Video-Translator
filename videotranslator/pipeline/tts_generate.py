@@ -31,7 +31,47 @@ def _piper_model_revision(model_path) -> str:
     return f"{stat.st_size}:{stat.st_mtime_ns}:{config_part}"
 
 
-SELECTED_EDGE_RECOVERY_SEC = 300.0
+SELECTED_EDGE_RECOVERY_SEC = None  # Transient outages remain recoverable until cancellation.
+SELECTED_EDGE_RETRY_DELAYS = (5.0, 15.0, 30.0, 60.0, 120.0)
+
+
+def _edge_http_status(exc):
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        for value in (getattr(exc, "status", None), getattr(exc, "status_code", None),
+                      getattr(getattr(exc, "response", None), "status", None),
+                      getattr(getattr(exc, "response", None), "status_code", None)):
+            if type(value) is int and 400 <= value <= 599:
+                return value
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+def _selected_edge_transient(exc):
+    """Only recognised transport failures are eligible for automatic recovery."""
+    status = _edge_http_status(exc)
+    if status is not None:
+        return status in {408, 425, 429} or 500 <= status <= 599
+    for item in exception_chain(exc):
+        if item.get("category") in {"network_connection", "network_timeout", "timeout", "rate_limit"}:
+            return True
+        detail = (item.get("type", "") + " " + item.get("message", "")).lower()
+        if any(marker in detail for marker in ("connectionclosed", "1006", "server disconnected", "ws connection closed")):
+            return True
+    return isinstance(exc, (ConnectionError, TimeoutError))
+
+
+class EdgeVoiceSwitchRequested(Exception):
+    """Stop only a pending online synthesis, not the entire video."""
+
+
+class EdgeTTSDeferred(RuntimeError):
+    """A cooperative queue handoff, not a file failure."""
+
+    def __init__(self, details):
+        self.details = dict(details)
+        super().__init__("Edge TTS: ожидание восстановления соединения.")
 
 
 class SelectedEdgeRecoveryBudget:
@@ -41,15 +81,26 @@ class SelectedEdgeRecoveryBudget:
     even when multiple workers wait concurrently.
     """
 
-    def __init__(self, limit=SELECTED_EDGE_RECOVERY_SEC, clock=None):
-        self.limit = float(limit)
+    def __init__(self, limit=SELECTED_EDGE_RECOVERY_SEC, clock=None, *, defer_enabled=False, initial_round=0):
+        self.limit = None if limit is None else float(limit)
         self.clock = clock or time.monotonic
         self.lock = threading.Lock()
         self.spent = 0.0
         self.since = None
         self.in_flight = 0
+        self.next_retry = 0.0
+        self.retry_round = max(0, min(5, int(initial_round)))
+        self.defer_enabled = bool(defer_enabled)
+        self.failed_probes = 0
+        self.deferred = False
+        self.failed_segment = None
+        self.permanent_error = ""
+        self.switch_open = True
+        self.switch_requested = False
 
     def _remaining(self):
+        if self.limit is None:
+            return float("inf")
         elapsed = 0.0 if self.since is None else max(0.0, self.clock() - self.since)
         return max(0.0, self.limit - self.spent - elapsed)
 
@@ -61,20 +112,79 @@ class SelectedEdgeRecoveryBudget:
         with self.lock:
             return self.since is not None
 
-    def failure(self):
+    def failure(self, *, schedule=False, can_defer=False, segment_index=None):
         with self.lock:
             if self.since is None:
                 self.since = self.clock()
+            if schedule:
+                delay = SELECTED_EDGE_RETRY_DELAYS[min(self.retry_round, len(SELECTED_EDGE_RETRY_DELAYS) - 1)]
+                self.retry_round = min(5, self.retry_round + 1)
+                self.next_retry = max(self.next_retry, self.clock() + delay)
+                if can_defer:
+                    self.failed_probes += 1
+                    if self.failed_segment is None:
+                        self.failed_segment = segment_index
+                    if self.defer_enabled and (self.failed_probes >= 2 or self.retry_round >= 3):
+                        self.deferred = True
+
+    def request_voice_switch(self, commit=None):
+        with self.lock:
+            if not self.switch_open or self.switch_requested:
+                return False
+            if commit is not None and not commit():
+                return False
+            self.switch_requested = True
+            self.deferred = True
+            return True
+
+    def voice_switch_requested(self):
+        with self.lock:
+            return self.switch_requested
+
+    def close_voice_switch_window(self):
+        with self.lock:
+            self.switch_open = False
+
+    def deferral(self):
+        with self.lock:
+            if not self.deferred or (self.permanent_error and not self.switch_requested):
+                return None
+            return {"retry_round": self.retry_round,
+                    "retry_after_sec": max(1.0, self.next_retry - self.clock()),
+                    "first_failed_segment": self.failed_segment,
+                    "voice_switch_requested": self.switch_requested}
+
+    def stop_permanent(self, exc):
+        with self.lock:
+            self.permanent_error = compact_exception(exc, max_len=400)
+
+    def is_stopped(self):
+        with self.lock:
+            return self.deferred or bool(self.permanent_error)
+
+    def seconds_until_retry(self):
+        with self.lock:
+            return max(0.0, self.next_retry - self.clock())
+
+    def diagnostic_remaining(self):
+        return None if self.limit is None else round(self.remaining(), 2)
 
     def recovered(self):
         with self.lock:
+            if self.deferred or self.permanent_error:
+                return
             if self.since is not None:
                 self.spent += max(0.0, self.clock() - self.since)
                 self.since = None
+            self.next_retry = 0.0
+            self.retry_round = 0
+            self.failed_probes = 0
+            self.failed_segment = None
 
     def try_enter(self):
         with self.lock:
-            if self._remaining() <= 0 or self.in_flight >= (1 if self.since is not None else 2):
+            if (self.deferred or self.permanent_error or self._remaining() <= 0 or self.clock() < self.next_retry
+                    or self.in_flight >= (1 if self.since is not None else 2)):
                 return False
             self.in_flight += 1
             return True
@@ -153,10 +263,28 @@ class TTSGenerateMixin:
             timeout = min(timeout, budget.remaining())
             if timeout <= 0:
                 raise TimeoutError("Исчерпан лимит восстановления Edge TTS для видео")
-        await asyncio.wait_for(
-            edge_tts.Communicate(text, voice, rate=rate, pitch="+0Hz").save(path),
-            timeout=timeout,
-        )
+        async def save_audio():
+            await edge_tts.Communicate(text, voice, rate=rate, pitch="+0Hz").save(path)
+
+        async def save_with_switch():
+            if budget is None or getattr(self, "_voice_mode", "auto") != "edge":
+                return await save_audio()
+            if budget.voice_switch_requested():
+                raise EdgeVoiceSwitchRequested()
+            task = asyncio.create_task(save_audio())
+            try:
+                while True:
+                    if budget.voice_switch_requested():
+                        raise EdgeVoiceSwitchRequested()
+                    done, _ = await asyncio.wait({task}, timeout=.25)
+                    if done:
+                        return task.result()
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        await asyncio.wait_for(save_with_switch(), timeout=timeout)
 
     def _run_edge_tts(self, text: str, path: str, voice: str, rate: str = "+0%"):
         asyncio.run(self._edge_tts_async(text, path, voice, rate=rate))
@@ -297,27 +425,40 @@ class TTSGenerateMixin:
 
     def _retry_selected_edge(self, text, path, voice, rate_pct, segment_index,
                              rate, target_code, text_hash, edge_key):
-        """Use a shared per-video recovery budget; never substitute a selected voice."""
+        """Recover a selected voice, or cooperatively return it to the durable queue."""
         guard = self.edge_network_guard
         budget = self.__dict__.get("_selected_edge_recovery_budget")
         if budget is None:
-            budget = SelectedEdgeRecoveryBudget()
+            budget = SelectedEdgeRecoveryBudget(clock=guard.clock)
         attempts = 0
+        unknown_failures = 0
         waiting = False
+
+        def wait_retry(seconds):
+            deadline = budget.clock() + max(0.0, seconds)
+            while not budget.is_stopped():
+                self._check_cancel()
+                left = deadline - budget.clock()
+                if left <= 0:
+                    break
+                self._sleep_or_cancel(min(1.0, left))
         # A faster variant is optional: the existing WAV can be stretched locally.
         if rate_pct and (budget.remaining() <= 0 or budget.recovering() or guard.is_active()):
             return None
-        while attempts < 8 and budget.remaining() > 0:
+        while unknown_failures < 8 and budget.remaining() > 0:
             self._check_cancel()
+            if budget.is_stopped():
+                return None
             if not budget.try_enter():
-                self._sleep_or_cancel(min(.25, budget.remaining()))
+                delay = max(.25, min(5.0, budget.seconds_until_retry()))
+                wait_retry(min(delay, budget.remaining()))
                 continue
             acquired = False
             mode = "bypass"
             try:
                 self._acquire_network_gate(self.edge_parallel_gate)
                 acquired = True
-                if budget.remaining() <= 0:
+                if budget.remaining() <= 0 or budget.is_stopped():
                     break
                 mode = guard.claim_probe_or_bypass()
                 if mode != "bypass":
@@ -328,6 +469,16 @@ class TTSGenerateMixin:
                         self._run_edge_tts(text, path, voice, rate=rate)
                         if not os.path.exists(path) or os.path.getsize(path) <= 200:
                             raise RuntimeError("TTS создал пустой файл")
+                    except EdgeVoiceSwitchRequested:
+                        if mode == "probe":
+                            guard.abandon_probe()
+                        # Never store a partly received audio file in the cache.
+                        try:
+                            if os.path.exists(path):
+                                os.remove(path)
+                        except OSError:
+                            pass
+                        return None
                     except CancelledError:
                         if mode == "probe":
                             guard.abandon_probe()
@@ -336,21 +487,40 @@ class TTSGenerateMixin:
                         if isinstance(exc, (PermissionError, FileNotFoundError)):
                             if mode == "probe":
                                 guard.abandon_probe()
+                            if not rate_pct:
+                                budget.stop_permanent(exc)
                             raise
-                        budget.failure()
+                        transient = _selected_edge_transient(exc)
+                        if not transient and (isinstance(exc, (ValueError, TypeError))
+                                              or _edge_http_status(exc) is not None):
+                            if mode == "probe":
+                                guard.abandon_probe()
+                            if not rate_pct:
+                                budget.stop_permanent(exc)
+                                self._problem("edge_selected_voice_configuration_error", level="error",
+                                              voice=voice, tts_segment_index=segment_index,
+                                              exception=compact_exception(exc))
+                            return None
+                        if not transient:
+                            unknown_failures += 1
+                        budget.failure(schedule=True, can_defer=transient and not rate_pct, segment_index=segment_index)
                         guard.record_failure("edge_tts", exc)
                         self._problem("tts_retry", level="warning",
-                                      message="Повтор выбранного онлайн-голоса в общем лимите восстановления видео.",
+                                      message="Сбой онлайн-озвучки; выбранный голос сохранён.",
                                       voice=voice, tts_segment_index=segment_index, attempt=attempts,
-                                      attempts_total=8, request_mode=mode,
-                                      recovery_remaining_sec=round(budget.remaining(), 2),
+                                      transient=transient, request_mode=mode,
+                                      next_retry_sec=round(max(budget.seconds_until_retry(), guard.seconds_until_probe()), 2),
+                                      recovery_remaining_sec=budget.diagnostic_remaining(),
                                       exception={"type": type(exc).__name__, "category": classify_exception(exc),
                                                  "traceback": redact_diagnostic_text(traceback.format_exc()),
                                                  "message": compact_exception(exc, max_len=1000),
                                                  "chain": exception_chain(exc)})
-                        if rate_pct:
+                        if rate_pct or budget.is_stopped():
                             return None
-                        self.log(f"   Edge TTS: реплика {segment_index}, попытка {attempts}/8: {compact_exception(exc)}")
+                        if transient and self.__dict__.get("_edge_preflight_active", False):
+                            delay = max(budget.seconds_until_retry(), guard.seconds_until_probe())
+                            self.set_progress(55, f"Ожидание Edge TTS: 0/{self._tts_total_jobs} реплик. Повтор через {int(delay + .999)} с")
+                        self.log(f"   Edge TTS: реплика {segment_index}, попытка {attempts}: {compact_exception(exc)}")
                     else:
                         guard.record_success("edge_tts")
                         if not guard.is_active():
@@ -363,7 +533,7 @@ class TTSGenerateMixin:
                         if attempts > 1 or waiting:
                             self._problem("edge_selected_voice_recovered", message="Выбранный голос ответил.",
                                           voice=voice, tts_segment_index=segment_index, attempt=attempts,
-                                          recovery_remaining_sec=round(budget.remaining(), 2))
+                                          recovery_remaining_sec=budget.diagnostic_remaining())
                         return "edge_tts"
                 else:
                     budget.failure()
@@ -375,23 +545,23 @@ class TTSGenerateMixin:
                 if not waiting:
                     self._problem("edge_selected_voice_waiting", message="Ожидание восстановления онлайн-голоса.",
                                   voice=voice, tts_segment_index=segment_index,
-                                  recovery_remaining_sec=round(budget.remaining(), 2))
+                                  recovery_remaining_sec=budget.diagnostic_remaining())
                     self.log("   Ожидаю восстановления онлайн-озвучивания; голос не меняется.")
                     waiting = True
                 if rate_pct:
                     return None
-                delay = max(1.0, min(30.0, guard.seconds_until_probe()))
+                delay = max(1.0, guard.seconds_until_probe(), budget.seconds_until_retry())
             else:
-                delay = max(guard.seconds_until_probe(), min(60.0, 5.0 * 2**(attempts-1)))
-            if attempts < 8 and budget.remaining() > 0:
-                self._sleep_or_cancel(min(delay, budget.remaining()))
+                delay = max(guard.seconds_until_probe(), budget.seconds_until_retry())
+            if unknown_failures < 8 and budget.remaining() > 0:
+                wait_retry(min(max(.25, delay), budget.remaining()))
         self._check_cancel()
-        if rate_pct:
+        if rate_pct or budget.is_stopped():
             return None
         self._problem("tts_generation_attempts_exhausted", level="error",
-                      message="Онлайн-голос не восстановился в пределах общего лимита; готовые реплики сохранены.",
+                      message="Восстановление остановлено после неизвестных ошибок или заданного лимита; готовые реплики сохранены.",
                       voice=voice, tts_segment_index=segment_index, attempts=attempts,
-                      recovery_remaining_sec=round(budget.remaining(), 2),
+                      recovery_remaining_sec=budget.diagnostic_remaining(),
                       recovery_limit_sec=budget.limit)
         return None
 

@@ -16,6 +16,7 @@ import traceback
 import secrets
 from videotranslator.config import DEFAULT_TARGET_LANGUAGE, EDGE_TTS_MAX_TIMEOUT_SEC, EDGE_TTS_MIN_TIMEOUT_SEC, EDGE_VOICE_PRESERVE_SEC, EDGE_VOICE_PROBE_INTERVAL_SEC, NETWORK_CONNECT_TIMEOUT_SEC, NETWORK_READ_TIMEOUT_SEC, TOTAL_MAX_SPEECH_SPEED, TRANSLATION_BATCH_MAX_CHARS, TRANSLATION_BATCH_MAX_SEGMENTS, TRANSLATION_CHECKPOINT_EVERY, TRANSLATION_PROGRESS_EVERY, TRANSLATION_PROVIDER_FAILURE_STREAK_LIMIT, TRANSLATION_PROVIDER_RETRY_COOLDOWN_SEC, TRANSLATION_RATE_LIMIT_COOLDOWN_SEC, TTS_CACHE_MAX_BYTES, TTS_CACHE_ORPHAN_RETENTION_HOURS, TTS_CACHE_PREPARED_RETENTION_HOURS, TTS_CACHE_RECOVERY_RETENTION_DAYS, TTS_CACHE_SCHEMA_VERSION, TTS_CACHE_TARGET_BYTES, TTS_PREPARED_CACHE_SCHEMA_VERSION, get_target_language, normalize_audio_settings
 from videotranslator.core.cancel import CancelledError
+from videotranslator.pipeline.tts_generate import EdgeTTSDeferred
 from videotranslator.diagnostics.evidence import exception_locations
 from videotranslator.diagnostics.quality import translation_flags
 from videotranslator.translation.workflow import Job, WAITING, Outcome
@@ -207,6 +208,9 @@ class ProcessMixin:
 
         self.completed_output_path = ""
         self.last_file_error = ""
+        self.last_edge_deferred = None
+        self._edge_consent_scope = ""
+        self._edge_granted_scope = ""
         self._local_translation_route_available = None
 
         try:
@@ -1283,6 +1287,8 @@ class ProcessMixin:
                     voice, self.target_info, self.audio_settings, video_dur, translated,
                     neutral_version=voice_artifact_version(self.audio_settings),
                 )
+                if self.__dict__.get("_voice_switch"):
+                    audio_recovery_settings["voice_switch"] = dict(self._voice_switch)
                 cached_audio = None
                 if stage_recovery is not None:
                     try:
@@ -1578,6 +1584,12 @@ class ProcessMixin:
             pipeline_succeeded = True
             return True
 
+        except EdgeTTSDeferred as exc:
+            self.last_edge_deferred = dict(exc.details)
+            self.log("Edge TTS: временный сбой. Готовые реплики сохранены; задача будет продолжена.")
+            self._problem("file_pipeline_waiting_edge", level="info",
+                          message="Ожидание восстановления Edge TTS, не ошибка видео.", **exc.details)
+            return False
         except CancelledError:
             self.log("🛑 Отменено.")
             self._problem(
@@ -1638,7 +1650,7 @@ class ProcessMixin:
                         register_checkpoint_cleanup(stage_recovery.root, paths, direct=True)
                 except Exception as exc:
                     self.log(f"   ⚠️ Не удалось удалить завершённую контрольную точку: {exc}")
-            if not pipeline_succeeded:
+            if not pipeline_succeeded and self.last_edge_deferred is None:
                 try:
                     prepared_release = self.tts_cache.release_used_entries(suffixes={".wav"})
                 except Exception as exc:
